@@ -162,14 +162,14 @@
     "@types/react": "19.3.0",
     "@types/react-dom": "19.3.0",
     "@types/web-push": "^3.6.4",
-    "@vitest/coverage-v8": "5.1.0",
+    "@vitest/coverage-v8": "5.1.1",
     "drizzle-kit": "0.31.11",
     "jsdom": "31.0.1",
-    "knip": "6.45.1",
-    "markdownlint-cli": "0.50.0",
-    "npm-run-all2": "^9.0.4",
-    "oxlint": "^1.94.0",
-    "oxlint-tsgolint": "^7.0.2007",
+    "knip": "6.48.0",
+    "markdownlint-cli": "0.50.1",
+    "npm-run-all2": "^9.1.0",
+    "oxlint": "^1.95.0",
+    "oxlint-tsgolint": "^7.0.2008",
     "pino-pretty": "13.2.0",
     "playwright": "1.65.1",
     "postcss": "8.5.33",
@@ -177,7 +177,7 @@
     "tsx": "^4.23.15",
     "tw-animate-css": "1.4.0",
     "typescript": "7.0.2",
-    "ultracite": "8.2.1",
-    "vitest": "5.1.0"
+    "ultracite": "8.3.1",
+    "vitest": "5.1.1"
   }
 }
