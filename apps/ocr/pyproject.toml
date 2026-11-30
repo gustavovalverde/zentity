@@ -37,7 +37,7 @@ test = [
     "httpx2==2.16.2",
 ]
 dev = [
-    "ruff==0.17.5",
+    "ruff==0.17.6",
     "pre-commit==4.7.0",
     # Security auditing
     "pip-audit==2.10.1",
