@@ -15,7 +15,10 @@ import {
 } from "drizzle-orm";
 import { parseAbiItem } from "viem";
 
-import { decodeAttestationCall } from "@/lib/blockchain/attestation/providers";
+import {
+  decodeAttestationCall,
+  readAttestationReceipt,
+} from "@/lib/blockchain/attestation/providers";
 import {
   createNetworkPublicClient,
   getNetworkById,
@@ -23,6 +26,8 @@ import {
 import { db } from "@/lib/db/connection";
 import {
   getRegistryIssuance,
+  getRegistryIssuanceByTransaction,
+  hasAuditedOperatorAssertion,
   holdRegistryIssuance,
   reconcileRegistryIssuance,
   resolveIssuanceVerificationId,
@@ -177,33 +182,29 @@ export async function ingestChainValidityEvents(args: {
     commitment: string;
   }
   const activeIssuances = new Map<string, RegistryIssuance | null>();
-  let eventBlock: bigint | null = null;
-  let latestAttestationId: bigint | undefined;
+  let eventBlockHash: `0x${string}` | undefined;
+  let parentHash: `0x${string}` | undefined;
 
   for (const { kind, log } of orderedLogs) {
     const wallet = log.args.user;
     if (!wallet || log.blockNumber === null || log.transactionHash === null) {
       continue;
     }
-    if (eventBlock !== log.blockNumber) {
-      eventBlock = log.blockNumber;
+    const { blockHash, logIndex, transactionHash } = log;
+    if (!blockHash || logIndex === null || log.removed) {
+      throw new Error(
+        "Chain validity log is missing a canonical block position"
+      );
+    }
+    if (eventBlockHash !== blockHash) {
+      eventBlockHash = blockHash;
       activeIssuances.clear();
-      latestAttestationId = undefined;
+      parentHash = undefined;
     }
     const walletKey = wallet.toLowerCase();
-    const previousBlock = log.blockNumber > 0n ? log.blockNumber - 1n : 0n;
     const blockNumber = getLogBlockNumber(log);
 
     if (kind === "attested") {
-      // The registry assigns globally increasing IDs in log order, including
-      // attestations this deployment did not issue.
-      latestAttestationId ??= await client.readContract({
-        abi: identityRegistryAbi,
-        address: registry,
-        functionName: "latestAttestationId",
-        blockNumber: previousBlock,
-      });
-      latestAttestationId += 1n;
       const tx = await client.getTransaction({ hash: log.transactionHash });
       const call = decodeAttestationCall(tx, registry, wallet);
       if (!call) {
@@ -211,20 +212,41 @@ export async function ingestChainValidityEvents(args: {
         skippedUnknownAttestation += 1;
         continue;
       }
-      const chainAttestationId = String(latestAttestationId);
+      const receipt = await readAttestationReceipt(
+        client,
+        registry,
+        transactionHash,
+        wallet,
+        { blockHash, logIndex }
+      );
+      if (!receipt.confirmed || receipt.attestationId === undefined) {
+        throw new Error(
+          "Attestation log is missing a matching issuance receipt"
+        );
+      }
+      const chainAttestationId = String(receipt.attestationId);
       activeIssuances.set(walletKey, {
         chainAttestationId,
         commitment: call.commitment,
       });
-      const attestation = await getRegistryIssuance({
+      const scope = {
         networkId: args.networkId,
         chainId: network.chainId,
         registryAddress: registry,
         walletAddress: wallet,
-        commitment: call.commitment,
-        chainAttestationId,
-      });
-      if (!attestation) {
+      };
+      const attestation =
+        (await getRegistryIssuanceByTransaction(scope, transactionHash)) ??
+        (await getRegistryIssuance({
+          ...scope,
+          commitment: call.commitment,
+          chainAttestationId,
+        }));
+      if (
+        !attestation ||
+        (attestation.permitDeadline !== null &&
+          attestation.permitDeadline !== call.deadline)
+      ) {
         skippedUnknownAttestation += 1;
         continue;
       }
@@ -232,8 +254,8 @@ export async function ingestChainValidityEvents(args: {
         attestation,
         chainAttestationId,
         commitment: call.commitment,
-        blockNumber,
-        txHash: log.transactionHash,
+        blockNumber: receipt.blockNumber ?? null,
+        txHash: transactionHash,
         consent: call.consent,
       });
       if (result.status === "unmatched") {
@@ -250,13 +272,24 @@ export async function ingestChainValidityEvents(args: {
       continue;
     }
 
+    // The parent can still be canonical when its child was orphaned.
+    // Check the event block before using either parent state or same-block logs.
+    await client.readContract({
+      abi: identityRegistryAbi,
+      address: registry,
+      functionName: "latestAttestationId",
+      blockHash,
+      requireCanonical: true,
+    });
     let issuance = activeIssuances.get(walletKey);
     if (issuance === undefined) {
+      parentHash ??= (await client.getBlock({ blockHash })).parentHash;
       const read = {
         abi: identityRegistryAbi,
         address: registry,
         args: [wallet] as const,
-        blockNumber: previousBlock,
+        blockHash: parentHash,
+        requireCanonical: true,
       };
       const [id, commitment] = await Promise.all([
         client.readContract({ ...read, functionName: "currentAttestationId" }),
@@ -360,8 +393,12 @@ async function applyRegistryRevocation(
     return await db.transaction(async (tx) => {
       const attestation = await getRegistryIssuance(revocation, tx);
       if (
-        !attestation ||
-        (attestation.txHash && !attestation.chainAttestationId)
+        !(
+          attestation &&
+          attestation.chainAttestationId &&
+          (attestation.txHash ||
+            (await hasAuditedOperatorAssertion(attestation, tx)))
+        )
       ) {
         return "held";
       }
@@ -391,7 +428,6 @@ async function applyRegistryRevocation(
         .set({
           status: "revoked",
           revokedAt: revocation.occurredAt,
-          chainAttestationId: revocation.chainAttestationId,
           issuedVerificationId: verificationId,
           reconciliationReason: null,
           updatedAt: revocation.occurredAt,

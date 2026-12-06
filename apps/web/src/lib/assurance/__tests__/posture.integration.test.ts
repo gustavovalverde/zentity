@@ -3,6 +3,7 @@ import type { Session } from "@/lib/auth/auth-config";
 
 import crypto from "node:crypto";
 
+import { eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it } from "vitest";
 
 import {
@@ -14,10 +15,7 @@ import {
 import { createAuthenticationContext } from "@/lib/auth/auth-context";
 import { POLICY_VERSION } from "@/lib/blockchain/attestation/policy";
 import { db } from "@/lib/db/connection";
-import {
-  createBlockchainAttestation,
-  updateBlockchainAttestationConfirmed,
-} from "@/lib/db/queries/attestation";
+import { createBlockchainAttestation } from "@/lib/db/queries/attestation";
 import {
   createVerification,
   reconcileIdentityBundle,
@@ -30,6 +28,7 @@ import {
   insertSignedClaim,
 } from "@/lib/db/queries/privacy";
 import { passkeys, sessions } from "@/lib/db/schema/auth";
+import { blockchainAttestations } from "@/lib/db/schema/identity";
 import { materializeVerificationChecks } from "@/lib/identity/verification/materialize";
 import { createTestUser, resetDatabase } from "@/test-utils/db-test-utils";
 
@@ -322,7 +321,11 @@ describe("assurance data layer", () => {
       networkId: "sepolia",
       chainId: 11_155_111,
     });
-    await updateBlockchainAttestationConfirmed(attestation.id, 12_345);
+    await db
+      .update(blockchainAttestations)
+      .set({ status: "confirmed", blockNumber: 12_345 })
+      .where(eq(blockchainAttestations.id, attestation.id))
+      .run();
 
     const assurance = await getAccountAssurance(userId);
     expect(assurance.details.onChainAttested).toBe(true);

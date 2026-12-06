@@ -11,6 +11,8 @@
  * To run locally:
  * E2E_RUN_WEB3=true pnpm test:e2e --project=web3-hardhat e2e/web3/metamask-hardhat.spec.ts
  */
+import type { RouterOutputs } from "../../src/lib/trpc/client";
+
 import { expect, request } from "@playwright/test";
 import { mnemonicToAccount } from "viem/accounts";
 
@@ -29,6 +31,11 @@ const REGISTER_ON_BUTTON = /Register on/i;
 const UPDATE_ATTESTATION_BUTTON = /Update Attestation/i;
 const ATTESTED_ON_TEXT = /Attested on/i;
 const TRANSACTION_PENDING_TEXT = /Transaction Pending/i;
+const ATTESTATION_NETWORKS_REQUEST = /\/api\/trpc\/[^?]*attestation\.networks/;
+
+interface NetworkResponse {
+  result?: { data?: RouterOutputs["attestation"]["networks"] };
+}
 
 const HARDHAT_NETWORK = {
   chainId: 31_337,
@@ -199,6 +206,30 @@ test.describe("MetaMask wallet (Hardhat)", () => {
     expect(await active.json()).toMatchObject({
       result: { data: { status: "attested" } },
     });
+
+    await page.route(ATTESTATION_NETWORKS_REQUEST, async (route) => {
+      const response = await route.fetch();
+      const batch = (await response.json()) as NetworkResponse[];
+      for (const { result } of batch) {
+        const network = result?.data?.networks?.find(
+          ({ id }) => id === "hardhat"
+        );
+        if (network?.attestation) {
+          network.attestation.status = "submitted";
+          network.attestation.reconciliationRequired = true;
+        }
+      }
+      await route.fulfill({ response, json: batch });
+    });
+    try {
+      await page.reload();
+      await expect(page.getByText("Attestation Needs Review")).toBeVisible();
+      await expect(
+        page.getByRole("button", { name: "Retry Attestation" })
+      ).toHaveCount(0);
+    } finally {
+      await page.unroute(ATTESTATION_NETWORKS_REQUEST);
+    }
 
     const revoked = await page.request.post(
       appUrl("/api/trpc/identity.selfRevoke"),

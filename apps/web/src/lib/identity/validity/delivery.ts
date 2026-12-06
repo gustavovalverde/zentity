@@ -39,6 +39,7 @@ import {
   confirmLegacyAttestationFromReceipt,
   getBlockchainAttestationById,
   getRevokedMirrorSource,
+  hasAuditedOperatorAssertion,
   holdRegistryIssuance,
   reconcileRegistryIssuance,
   resolveIssuanceVerificationId,
@@ -529,7 +530,7 @@ async function deliverBlockchainAttestationRevocation(
     ? null
     : attestation.txHash;
   const receipt = lookupTxHash
-    ? await provider.checkTransaction(lookupTxHash)
+    ? await provider.checkTransaction(lookupTxHash, attestation.walletAddress)
     : null;
   const validation =
     lookupTxHash && receipt?.confirmed
@@ -647,18 +648,14 @@ async function deliverBlockchainAttestationRevocation(
       (!issuance.chainAttestationId ||
         issuance.chainAttestationId === registry.chainAttestationId)
     ) {
-      if (!issuance.chainAttestationId) {
-        if (issuance.txHash) {
-          return { deferred: "awaiting_permit" } as const;
-        }
-        await tx
-          .update(blockchainAttestations)
-          .set({
-            chainAttestationId: registry.chainAttestationId,
-            confirmedAt: issuance.confirmedAt ?? isoTimestampNow,
-          })
-          .where(eq(blockchainAttestations.id, issuance.id))
-          .run();
+      if (
+        !(
+          issuance.chainAttestationId &&
+          (issuance.txHash || (await hasAuditedOperatorAssertion(issuance, tx)))
+        )
+      ) {
+        await holdRegistryIssuance(issuance.id, "legacy_unmatched", tx);
+        return { deferred: "reconciliation" } as const;
       }
       const txHash = await provider.revokeAttestation(
         issuance.walletAddress,

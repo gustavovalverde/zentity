@@ -91,6 +91,7 @@ export interface AttestationStatus {
 
 export interface TransactionStatus {
   attestationId?: bigint;
+  blockHash?: `0x${string}`;
   blockNumber?: number;
   confirmed: boolean;
   error?: string;
@@ -173,12 +174,15 @@ export type AttestationTransactionValidation =
   | { verdict: "pending_lookup" };
 
 export interface IAttestationProvider {
-  checkTransaction(txHash: string): Promise<TransactionStatus>;
+  checkTransaction(
+    txHash: string,
+    userAddress?: string
+  ): Promise<TransactionStatus>;
   readonly config: NetworkConfig;
   confirmRevocation(txHash: `0x${string}`): Promise<void>;
   getAttestationStatus(
     userAddress: string,
-    blockNumber?: bigint
+    atBlock?: bigint | `0x${string}`
   ): Promise<AttestationStatus>;
   getWalletClient(): ReturnType<AttestationProvider["getWalletClient"]>;
   readonly networkId: string;
@@ -214,6 +218,110 @@ function isTransactionNotFoundError(error: unknown): boolean {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export async function readAttestationReceipt(
+  client: Pick<
+    ReturnType<typeof createNetworkPublicClient>,
+    "getTransactionReceipt" | "getContractEvents" | "readContract"
+  >,
+  address: `0x${string}`,
+  txHash: string,
+  userAddress?: string,
+  expectedLog?: { blockHash: `0x${string}`; logIndex: number }
+): Promise<TransactionStatus> {
+  try {
+    const receipt = await client.getTransactionReceipt({
+      hash: txHash as `0x${string}`,
+    });
+
+    if (!receipt) {
+      return { confirmed: false, failed: false };
+    }
+
+    if (
+      receipt.transactionHash !== txHash ||
+      (expectedLog && expectedLog.blockHash !== receipt.blockHash)
+    ) {
+      throw new Error(
+        "Transaction receipt does not match the requested transaction or block"
+      );
+    }
+
+    if (receipt.status === "success") {
+      const [event, ...otherEvents] = parseEventLogs({
+        abi: identityRegistryAbi,
+        eventName: "IdentityAttested",
+        logs: receipt.logs.filter(
+          (log) => log.address.toLowerCase() === address.toLowerCase()
+        ),
+      });
+      let attestationId: bigint | undefined;
+      if (
+        event &&
+        otherEvents.length === 0 &&
+        event.args.user.toLowerCase() === receipt.from.toLowerCase() &&
+        (userAddress === undefined ||
+          event.args.user.toLowerCase() === userAddress.toLowerCase()) &&
+        (expectedLog === undefined || event.logIndex === expectedLog.logIndex)
+      ) {
+        const registry = {
+          address,
+          abi: identityRegistryAbi,
+          blockHash: receipt.blockHash,
+        };
+        const [latestAttestationId, events] = await Promise.all([
+          client.readContract({
+            ...registry,
+            functionName: "latestAttestationId",
+            requireCanonical: true,
+          }),
+          client.getContractEvents({
+            ...registry,
+            eventName: "IdentityAttested",
+            strict: true,
+          }),
+        ]);
+
+        // The registry increments the counter once before each issuance log.
+        const laterIssuances = BigInt(
+          events.filter(
+            (log) => log.logIndex !== null && log.logIndex > event.logIndex
+          ).length
+        );
+        if (
+          latestAttestationId <= laterIssuances ||
+          events.some(
+            (log) => log.blockHash !== receipt.blockHash || log.removed
+          ) ||
+          !events.some(
+            (log) =>
+              log.logIndex === event.logIndex &&
+              log.transactionHash === receipt.transactionHash
+          )
+        ) {
+          throw new Error(
+            "Inconsistent registry issuance logs for the receipt block"
+          );
+        }
+        attestationId = latestAttestationId - laterIssuances;
+      }
+      return {
+        confirmed: true,
+        failed: false,
+        blockNumber: Number(receipt.blockNumber),
+        blockHash: receipt.blockHash,
+        ...(attestationId === undefined ? {} : { attestationId }),
+      };
+    }
+
+    return { confirmed: false, failed: true, error: "Transaction reverted" };
+  } catch (error) {
+    if (isTransactionNotFoundError(error)) {
+      return { confirmed: false, failed: false };
+    }
+    throw error;
+  }
 }
 
 export class AttestationProvider implements IAttestationProvider {
@@ -356,85 +464,16 @@ export class AttestationProvider implements IAttestationProvider {
     };
   }
 
-  async checkTransaction(txHash: string): Promise<TransactionStatus> {
-    try {
-      const client = this.getWalletClient();
-      const receipt = await client.getTransactionReceipt({
-        hash: txHash as `0x${string}`,
-      });
-
-      if (!receipt) {
-        return { confirmed: false, failed: false };
-      }
-
-      if (receipt.status === "success") {
-        const address = this.getContractAddress();
-        const [event, ...otherEvents] = parseEventLogs({
-          abi: identityRegistryAbi,
-          eventName: "IdentityAttested",
-          logs: receipt.logs.filter(
-            (log) => log.address.toLowerCase() === address.toLowerCase()
-          ),
-        });
-        let attestationId: bigint | undefined;
-        if (
-          event &&
-          otherEvents.length === 0 &&
-          event.args.user.toLowerCase() === receipt.from.toLowerCase()
-        ) {
-          const registry = {
-            address,
-            abi: identityRegistryAbi,
-            blockHash: receipt.blockHash,
-          };
-          const [latestAttestationId, events] = await Promise.all([
-            client.readContract({
-              ...registry,
-              functionName: "latestAttestationId",
-              requireCanonical: true,
-            }),
-            client.getContractEvents({
-              ...registry,
-              eventName: "IdentityAttested",
-              strict: true,
-            }),
-          ]);
-
-          // The registry increments the counter once before each issuance log.
-          const laterIssuances = BigInt(
-            events.filter(
-              (log) => log.logIndex !== null && log.logIndex > event.logIndex
-            ).length
-          );
-          if (
-            latestAttestationId <= laterIssuances ||
-            !events.some(
-              (log) =>
-                log.logIndex === event.logIndex &&
-                log.transactionHash === receipt.transactionHash
-            )
-          ) {
-            throw new Error(
-              "Inconsistent registry issuance logs for the receipt block"
-            );
-          }
-          attestationId = latestAttestationId - laterIssuances;
-        }
-        return {
-          confirmed: true,
-          failed: false,
-          blockNumber: Number(receipt.blockNumber),
-          ...(attestationId === undefined ? {} : { attestationId }),
-        };
-      }
-
-      return { confirmed: false, failed: true, error: "Transaction reverted" };
-    } catch (error) {
-      if (isTransactionNotFoundError(error)) {
-        return { confirmed: false, failed: false };
-      }
-      throw error;
-    }
+  checkTransaction(
+    txHash: string,
+    userAddress?: string
+  ): Promise<TransactionStatus> {
+    return readAttestationReceipt(
+      this.getWalletClient(),
+      this.getContractAddress(),
+      txHash,
+      userAddress
+    );
   }
 
   async validateAttestationTransaction(params: {
@@ -478,12 +517,17 @@ export class AttestationProvider implements IAttestationProvider {
 
   async getAttestationStatus(
     userAddress: string,
-    blockNumber?: bigint
+    atBlock?: bigint | `0x${string}`
   ): Promise<AttestationStatus> {
     const client = createNetworkPublicClient(this.config);
-    const block = await client.getBlock(
-      blockNumber === undefined ? { blockTag: "latest" } : { blockNumber }
-    );
+    const block =
+      typeof atBlock === "string"
+        ? await client.getBlock({ blockHash: atBlock })
+        : await client.getBlock(
+            atBlock === undefined
+              ? { blockTag: "latest" }
+              : { blockNumber: atBlock }
+          );
     const registry = {
       address: this.getContractAddress(),
       abi: identityRegistryAbi,

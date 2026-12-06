@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 
 import { identityRegistryAbi } from "@zentity/contracts";
 import { eq, sql } from "drizzle-orm";
-import { encodeFunctionData, zeroHash } from "viem";
+import { encodeFunctionData, pad, toEventSelector, zeroHash } from "viem";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const {
@@ -11,12 +11,16 @@ const {
   mockGetLogs,
   mockReadContract,
   mockGetTransaction,
+  mockGetTransactionReceipt,
+  mockGetContractEvents,
 } = vi.hoisted(() => ({
   mockGetBlock: vi.fn(),
   mockGetBlockNumber: vi.fn(),
   mockGetLogs: vi.fn(),
   mockReadContract: vi.fn(),
   mockGetTransaction: vi.fn(),
+  mockGetTransactionReceipt: vi.fn(),
+  mockGetContractEvents: vi.fn(),
 }));
 
 vi.mock("viem", async () => {
@@ -30,6 +34,8 @@ vi.mock("viem", async () => {
       getLogs: mockGetLogs,
       readContract: mockReadContract,
       getTransaction: mockGetTransaction,
+      getTransactionReceipt: mockGetTransactionReceipt,
+      getContractEvents: mockGetContractEvents,
     })),
     http: vi.fn((url: string) => url),
   };
@@ -127,7 +133,11 @@ async function seedIssuance(
       issuedVerificationId: verificationId,
       issuedCommitment: commitment,
       ...(chainAttestationId
-        ? { chainAttestationId, status: "confirmed" as const }
+        ? {
+            chainAttestationId,
+            status: "confirmed" as const,
+            txHash: `0x${crypto.randomBytes(32).toString("hex")}`,
+          }
         : { status: "submitted" as const }),
     })
     .returning()
@@ -172,13 +182,23 @@ function setAttestationTransaction(commitment: `0x${string}`) {
   });
 }
 
+const BLOCK_HASH = `0x${"1".repeat(64)}` as const;
+const PARENT_HASH = `0x${"2".repeat(64)}` as const;
+const GRANDPARENT_HASH = `0x${"3".repeat(64)}` as const;
+
 function log(transactionHash: `0x${string}`, logIndex: number) {
   return {
     args: { user: WALLET_ADDRESS },
+    blockHash: BLOCK_HASH as `0x${string}`,
     blockNumber: 10n,
     logIndex,
     transactionHash,
+    removed: false,
   };
+}
+
+function scannedAttestationLogs(): Promise<ReturnType<typeof log>[]> {
+  return mockGetLogs.mock.results.at(-2)?.value;
 }
 
 beforeEach(async () => {
@@ -186,10 +206,44 @@ beforeEach(async () => {
   mockMirrorConfig.mockReturnValue(null);
   await resetDatabase();
   mockGetBlockNumber.mockResolvedValue(10n);
-  mockReadContract.mockImplementation(async ({ functionName }) =>
-    functionName === "proofSetHashes" ? ISSUED_COMMITMENT : 30n
+  mockReadContract.mockImplementation(({ functionName }) => {
+    if (functionName === "proofSetHashes") {
+      return ISSUED_COMMITMENT;
+    }
+    return functionName === "latestAttestationId" ? 31n : 30n;
+  });
+  mockGetBlock.mockImplementation(async ({ blockHash }) => ({
+    hash: blockHash ?? BLOCK_HASH,
+    parentHash: blockHash === PARENT_HASH ? GRANDPARENT_HASH : PARENT_HASH,
+  }));
+  mockGetContractEvents.mockImplementation(async ({ blockHash }) =>
+    (await scannedAttestationLogs()).filter(
+      (event) => event.blockHash === blockHash
+    )
   );
-  mockGetBlock.mockResolvedValue({ hash: zeroHash });
+  mockGetTransactionReceipt.mockImplementation(async ({ hash }) => {
+    const event = (await scannedAttestationLogs()).find(
+      (candidate) => candidate.transactionHash === hash
+    );
+    return (
+      event && {
+        ...event,
+        status: "success",
+        from: WALLET_ADDRESS,
+        logs: [
+          {
+            ...event,
+            address: mockNetwork.contracts.identityRegistry,
+            topics: [
+              toEventSelector("IdentityAttested(address)"),
+              pad(WALLET_ADDRESS),
+            ],
+            data: "0x",
+          },
+        ],
+      }
+    );
+  });
 });
 
 async function scanRevocation(tx: `0x${string}` = REVOCATION_TX) {
@@ -259,11 +313,15 @@ describe("ingestChainValidityEvents", () => {
         "32"
       );
       if (currentRevoked) {
-        mockReadContract.mockImplementationOnce(async () => 32n);
-        mockReadContract.mockImplementationOnce(async () => SECOND_COMMITMENT);
+        mockReadContract.mockImplementation(({ functionName }) =>
+          functionName === "proofSetHashes" ? SECOND_COMMITMENT : 32n
+        );
         await expect(scanRevocation(ATTESTATION_TX)).resolves.toMatchObject({
           transitionsCreated: 1,
         });
+        mockReadContract.mockImplementation(({ functionName }) =>
+          functionName === "proofSetHashes" ? ISSUED_COMMITMENT : 30n
+        );
       }
       if (sourceAlreadyRevoked) {
         await db
@@ -369,6 +427,7 @@ describe("ingestChainValidityEvents", () => {
         registryAddress: mockNetwork.contracts.identityRegistry,
         walletAddress: WALLET_ADDRESS,
         status: "confirmed",
+        txHash: ATTESTATION_TX,
         createdAt: "2026-02-01T00:00:00.000Z",
         confirmedAt,
         updatedAt: confirmedAt,
@@ -393,9 +452,32 @@ describe("ingestChainValidityEvents", () => {
     await expect(
       db.select().from(identityBundles).get()
     ).resolves.toMatchObject({ effectiveVerificationId: verificationId });
+    setAttestationTransaction(ISSUED_COMMITMENT);
+    mockReadContract.mockResolvedValue(30n);
+    mockGetLogs
+      .mockResolvedValueOnce([
+        { ...log(ATTESTATION_TX, 1), blockHash: PARENT_HASH, blockNumber: 9n },
+      ])
+      .mockResolvedValueOnce([]);
+    await expect(
+      ingestChainValidityEvents({ networkId: mockNetwork.id, fromBlock: 9 })
+    ).resolves.toMatchObject({ transitionsCreated: 0 });
+    await expect(
+      db
+        .select()
+        .from(blockchainAttestations)
+        .where(eq(blockchainAttestations.id, issuance.id))
+        .get()
+    ).resolves.toMatchObject({
+      issuedCommitment: ISSUED_COMMITMENT,
+      chainAttestationId: "30",
+      txHash: ATTESTATION_TX,
+      reconciliationReason: "legacy_unmatched",
+    });
+
     await db
       .update(blockchainAttestations)
-      .set({ issuedVerificationId: verificationId })
+      .set({ issuedVerificationId: verificationId, reconciliationReason: null })
       .where(eq(blockchainAttestations.id, issuance.id))
       .run();
     await expect(
@@ -454,7 +536,8 @@ describe("ingestChainValidityEvents", () => {
     expect(mockReadContract).toHaveBeenCalledWith(
       expect.objectContaining({
         functionName: "proofSetHashes",
-        blockNumber: 9n,
+        blockHash: PARENT_HASH,
+        requireCanonical: true,
       })
     );
     await expect(
@@ -521,6 +604,57 @@ describe("ingestChainValidityEvents", () => {
     ).resolves.toMatchObject({ status: "confirmed", chainAttestationId: "31" });
   });
 
+  it("binds a hashless permit to the receipt block's ID even if the height resolves elsewhere", async () => {
+    const userId = await createTestUser();
+    const issuance = await seedIssuance(
+      userId,
+      await seedIdentity(userId),
+      ISSUED_COMMITMENT
+    );
+    await seedLink(userId);
+    setAttestationTransaction(ISSUED_COMMITMENT);
+    mockReadContract.mockResolvedValue(7n);
+    mockGetLogs
+      .mockResolvedValueOnce([log(ATTESTATION_TX, 1)])
+      .mockResolvedValueOnce([]);
+    await expect(
+      ingestChainValidityEvents({ networkId: mockNetwork.id, fromBlock: 10 })
+    ).resolves.toMatchObject({ attestationsConfirmed: 1 });
+    expect(mockReadContract).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ blockHash: BLOCK_HASH, requireCanonical: true })
+    );
+    await expect(
+      db
+        .select()
+        .from(blockchainAttestations)
+        .where(eq(blockchainAttestations.id, issuance.id))
+        .get()
+    ).resolves.toMatchObject({
+      status: "confirmed",
+      chainAttestationId: "7",
+      txHash: ATTESTATION_TX,
+    });
+  });
+
+  it("rejects a revocation on an orphaned child block even when its parent is canonical", async () => {
+    mockGetLogs
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([log(REVOCATION_TX, 1)]);
+    mockReadContract.mockImplementation(({ blockHash }) => {
+      if (blockHash === BLOCK_HASH) {
+        throw new Error("Block is not canonical");
+      }
+      return 30n;
+    });
+
+    await expect(
+      ingestChainValidityEvents({ networkId: mockNetwork.id, fromBlock: 10 })
+    ).rejects.toThrow("Block is not canonical");
+    expect(mockReadContract).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ blockHash: BLOCK_HASH, requireCanonical: true })
+    );
+  });
+
   it("does not claim an attestation from a different commitment", async () => {
     const userId = await createTestUser();
     const issuance = await seedIssuance(
@@ -569,7 +703,7 @@ describe("ingestChainValidityEvents", () => {
         .get();
     const replacement = log(`0x${"c".repeat(64)}`, 1);
     const revocation = log(REVOCATION_TX, 2);
-    mockReadContract.mockResolvedValueOnce(7n);
+    mockReadContract.mockResolvedValue(8n);
     setAttestationTransaction(ISSUED_COMMITMENT);
     mockGetLogs
       .mockResolvedValueOnce([replacement])
@@ -588,10 +722,12 @@ describe("ingestChainValidityEvents", () => {
       reconciliationReason: "receipt_unmatched",
     });
 
-    mockReadContract.mockResolvedValueOnce(6n).mockResolvedValueOnce(7n);
+    mockReadContract.mockImplementation(async ({ blockHash }) =>
+      blockHash === PARENT_HASH ? 7n : 8n
+    );
     mockGetLogs
       .mockResolvedValueOnce([
-        { ...log(ATTESTATION_TX, 1), blockNumber: 9n },
+        { ...log(ATTESTATION_TX, 1), blockNumber: 9n, blockHash: PARENT_HASH },
         replacement,
       ])
       .mockResolvedValueOnce([revocation]);
@@ -618,7 +754,7 @@ describe("ingestChainValidityEvents", () => {
     }
   });
 
-  it("adopts a unique legacy issuance before applying its registry revocation", async () => {
+  it("holds a unique legacy issuance when only the wallet entry identifies it", async () => {
     const userId = await createTestUser();
     await seedIdentity(userId);
     const [legacy] = await db
@@ -642,7 +778,8 @@ describe("ingestChainValidityEvents", () => {
     await expect(
       ingestChainValidityEvents({ networkId: mockNetwork.id, fromBlock: 10 })
     ).resolves.toMatchObject({
-      transitionsCreated: 1,
+      transitionsCreated: 0,
+      heldRevocations: 1,
       skippedUnknownSubject: 0,
     });
     await expect(
@@ -652,9 +789,10 @@ describe("ingestChainValidityEvents", () => {
         .where(eq(blockchainAttestations.id, legacy.id))
         .get()
     ).resolves.toMatchObject({
-      status: "revoked",
-      issuedCommitment: ISSUED_COMMITMENT,
-      chainAttestationId: "30",
+      status: "confirmed",
+      issuedCommitment: null,
+      chainAttestationId: null,
+      reconciliationReason: "legacy_unmatched",
     });
     await expect(
       db
@@ -662,7 +800,7 @@ describe("ingestChainValidityEvents", () => {
         .from(identityBundles)
         .where(eq(identityBundles.userId, userId))
         .get()
-    ).resolves.toMatchObject({ validityStatus: "revoked" });
+    ).resolves.toMatchObject({ validityStatus: "verified" });
   });
 
   it("retains a revocation when the legacy issuance has no identifiable registry entry", async () => {
@@ -788,6 +926,7 @@ describe("ingestChainValidityEvents", () => {
       .update(blockchainAttestations)
       .set({
         chainAttestationId: "30",
+        txHash: ATTESTATION_TX,
         issuedCommitment: ISSUED_COMMITMENT,
         issuedVerificationId: verificationId,
       })

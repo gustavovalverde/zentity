@@ -82,27 +82,6 @@ import { useTRPC } from "@/lib/trpc/client";
 
 import { ComplianceAccessCard } from "./compliance-access-card";
 
-interface NetworkStatus {
-  attestation: {
-    id: string;
-    status: "pending" | "submitted" | "confirmed" | "failed" | "revoked";
-    txHash: string | null;
-    blockNumber: number | null;
-    confirmedAt: string | null;
-    errorMessage: string | null;
-    explorerUrl?: string;
-    walletAddress: string;
-  } | null;
-  chainId: number;
-  complianceRules?: string | null;
-  explorer?: string;
-  features: string[];
-  id: string;
-  identityRegistry?: string | null;
-  name: string;
-  type: "confidential" | "evm";
-}
-
 interface OnChainAttestationProps {
   isVerified: boolean;
 }
@@ -244,6 +223,7 @@ export function OnChainAttestation({
     () =>
       Boolean(
         selectedNetworkData?.attestation?.status === "confirmed" &&
+          !selectedNetworkData.attestation.reconciliationRequired &&
           selectedNetworkData?.identityRegistry &&
           selectedNetworkData?.complianceRules
       ),
@@ -543,9 +523,7 @@ export function OnChainAttestation({
               onRefresh={asyncHandler(handleRefresh)}
               onSubmit={asyncHandler(handleSubmit)}
               selectedNetwork={selectedNetwork}
-              selectedNetworkData={
-                selectedNetworkData as NetworkStatus | undefined
-              }
+              selectedNetworkData={selectedNetworkData}
               showComplianceCard={showComplianceCard}
               walletAuthorization={
                 walletStatus.data?.linked &&
@@ -592,6 +570,7 @@ const STATUS_VARIANT: Record<
   confirmed: "success",
   failed: "destructive",
   revoked: "warning",
+  revocation_pending: "warning",
 };
 
 // Network type from tRPC may have slightly different status typing
@@ -606,6 +585,7 @@ interface ApiNetworkStatus {
       | "revoked"
       | "revocation_pending"
       | null;
+    reconciliationRequired: boolean;
     txHash: string | null;
     blockNumber: number | null;
     confirmedAt: string | null;
@@ -641,7 +621,7 @@ interface AttestationContentBodyProps {
   onRefresh: () => void;
   onSubmit: () => void;
   selectedNetwork: string | null;
-  selectedNetworkData: NetworkStatus | undefined;
+  selectedNetworkData: ApiNetworkStatus | undefined;
   showComplianceCard: boolean;
   walletAuthorization: React.ReactNode;
 }
@@ -731,23 +711,33 @@ const AttestationContentBody = memo(function AttestationContentBody({
         </div>
       </fieldset>
 
-      {selectedNetworkData && address
-        ? (walletAuthorization ?? (
-            <NetworkActions
-              attestedWalletAddress={
-                selectedNetworkData.attestation?.walletAddress
-              }
-              error={error}
-              isRefreshing={isRefreshing}
-              isSubmitting={isSubmitting}
-              needsReAttestation={needsReAttestation}
-              network={selectedNetworkData}
-              onRefresh={onRefresh}
-              onSubmit={onSubmit}
-              walletAddress={address}
-            />
-          ))
-        : null}
+      {selectedNetworkData?.attestation?.reconciliationRequired ? (
+        <Alert variant="warning">
+          <AlertTriangle className="h-4 w-4" />
+          <AlertTitle>Attestation Needs Review</AlertTitle>
+          <AlertDescription>
+            Confirmation is paused while this attestation is reviewed.
+          </AlertDescription>
+        </Alert>
+      ) : (
+        selectedNetworkData &&
+        address &&
+        (walletAuthorization ?? (
+          <NetworkActions
+            attestedWalletAddress={
+              selectedNetworkData.attestation?.walletAddress
+            }
+            error={error}
+            isRefreshing={isRefreshing}
+            isSubmitting={isSubmitting}
+            needsReAttestation={needsReAttestation}
+            network={selectedNetworkData}
+            onRefresh={onRefresh}
+            onSubmit={onSubmit}
+            walletAddress={address}
+          />
+        ))
+      )}
 
       {needsReAttestation ? (
         <Alert variant="warning">
@@ -761,6 +751,7 @@ const AttestationContentBody = memo(function AttestationContentBody({
       ) : null}
 
       {selectedNetworkData?.attestation?.status === "confirmed" &&
+      !selectedNetworkData.attestation.reconciliationRequired &&
       isCheckingOnChain ? (
         <div className="flex items-center gap-2 text-muted-foreground text-sm">
           <Spinner size="sm" />
@@ -825,7 +816,10 @@ const NetworkCard = memo(function NetworkCard({
   onSelect: () => void;
 }>) {
   const status = network.attestation?.status ?? undefined;
-  const statusIcon = getStatusIcon(status);
+  const held = network.attestation?.reconciliationRequired;
+  const statusLabel =
+    status === "revocation_pending" ? "Revocation pending" : status;
+  const statusIcon = getStatusIcon(held ? "failed" : status);
 
   return (
     <button
@@ -851,9 +845,14 @@ const NetworkCard = memo(function NetworkCard({
         </p>
       </div>
       {network.attestation && status ? (
-        <Badge className="shrink-0" variant={STATUS_VARIANT[status]}>
+        <Badge
+          className="shrink-0"
+          variant={held ? "warning" : STATUS_VARIANT[status]}
+        >
           {statusIcon}
-          <span className="ml-1 capitalize">{status}</span>
+          <span className="ml-1 capitalize">
+            {held ? "Needs review" : statusLabel}
+          </span>
         </Badge>
       ) : null}
     </button>
@@ -875,7 +874,7 @@ const NetworkActions = memo(function NetworkActions({
   error,
   needsReAttestation,
 }: Readonly<{
-  network: NetworkStatus;
+  network: ApiNetworkStatus;
   walletAddress: string;
   attestedWalletAddress?: string | undefined;
   onSubmit: () => void;
@@ -913,6 +912,15 @@ const NetworkActions = memo(function NetworkActions({
       </AlertDescription>
     </Alert>
   ) : null;
+
+  if (attestation?.status === "revocation_pending") {
+    return (
+      <Alert variant="warning">
+        <Spinner className="size-5" />
+        <AlertTitle>Attestation Revocation Pending</AlertTitle>
+      </Alert>
+    );
+  }
 
   // Already confirmed
   if (attestation?.status === "confirmed") {

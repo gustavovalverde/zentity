@@ -1,3 +1,4 @@
+import type { SQLiteUpdateSetSource } from "drizzle-orm/sqlite-core";
 import type {
   AttestationEvidenceRecord,
   BlockchainAttestation,
@@ -350,7 +351,13 @@ export async function listSubmittedBlockchainAttestations(
       and(
         eq(blockchainAttestations.userId, userId),
         eq(blockchainAttestations.networkId, networkId),
-        eq(blockchainAttestations.status, "submitted"),
+        or(
+          eq(blockchainAttestations.status, "submitted"),
+          and(
+            eq(blockchainAttestations.status, "pending"),
+            isNotNull(blockchainAttestations.txHash)
+          )
+        ),
         afterId ? gt(blockchainAttestations.id, afterId) : undefined
       )
     )
@@ -391,7 +398,13 @@ export async function getSubmittedBlockchainAttestation(
       and(
         eq(blockchainAttestations.userId, userId),
         eq(blockchainAttestations.networkId, networkId),
-        eq(blockchainAttestations.status, "submitted"),
+        or(
+          eq(blockchainAttestations.status, "submitted"),
+          and(
+            eq(blockchainAttestations.status, "pending"),
+            isNotNull(blockchainAttestations.txHash)
+          )
+        ),
         registryAddress
           ? eq(
               blockchainAttestations.registryAddress,
@@ -472,6 +485,24 @@ export async function getRegistryIssuance(
     : null;
 }
 
+export async function getRegistryIssuanceByTransaction(
+  scope: RegistryWallet,
+  txHash: string
+): Promise<BlockchainAttestation | null> {
+  const [first, second] = await db
+    .select()
+    .from(blockchainAttestations)
+    .where(
+      and(
+        registryWalletFilter(scope),
+        eq(blockchainAttestations.txHash, txHash)
+      )
+    )
+    .limit(2)
+    .all();
+  return first && !second ? first : null;
+}
+
 async function hasConflictingRegistryIssuance(
   issuance: RegistryWallet & { id: string },
   entry: RegistryEntry & { txHash?: string | null },
@@ -525,14 +556,149 @@ async function getAttestationResolution(
     .get();
 }
 
-type LegacyReceipt = RegistryEntry & {
+type IssuanceReceipt = RegistryEntry & {
   txHash: string;
   blockNumber: number | null;
 };
 
-export async function recordReceiptRegistryEvidence(
+interface OperatorAssertion extends RegistryEntry {
+  verificationId: string;
+}
+
+function operatorAssertionQuery(
+  issuanceId: string,
+  assertion: OperatorAssertion,
+  executor: DbExecutor
+) {
+  return executor
+    .select({ issuanceId: attestationReconciliationResolutions.issuanceId })
+    .from(attestationReconciliationResolutions)
+    .where(
+      and(
+        eq(attestationReconciliationResolutions.issuanceId, issuanceId),
+        eq(
+          attestationReconciliationResolutions.evidenceSource,
+          "operator_assertion"
+        ),
+        isNotNull(attestationReconciliationResolutions.actorId),
+        isNull(attestationReconciliationResolutions.txHash),
+        eq(
+          attestationReconciliationResolutions.verificationId,
+          assertion.verificationId
+        ),
+        eq(
+          attestationReconciliationResolutions.commitment,
+          assertion.commitment
+        ),
+        eq(
+          attestationReconciliationResolutions.chainAttestationId,
+          assertion.chainAttestationId
+        )
+      )
+    );
+}
+
+type IssuanceBinding =
+  | { kind: "submission"; txHash: string }
+  | ({ kind: "receipt" } & IssuanceReceipt)
+  | ({ kind: "operator_assertion" } & OperatorAssertion);
+
+type IssuanceUpdate = Omit<
+  SQLiteUpdateSetSource<typeof blockchainAttestations>,
+  "chainAttestationId" | "txHash"
+>;
+
+// A submission can reserve the hash before mining. An issuance ID can only
+// accompany its receipt or an operator assertion audited in the same transaction.
+async function updateIssuanceBinding(
+  id: string,
+  binding: IssuanceBinding | null,
+  update: IssuanceUpdate,
+  executor: DbExecutor
+): Promise<BlockchainAttestation | null> {
+  const txHash =
+    binding?.kind === "submission" || binding?.kind === "receipt"
+      ? binding.txHash
+      : undefined;
+  const chainAttestationId =
+    binding?.kind === "receipt" || binding?.kind === "operator_assertion"
+      ? binding.chainAttestationId
+      : undefined;
+  return (
+    (await executor
+      .update(blockchainAttestations)
+      .set({ ...update, txHash, chainAttestationId })
+      .where(
+        and(
+          eq(blockchainAttestations.id, id),
+          txHash
+            ? or(
+                isNull(blockchainAttestations.txHash),
+                eq(blockchainAttestations.txHash, txHash)
+              )
+            : undefined,
+          chainAttestationId
+            ? or(
+                isNull(blockchainAttestations.chainAttestationId),
+                eq(
+                  blockchainAttestations.chainAttestationId,
+                  chainAttestationId
+                )
+              )
+            : undefined,
+          binding?.kind === "operator_assertion"
+            ? and(
+                isNull(blockchainAttestations.txHash),
+                exists(operatorAssertionQuery(id, binding, executor))
+              )
+            : undefined,
+          binding?.kind === "submission"
+            ? eq(blockchainAttestations.status, "pending")
+            : undefined
+        )
+      )
+      .returning()
+      .get()) ?? null
+  );
+}
+
+export async function bindAttestationReceipt(
   issuance: BlockchainAttestation,
-  receipt: LegacyReceipt,
+  receipt: IssuanceReceipt,
+  update: IssuanceUpdate,
+  tx: DbExecutor
+): Promise<BlockchainAttestation | null> {
+  if (
+    !issuance.registryAddress ||
+    (issuance.issuedCommitment &&
+      issuance.issuedCommitment !== receipt.commitment) ||
+    (await hasConflictingRegistryIssuance(
+      { ...issuance, registryAddress: issuance.registryAddress },
+      receipt,
+      tx
+    ))
+  ) {
+    return null;
+  }
+  const row = await updateIssuanceBinding(
+    issuance.id,
+    { kind: "receipt", ...receipt },
+    {
+      ...update,
+      issuedCommitment: receipt.commitment,
+      blockNumber: receipt.blockNumber,
+    },
+    tx
+  );
+  if (row?.issuedVerificationId) {
+    await recordReceiptRegistryEvidence(row, receipt, tx);
+  }
+  return row;
+}
+
+async function recordReceiptRegistryEvidence(
+  issuance: BlockchainAttestation,
+  receipt: IssuanceReceipt,
   executor: DbExecutor
 ): Promise<void> {
   const binding = await getAttestationResolution(
@@ -566,65 +732,36 @@ export async function recordReceiptRegistryEvidence(
 
 export async function confirmLegacyAttestationFromReceipt(
   attestation: BlockchainAttestation,
-  receipt: LegacyReceipt,
+  receipt: IssuanceReceipt,
   tx: DbExecutor
 ): Promise<BlockchainAttestation | null> {
-  const { registryAddress } = attestation;
-  if (!registryAddress) {
-    return null;
-  }
-  const scope = { ...attestation, registryAddress };
-  if (await hasConflictingRegistryIssuance(scope, receipt, tx)) {
+  if (
+    attestation.txHash !== receipt.txHash ||
+    attestation.status === "revoked"
+  ) {
     return null;
   }
   const legacyHold =
     attestation.reconciliationReason === "legacy_ambiguous"
       ? "legacy_ambiguous"
       : "legacy_unmatched";
-  const row = await tx
-    .update(blockchainAttestations)
-    .set({
+  return await bindAttestationReceipt(
+    attestation,
+    receipt,
+    {
       status:
         attestation.status === "revocation_pending"
           ? "revocation_pending"
           : "confirmed",
-      issuedCommitment: receipt.commitment,
-      chainAttestationId: receipt.chainAttestationId,
-      blockNumber: receipt.blockNumber,
       confirmedAt: attestation.confirmedAt ?? isoTimestampNow,
-      reconciliationReason: attestation.issuedVerificationId
-        ? null
-        : legacyHold,
+      reconciliationReason:
+        attestation.issuedVerificationId && legacyHold !== "legacy_ambiguous"
+          ? null
+          : legacyHold,
       errorMessage: null,
-    })
-    .where(
-      and(
-        eq(blockchainAttestations.id, attestation.id),
-        eq(blockchainAttestations.txHash, receipt.txHash),
-        registryWalletFilter(scope),
-        inArray(blockchainAttestations.status, [
-          "submitted",
-          "revocation_pending",
-        ]),
-        or(
-          isNull(blockchainAttestations.issuedCommitment),
-          eq(blockchainAttestations.issuedCommitment, receipt.commitment)
-        ),
-        or(
-          isNull(blockchainAttestations.chainAttestationId),
-          eq(
-            blockchainAttestations.chainAttestationId,
-            receipt.chainAttestationId
-          )
-        )
-      )
-    )
-    .returning()
-    .get();
-  if (row?.issuedVerificationId) {
-    await recordReceiptRegistryEvidence(row, receipt, tx);
-  }
-  return row ?? null;
+    },
+    tx
+  );
 }
 
 type ReconciliationReason = NonNullable<
@@ -727,6 +864,29 @@ export async function getOperatorConfirmedReceipt(
     .get();
 }
 
+export async function hasAuditedOperatorAssertion(
+  issuance: BlockchainAttestation,
+  executor: DbExecutor = db
+): Promise<boolean> {
+  const {
+    id,
+    txHash,
+    issuedCommitment: commitment,
+    issuedVerificationId: verificationId,
+    chainAttestationId,
+  } = issuance;
+  if (txHash || !(verificationId && commitment && chainAttestationId)) {
+    return false;
+  }
+  return Boolean(
+    await operatorAssertionQuery(
+      id,
+      { commitment, verificationId, chainAttestationId },
+      executor
+    ).get()
+  );
+}
+
 export async function holdUnmatchedAttestationReceipt(
   id: string,
   txHash: string,
@@ -741,7 +901,7 @@ export async function holdUnmatchedAttestationReceipt(
     .where(
       and(
         eq(blockchainAttestations.id, id),
-        eq(blockchainAttestations.status, "submitted"),
+        inArray(blockchainAttestations.status, ["submitted", "pending"]),
         eq(blockchainAttestations.txHash, txHash),
         isNull(blockchainAttestations.reconciliationReason),
         notExists(
@@ -788,6 +948,10 @@ export function reconcileRegistryIssuance(
       ? await getRegistryIssuance({ ...input, ...observation }, tx)
       : null;
     if (claimed && (!expectedId || claimed.id === expectedId)) {
+      if (!claimed.chainAttestationId) {
+        await holdRegistryIssuance(claimed.id, "legacy_unmatched", tx);
+        return { status: "held" };
+      }
       return { status: "matched", attestation: claimed };
     }
 
@@ -859,36 +1023,8 @@ export function reconcileRegistryIssuance(
       await holdRegistryIssuance(candidate.id, "registry_unavailable", tx);
       return { status: "held" };
     }
-    if (
-      !observation ||
-      claimed ||
-      (candidate.txHash && !candidate.chainAttestationId) ||
-      (await hasConflictingRegistryIssuance(
-        { ...candidate, registryAddress: candidate.registryAddress },
-        observation,
-        tx
-      )) ||
-      (candidate.chainAttestationId &&
-        candidate.chainAttestationId !== observation.chainAttestationId) ||
-      candidate.status === "revoked" ||
-      !(candidate.status === "confirmed" || candidate.confirmedAt)
-    ) {
-      await holdRegistryIssuance(candidate.id, "legacy_unmatched", tx);
-      return { status: "held" };
-    }
-
-    const adopted = await tx
-      .update(blockchainAttestations)
-      .set({
-        issuedCommitment: observation.commitment,
-        chainAttestationId: observation.chainAttestationId,
-        reconciliationReason: null,
-        updatedAt: blockchainAttestations.updatedAt,
-      })
-      .where(eq(blockchainAttestations.id, candidate.id))
-      .returning()
-      .get();
-    return { status: "matched", attestation: adopted };
+    await holdRegistryIssuance(candidate.id, "legacy_unmatched", tx);
+    return { status: "held" };
   };
   return executor ? reconcile(executor) : db.transaction(reconcile);
 }
@@ -1018,29 +1154,28 @@ async function reconcileRevocationDeliveries(
   };
 }
 
+function canReadIssuingRegistry(issuance: BlockchainAttestation): boolean {
+  const network = getNetworkById(issuance.networkId);
+  return (
+    network?.chainId === issuance.chainId &&
+    network.contracts.identityRegistry.toLowerCase() ===
+      issuance.registryAddress &&
+    canCreateProvider(issuance.networkId)
+  );
+}
+
 async function checkResolutionRegistry(
   issuance: BlockchainAttestation,
   commitment: string | null,
   chainAttestationId: string | null,
-  allowOperatorAssertion: boolean | undefined
+  atBlock: bigint | `0x${string}` | undefined = issuance.blockNumber === null
+    ? undefined
+    : BigInt(issuance.blockNumber)
 ) {
-  const network = getNetworkById(issuance.networkId);
-  if (
-    network?.chainId !== issuance.chainId ||
-    network.contracts.identityRegistry.toLowerCase() !==
-      issuance.registryAddress ||
-    !canCreateProvider(issuance.networkId)
-  ) {
-    return "registry_unavailable";
-  }
-
   try {
     const active = await createProvider(
       issuance.networkId
-    ).getAttestationStatus(
-      issuance.walletAddress,
-      issuance.blockNumber === null ? undefined : BigInt(issuance.blockNumber)
-    );
+    ).getAttestationStatus(issuance.walletAddress, atBlock);
     if (active.isAttested) {
       if (
         (commitment && active.proofSetHash.toLowerCase() !== commitment) ||
@@ -1065,9 +1200,108 @@ async function checkResolutionRegistry(
     );
     return "registry_unavailable";
   }
-  return allowOperatorAssertion
-    ? "operator_assertion"
-    : "registry_evidence_required";
+  return "registry_evidence_required";
+}
+
+async function readResolutionEvidence(
+  issuance: BlockchainAttestation,
+  commitment: string | null,
+  chainAttestationId: string | null,
+  allowOperatorAssertion?: boolean
+): Promise<
+  | { source: "transaction_receipt"; receipt: IssuanceReceipt }
+  | { source: "operator_assertion" }
+  | { result: "conflict" }
+  | { result: "registry_unavailable" }
+  | { result: "registry_evidence_required" }
+> {
+  if (!canReadIssuingRegistry(issuance)) {
+    return { result: "registry_unavailable" };
+  }
+  if (issuance.txHash && commitment && chainAttestationId) {
+    try {
+      const provider = createProvider(issuance.networkId);
+      const status = await provider.checkTransaction(
+        issuance.txHash,
+        issuance.walletAddress
+      );
+      if (
+        status.failed ||
+        (status.attestationId !== undefined &&
+          String(status.attestationId) !== chainAttestationId)
+      ) {
+        return { result: "conflict" };
+      }
+      if (!status.confirmed || status.attestationId === undefined) {
+        return { result: "registry_evidence_required" };
+      }
+      const call = await provider.validateAttestationTransaction({
+        txHash: issuance.txHash,
+        userAddress: issuance.walletAddress,
+      });
+      if (call.verdict === "valid") {
+        if (
+          call.commitment !== commitment ||
+          (issuance.permitDeadline !== null &&
+            call.deadline !== issuance.permitDeadline)
+        ) {
+          return { result: "conflict" };
+        }
+      } else {
+        // Old calldata may be undecodable. The issuing block can corroborate
+        // the commitment, while the ID still comes from the receipt log.
+        if (!status.blockHash) {
+          return { result: "registry_evidence_required" };
+        }
+        const registry = await checkResolutionRegistry(
+          issuance,
+          commitment,
+          chainAttestationId,
+          status.blockHash
+        );
+        if (registry !== "registry") {
+          if (registry === "conflict") {
+            return { result: "conflict" };
+          }
+          if (registry === "registry_unavailable") {
+            return { result: "registry_unavailable" };
+          }
+          return { result: "registry_evidence_required" };
+        }
+      }
+      return {
+        source: "transaction_receipt",
+        receipt: {
+          txHash: issuance.txHash,
+          commitment,
+          chainAttestationId: String(status.attestationId),
+          blockNumber: status.blockNumber ?? null,
+        },
+      };
+    } catch (error) {
+      logger.warn(
+        { issuanceId: issuance.id, error },
+        "Could not read the issuing transaction for reconciliation"
+      );
+      return { result: "registry_unavailable" };
+    }
+  }
+
+  const registry = await checkResolutionRegistry(
+    issuance,
+    commitment,
+    chainAttestationId
+  );
+  if (registry === "conflict") {
+    return { result: "conflict" };
+  }
+  if (registry === "registry_unavailable") {
+    return { result: "registry_unavailable" };
+  }
+  if (allowOperatorAssertion) {
+    return { source: "operator_assertion" };
+  }
+  return { result: "registry_evidence_required" };
 }
 
 export function resolveAttestationReconciliation(input: AttestationResolution) {
@@ -1099,13 +1333,6 @@ export function resolveAttestationReconciliation(input: AttestationResolution) {
       previous?.kind === "verification_binding" &&
       registryEntry &&
       !(issuance.issuedCommitment && issuance.chainAttestationId);
-    if (previous && !addsRegistryEvidence) {
-      return {
-        result: "resolved",
-        status: issuance.status,
-        notApplicableDeliveries: previous.notApplicableDeliveryIds.length,
-      } as const;
-    }
 
     const reason = issuance.reconciliationReason;
     const commitment = registryEntry?.commitment ?? issuance.issuedCommitment;
@@ -1116,7 +1343,7 @@ export function resolveAttestationReconciliation(input: AttestationResolution) {
       issuance.status === "revoked" ||
       ((issuance.confirmedAt || issuance.status === "confirmed") &&
         !(commitment && chainAttestationId)) ||
-      (!addsRegistryEvidence &&
+      (!previous &&
         (input.kind === "receipt"
           ? reason !== "receipt_unmatched"
           : reason !== "legacy_ambiguous" && reason !== "legacy_unmatched")) ||
@@ -1151,14 +1378,34 @@ export function resolveAttestationReconciliation(input: AttestationResolution) {
       return { result: "verification_not_found" } as const;
     }
 
-    const evidence = await checkResolutionRegistry(
+    if (
+      previous &&
+      !addsRegistryEvidence &&
+      (!(txHash && chainAttestationId) ||
+        previous.evidenceSource === "transaction_receipt")
+    ) {
+      return {
+        result: "resolved",
+        status: issuance.status,
+        notApplicableDeliveries: previous.notApplicableDeliveryIds.length,
+      } as const;
+    }
+
+    const evidence = await readResolutionEvidence(
       issuance,
       commitment,
       chainAttestationId,
       input.allowOperatorAssertion
     );
-    if (evidence !== "registry" && evidence !== "operator_assertion") {
-      return { result: evidence };
+    if ("result" in evidence) {
+      return evidence;
+    }
+    if (previous && !addsRegistryEvidence) {
+      return {
+        result: "resolved",
+        status: issuance.status,
+        notApplicableDeliveries: previous.notApplicableDeliveryIds.length,
+      } as const;
     }
 
     const heldRevocation =
@@ -1194,23 +1441,11 @@ export function resolveAttestationReconciliation(input: AttestationResolution) {
         ? "revocation_pending"
         : unqueuedIssuanceStatus(issuance);
     await tx
-      .update(blockchainAttestations)
-      .set({
-        issuedVerificationId: verification.id,
-        issuedCommitment: commitment,
-        chainAttestationId,
-        reconciliationReason: null,
-        status,
-        updatedAt: blockchainAttestations.updatedAt,
-      })
-      .where(eq(blockchainAttestations.id, issuance.id))
-      .run();
-    await tx
       .insert(attestationReconciliationResolutions)
       .values({
         issuanceId: issuance.id,
         kind: addsRegistryEvidence ? "registry_evidence" : input.kind,
-        evidenceSource: evidence,
+        evidenceSource: evidence.source,
         actorId: input.actorId,
         evidenceReference: input.evidenceReference,
         verificationId: verification.id,
@@ -1221,9 +1456,44 @@ export function resolveAttestationReconciliation(input: AttestationResolution) {
         resolvedAt,
       })
       .run();
+    let binding: IssuanceBinding | null = null;
+    if ("receipt" in evidence) {
+      binding = { kind: "receipt", ...evidence.receipt };
+    } else if (!txHash && commitment && chainAttestationId) {
+      binding = {
+        kind: "operator_assertion",
+        commitment,
+        chainAttestationId,
+        verificationId: verification.id,
+      };
+    }
+    const updated = await updateIssuanceBinding(
+      issuance.id,
+      binding,
+      {
+        issuedVerificationId: verification.id,
+        issuedCommitment: commitment,
+        reconciliationReason: null,
+        status,
+        updatedAt: blockchainAttestations.updatedAt,
+        ...("receipt" in evidence && {
+          blockNumber: evidence.receipt.blockNumber,
+        }),
+        ...(!txHash &&
+          chainAttestationId &&
+          commitment && {
+            status: status === "revocation_pending" ? status : "confirmed",
+            confirmedAt: issuance.confirmedAt ?? new Date().toISOString(),
+          }),
+      },
+      tx
+    );
+    if (!updated) {
+      throw new Error("Issuance binding changed during reconciliation");
+    }
     return {
       result: "resolved",
-      status,
+      status: updated.status,
       notApplicableDeliveries: notApplicableDeliveryIds.length,
     } as const;
   });
@@ -1360,45 +1630,24 @@ export async function updateBlockchainAttestationSubmitted(
   txHash: string,
   executor: DbExecutor = db
 ): Promise<boolean> {
-  const row = await executor
-    .update(blockchainAttestations)
-    .set({
-      status: "submitted",
-      submittedAt: isoTimestampNow,
-      txHash,
-    })
-    .where(
-      and(
-        eq(blockchainAttestations.id, id),
-        eq(blockchainAttestations.status, "pending")
-      )
+  // Resolve the original transaction before retrying with a new permit. A retry
+  // with the same hash can resume this row, but a different hash needs its own row.
+  return Boolean(
+    await updateIssuanceBinding(
+      id,
+      { kind: "submission", txHash },
+      { status: "submitted", submittedAt: isoTimestampNow },
+      executor
     )
-    .returning({ id: blockchainAttestations.id })
-    .get();
-  return Boolean(row);
-}
-
-export async function updateBlockchainAttestationConfirmed(
-  id: string,
-  blockNumber: number | null
-): Promise<void> {
-  await db
-    .update(blockchainAttestations)
-    .set({
-      status: "confirmed",
-      blockNumber,
-      confirmedAt: isoTimestampNow,
-    })
-    .where(eq(blockchainAttestations.id, id))
-    .run();
+  );
 }
 
 export async function updateBlockchainAttestationFailed(
   id: string,
   txHash: string,
   errorMessage: string
-): Promise<void> {
-  await db
+): Promise<BlockchainAttestation | null> {
+  const row = await db
     .update(blockchainAttestations)
     .set({
       status: "failed",
@@ -1408,12 +1657,14 @@ export async function updateBlockchainAttestationFailed(
     .where(
       and(
         eq(blockchainAttestations.id, id),
-        eq(blockchainAttestations.status, "submitted"),
+        inArray(blockchainAttestations.status, ["submitted", "pending"]),
         eq(blockchainAttestations.txHash, txHash),
-        sql`${blockchainAttestations.reconciliationReason} is not 'receipt_unmatched'`
+        isNull(blockchainAttestations.reconciliationReason)
       )
     )
-    .run();
+    .returning()
+    .get();
+  return row ?? null;
 }
 
 export async function deleteBlockchainAttestationsByUserId(

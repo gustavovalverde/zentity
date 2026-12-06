@@ -157,21 +157,13 @@ export function ViewIdentityData() {
     if (!networksData?.networks) {
       return null;
     }
-    if (chainId) {
-      const matching = networksData.networks.find(
-        (n) =>
-          n.attestation?.status === "confirmed" &&
-          n.identityRegistry &&
-          n.chainId === chainId
-      );
-      if (matching) {
-        return matching;
-      }
-      return null;
-    }
     return (
       networksData.networks.find(
-        (n) => n.attestation?.status === "confirmed" && n.identityRegistry
+        (network) =>
+          network.attestation?.status === "confirmed" &&
+          !network.attestation.reconciliationRequired &&
+          network.identityRegistry &&
+          (!chainId || network.chainId === chainId)
       ) ?? null
     );
   }, [networksData, chainId]);

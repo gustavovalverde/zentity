@@ -12,7 +12,6 @@ import {
   getSubmittedBlockchainAttestation,
   hasConfirmedBlockchainAttestation,
   recordAttestationIssuance,
-  updateBlockchainAttestationConfirmed,
   updateBlockchainAttestationFailed,
   updateBlockchainAttestationSubmitted,
   upsertAttestationEvidence,
@@ -66,7 +65,11 @@ describe("attestation queries", () => {
       networkId: "sepolia",
       chainId: 11_155_111,
     });
-    await updateBlockchainAttestationConfirmed(replacement.id, 123);
+    await db
+      .update(blockchainAttestations)
+      .set({ status: "confirmed", blockNumber: 123 })
+      .where(eq(blockchainAttestations.id, replacement.id))
+      .run();
     await expect(
       getBlockchainAttestationByUserAndNetwork(userId, "sepolia")
     ).resolves.toMatchObject({
@@ -83,6 +86,37 @@ describe("attestation queries", () => {
     await expect(
       getCurrentBlockchainAttestations(userId)
     ).resolves.toHaveLength(0);
+  });
+
+  it("preserves a saved hash across retries of a pending issuance", async () => {
+    const userId = await createTestUser();
+    const issuance = await createBlockchainAttestation({
+      userId,
+      walletAddress: "0xabc",
+      networkId: "sepolia",
+      chainId: 11_155_111,
+    });
+    const firstHash = `0x${"a".repeat(64)}`;
+    const secondHash = `0x${"b".repeat(64)}`;
+    await db
+      .update(blockchainAttestations)
+      .set({ txHash: firstHash })
+      .where(eq(blockchainAttestations.id, issuance.id))
+      .run();
+
+    await expect(
+      updateBlockchainAttestationSubmitted(issuance.id, secondHash)
+    ).resolves.toBe(false);
+    await expect(
+      updateBlockchainAttestationSubmitted(issuance.id, firstHash)
+    ).resolves.toBe(true);
+    await expect(
+      getBlockchainAttestationByUserAndNetwork(userId, "sepolia")
+    ).resolves.toMatchObject({
+      txHash: firstHash,
+      status: "submitted",
+      chainAttestationId: null,
+    });
   });
 
   it("selects the confirmed issuance over newer permits for the same nonce", async () => {

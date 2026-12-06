@@ -121,7 +121,7 @@ export const adminRouter = router({
         throw new TRPCError({
           code: "PRECONDITION_FAILED",
           message:
-            "Provide matching registry evidence or explicitly allow an operator assertion.",
+            "Provide evidence from the saved transaction. For an issuance without a saved hash, explicitly allow a verified operator assertion.",
         });
       }
       if (result.result === "conflict") {

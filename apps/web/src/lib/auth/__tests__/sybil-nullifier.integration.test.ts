@@ -426,15 +426,22 @@ describe("sybil nullifier disclosure", () => {
         issuedVerificationId: bundle.effectiveVerificationId,
         issuedCommitment: commitment,
         chainAttestationId: "7",
+        txHash: `0x${"d".repeat(64)}`,
         status: "confirmed",
       })
       .run();
     registry.getBlockNumber.mockResolvedValue(10n);
-    registry.getBlock.mockResolvedValue({ hash: `0x${"b".repeat(64)}` });
+    const blockHash = `0x${"b".repeat(64)}`;
+    registry.getBlock.mockResolvedValue({
+      hash: blockHash,
+      parentHash: `0x${"e".repeat(64)}`,
+    });
     registry.getLogs.mockResolvedValueOnce([]).mockResolvedValueOnce([
       {
         args: { user: wallet },
         blockNumber: 10n,
+        blockHash,
+        removed: false,
         logIndex: 1,
         transactionHash: `0x${"c".repeat(64)}`,
       },

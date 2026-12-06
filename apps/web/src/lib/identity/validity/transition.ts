@@ -13,9 +13,9 @@ import { getAddress } from "viem";
 
 import { type DbExecutor, db } from "@/lib/db/connection";
 import {
+  bindAttestationReceipt,
   confirmLegacyAttestationFromReceipt,
   holdUnmatchedAttestationReceipt,
-  recordReceiptRegistryEvidence,
   upsertAttestationEvidence,
 } from "@/lib/db/queries/attestation";
 import {
@@ -185,7 +185,7 @@ export async function recordChainAttestationConfirmed(args: {
   chainAttestationId: string;
   commitment: string;
   blockNumber: number | null;
-  txHash?: string;
+  txHash: string;
   consent?: OnChainConsentReceipt | null;
 }): Promise<{
   status: "confirmed" | "revocation_pending" | "revoked" | "unmatched" | "held";
@@ -200,26 +200,19 @@ export async function recordChainAttestationConfirmed(args: {
     if (!issued) {
       return { status: "unmatched", event: null } as const;
     }
-    if (
-      issued.txHash &&
-      issued.txHash !== args.txHash &&
-      (args.txHash || !issued.chainAttestationId)
-    ) {
-      if (args.txHash && !issued.chainAttestationId) {
+    if (issued.txHash && issued.txHash !== args.txHash) {
+      if (!issued.chainAttestationId) {
         await holdUnmatchedAttestationReceipt(issued.id, issued.txHash, tx);
       }
       return { status: "unmatched", event: null } as const;
     }
-    const receipt = args.txHash
-      ? {
-          commitment: args.commitment,
-          chainAttestationId: args.chainAttestationId,
-          txHash: args.txHash,
-          blockNumber: args.blockNumber,
-        }
-      : null;
+    const receipt = {
+      commitment: args.commitment,
+      chainAttestationId: args.chainAttestationId,
+      txHash: args.txHash,
+      blockNumber: args.blockNumber,
+    };
     if (
-      receipt &&
       issued.txHash === receipt.txHash &&
       !(issued.issuedVerificationId && issued.issuedCommitment)
     ) {
@@ -245,6 +238,9 @@ export async function recordChainAttestationConfirmed(args: {
         issued.chainAttestationId !== args.chainAttestationId)
     ) {
       return { status: "unmatched", event: null } as const;
+    }
+    if (issued.reconciliationReason === "legacy_ambiguous") {
+      return { status: "held", event: null } as const;
     }
     if (issued.status === "revoked" && issued.chainAttestationId) {
       return { status: "revoked", event: null } as const;
@@ -273,13 +269,6 @@ export async function recordChainAttestationConfirmed(args: {
     if (!snapshot) {
       return { status: "unmatched", event: null } as const;
     }
-    if (
-      receipt &&
-      !issued.chainAttestationId &&
-      issued.txHash === receipt.txHash
-    ) {
-      await recordReceiptRegistryEvidence(issued, receipt, tx);
-    }
     const shouldRevoke =
       issued.status === "revocation_pending" ||
       snapshot.validityStatus === "revoked" ||
@@ -287,21 +276,23 @@ export async function recordChainAttestationConfirmed(args: {
       verification.userId !== issued.userId ||
       !link;
     const status = shouldRevoke ? "revocation_pending" : "confirmed";
-    await tx
-      .update(blockchainAttestations)
-      .set({
+    const bound = await bindAttestationReceipt(
+      issued,
+      receipt,
+      {
         status,
         confirmedAt: issued.confirmedAt ?? isoTimestampNow,
-        chainAttestationId: args.chainAttestationId,
-        blockNumber: args.blockNumber,
-        ...(args.txHash && { txHash: args.txHash }),
         errorMessage: null,
-        ...(issued.reconciliationReason === "receipt_unmatched" && {
+        ...((issued.reconciliationReason === "receipt_unmatched" ||
+          issued.reconciliationReason === "legacy_unmatched") && {
           reconciliationReason: null,
         }),
-      })
-      .where(eq(blockchainAttestations.id, issued.id))
-      .run();
+      },
+      tx
+    );
+    if (!bound) {
+      return { status: "unmatched", event: null } as const;
+    }
 
     if (args.consent) {
       await upsertAttestationEvidence(
