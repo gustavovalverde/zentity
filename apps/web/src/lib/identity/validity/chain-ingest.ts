@@ -4,12 +4,12 @@ import { identityRegistryAbi } from "@zentity/contracts";
 import {
   and,
   asc,
-  desc,
   eq,
   exists,
   gt,
-  lte,
+  isNotNull,
   ne,
+  or,
   sql,
   TransactionRollbackError,
 } from "drizzle-orm";
@@ -23,6 +23,7 @@ import {
 import { db } from "@/lib/db/connection";
 import {
   getRegistryIssuance,
+  holdRegistryIssuance,
   reconcileRegistryIssuance,
 } from "@/lib/db/queries/attestation";
 import {
@@ -31,7 +32,6 @@ import {
   upsertIdentityValiditySourceCursor,
 } from "@/lib/db/queries/identity-validity";
 import {
-  type BlockchainAttestation,
   blockchainAttestations,
   heldChainRevocations,
   identityBundles,
@@ -274,7 +274,15 @@ export async function ingestChainValidityEvents(args: {
       commitment: issuance?.commitment ?? null,
     };
     const resolution = await reconcileRegistryIssuance(revocation, issuance);
-    if (resolution.status === "held") {
+    if (resolution.status === "unknown") {
+      skippedUnknownSubject += 1;
+      continue;
+    }
+    const outcome =
+      resolution.status === "matched" && issuance
+        ? await applyRegistryRevocation({ ...revocation, ...issuance })
+        : "held";
+    if (outcome === "held") {
       const queued = await db
         .insert(heldChainRevocations)
         .values(revocation)
@@ -293,14 +301,6 @@ export async function ingestChainValidityEvents(args: {
       heldRevocations += 1;
       continue;
     }
-    if (resolution.status !== "matched" || !issuance) {
-      skippedUnknownSubject += 1;
-      continue;
-    }
-    const outcome = await applyRegistryRevocation(
-      { ...revocation, ...issuance },
-      resolution.attestation
-    );
     if (outcome === "transition") {
       transitionsCreated += 1;
     } else if (outcome === "already_revoked") {
@@ -348,21 +348,53 @@ type ChainRevocation = typeof heldChainRevocations.$inferSelect & {
 };
 
 async function applyRegistryRevocation(
-  revocation: ChainRevocation,
-  attestation: BlockchainAttestation
-): Promise<"transition" | "already_revoked" | "historical" | "duplicate"> {
+  revocation: ChainRevocation
+): Promise<
+  "transition" | "already_revoked" | "historical" | "duplicate" | "held"
+> {
   try {
     return await db.transaction(async (tx) => {
+      const attestation = await getRegistryIssuance(revocation, tx);
+      if (!attestation) {
+        return "held";
+      }
+      if (attestation.status === "revoked") {
+        return "duplicate";
+      }
       const snapshot = await getIdentityValiditySnapshot(
         attestation.userId,
         tx
       );
+
+      let verificationId = attestation.issuedVerificationId;
+      if (
+        !verificationId &&
+        snapshot &&
+        snapshot.validityStatus !== "revoked"
+      ) {
+        const verifications = await tx
+          .select({ id: identityVerifications.id })
+          .from(identityVerifications)
+          .where(eq(identityVerifications.userId, attestation.userId))
+          .limit(2)
+          .all();
+        if (
+          verifications.length !== 1 ||
+          attestation.reconciliationReason === "legacy_ambiguous"
+        ) {
+          await holdRegistryIssuance(attestation.id, "legacy_ambiguous", tx);
+          return "held";
+        }
+        verificationId = verifications[0]?.id ?? null;
+      }
+
       const updated = await tx
         .update(blockchainAttestations)
         .set({
           status: "revoked",
           revokedAt: revocation.occurredAt,
           chainAttestationId: revocation.chainAttestationId,
+          issuedVerificationId: verificationId,
           reconciliationReason: null,
           updatedAt: revocation.occurredAt,
         })
@@ -381,24 +413,6 @@ async function applyRegistryRevocation(
         return "already_revoked";
       }
 
-      // Legacy rows predate the verification foreign key. A verification
-      // issued after the attestation row was created must survive its revocation.
-      const verificationId =
-        attestation.issuedVerificationId ??
-        (
-          await tx
-            .select({ id: identityVerifications.id })
-            .from(identityVerifications)
-            .where(
-              and(
-                eq(identityVerifications.userId, attestation.userId),
-                lte(identityVerifications.verifiedAt, attestation.createdAt)
-              )
-            )
-            .orderBy(desc(identityVerifications.verifiedAt))
-            .limit(1)
-            .get()
-        )?.id;
       if (
         !verificationId ||
         snapshot.effectiveVerificationId !== verificationId
@@ -406,6 +420,16 @@ async function applyRegistryRevocation(
         return "historical";
       }
 
+      await tx
+        .update(identityVerifications)
+        .set({
+          status: "revoked",
+          revokedAt: revocation.occurredAt,
+          revokedBy: "chain",
+          revokedReason: "blockchain_attestation_revoked",
+        })
+        .where(eq(identityVerifications.id, verificationId))
+        .run();
       await tx
         .update(identityBundles)
         .set({ nullifierSeed: null, updatedAt: revocation.occurredAt })
@@ -422,6 +446,7 @@ async function applyRegistryRevocation(
         sourceBlockNumber: revocation.blockNumber,
         occurredAt: revocation.occurredAt,
         reason: "blockchain_attestation_revoked",
+        revokedRegistryIssuanceId: attestation.id,
         bundleSnapshot: {
           effectiveVerificationId: null,
           freshnessCheckedAt: snapshot.freshnessCheckedAt ?? null,
@@ -475,6 +500,10 @@ async function replayReconciledRevocations(networkId: string): Promise<number> {
         eq(
           blockchainAttestations.chainAttestationId,
           heldChainRevocations.chainAttestationId
+        ),
+        or(
+          isNotNull(blockchainAttestations.issuedVerificationId),
+          sql`${blockchainAttestations.reconciliationReason} is not 'legacy_ambiguous'`
         )
       )
     );
@@ -494,14 +523,16 @@ async function replayReconciledRevocations(networkId: string): Promise<number> {
     const observed = { ...revocation, chainAttestationId, commitment };
     const attestation = await getRegistryIssuance(observed);
     if (attestation?.chainAttestationId === chainAttestationId) {
-      const outcome = await applyRegistryRevocation(observed, attestation);
+      const outcome = await applyRegistryRevocation(observed);
       if (outcome === "transition") {
         transitions += 1;
       }
-      await db
-        .delete(heldChainRevocations)
-        .where(eq(heldChainRevocations.id, revocation.id))
-        .run();
+      if (outcome !== "held") {
+        await db
+          .delete(heldChainRevocations)
+          .where(eq(heldChainRevocations.id, revocation.id))
+          .run();
+      }
     }
   }
   return transitions;

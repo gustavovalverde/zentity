@@ -11,11 +11,19 @@ import {
 import { privateKeyToAccount } from "viem/accounts";
 import { baseSepolia } from "viem/chains";
 
-import { toHexPrefixed } from "@/lib/blockchain/attestation/providers";
-import { getBaseSepoliaMirrorConfig } from "@/lib/blockchain/networks";
+import {
+  canCreateProvider,
+  createProvider,
+  toHexPrefixed,
+} from "@/lib/blockchain/attestation/providers";
+import {
+  getBaseSepoliaMirrorConfig,
+  getNetworkById,
+} from "@/lib/blockchain/networks";
 import {
   getBlockchainAttestationById,
   getCurrentMirrorComplianceLevel,
+  getRevokedMirrorSource,
 } from "@/lib/db/queries/attestation";
 
 interface MirrorWriteResult {
@@ -82,18 +90,13 @@ async function readMirrorLevel(
   };
 }
 
-async function readMirrorAttestation(
-  userAddress: Address,
-  session: MirrorSession
-): Promise<boolean> {
-  const isAttested = await session.client.readContract({
+function readMirrorAttestationId(userAddress: Address, session: MirrorSession) {
+  return session.client.readContract({
     address: session.mirrorAddress,
     abi: identityRegistryMirrorAbi,
-    functionName: "isAttested",
+    functionName: "currentMirrorAttestationId",
     args: [userAddress],
   });
-
-  return isAttested;
 }
 
 export async function writeMirrorCompliance(
@@ -132,29 +135,53 @@ export async function writeMirrorCompliance(
     args: [userAddress, level],
   });
 
-  await session.client.waitForTransactionReceipt({
+  const receipt = await session.client.waitForTransactionReceipt({
     hash: txHash,
     timeout: 60_000,
   });
+  if (receipt.status !== "success") {
+    throw new Error("Mirror transaction reverted");
+  }
 
   return { status: "submitted", txHash };
 }
 
 export async function writeMirrorRevocation(
   blockchainAttestationId: string
-): Promise<MirrorWriteResult> {
-  const attestation = await getBlockchainAttestationById(
-    blockchainAttestationId
-  );
+): Promise<MirrorWriteResult | { status: "deferred" }> {
+  const attestation = await getRevokedMirrorSource(blockchainAttestationId);
   if (!attestation) {
-    return { status: "skipped", reason: "attestation_not_found" };
+    return {
+      status: "skipped",
+      reason: "mirror_source_unresolved_or_replaced",
+    };
+  }
+
+  const network = getNetworkById(attestation.networkId);
+  if (
+    network?.chainId !== attestation.chainId ||
+    network.contracts.identityRegistry.toLowerCase() !==
+      attestation.registryAddress ||
+    !canCreateProvider(attestation.networkId)
+  ) {
+    return { status: "deferred" };
   }
 
   const userAddress = attestation.walletAddress as Address;
   const session = getMirrorSession();
-  const isAttested = await readMirrorAttestation(userAddress, session);
-  if (!isAttested) {
+  const mirrorId = await readMirrorAttestationId(userAddress, session);
+  if (mirrorId === 0n) {
     return { status: "skipped", reason: "mirror_not_attested" };
+  }
+  const active = await createProvider(
+    attestation.networkId
+  ).getAttestationStatus(userAddress);
+  if (
+    active.isAttested ||
+    !(await getRevokedMirrorSource(attestation.id)) ||
+    (await readMirrorAttestationId(userAddress, session)) !== mirrorId
+  ) {
+    return { status: "skipped", reason: "mirror_source_replaced" };
   }
 
   const txHash = await session.client.writeContract({
@@ -164,10 +191,13 @@ export async function writeMirrorRevocation(
     args: [userAddress],
   });
 
-  await session.client.waitForTransactionReceipt({
+  const receipt = await session.client.waitForTransactionReceipt({
     hash: txHash,
     timeout: 60_000,
   });
+  if (receipt.status !== "success") {
+    throw new Error("Mirror transaction reverted");
+  }
 
   return { status: "submitted", txHash };
 }

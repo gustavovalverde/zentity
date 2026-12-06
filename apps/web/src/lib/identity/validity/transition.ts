@@ -12,7 +12,10 @@ import { and, eq } from "drizzle-orm";
 import { getAddress } from "viem";
 
 import { type DbExecutor, db } from "@/lib/db/connection";
-import { upsertAttestationEvidence } from "@/lib/db/queries/attestation";
+import {
+  confirmLegacyAttestationFromReceipt,
+  upsertAttestationEvidence,
+} from "@/lib/db/queries/attestation";
 import {
   appendIdentityValidityEvent,
   getIdentityValiditySnapshot,
@@ -47,6 +50,7 @@ interface ValidityTransitionArgs {
   executor?: DbExecutor;
   occurredAt?: string;
   reason?: string | null;
+  revokedRegistryIssuanceId?: string;
   source: ValidityTransitionSource;
   sourceBlockNumber?: number | null;
   sourceEventId?: string | null;
@@ -148,7 +152,11 @@ export async function recordValidityTransition(
   if (!event) {
     return null;
   }
-  const deliveries = await scheduleValidityDeliveries(event.id, args.executor);
+  const deliveries = await scheduleValidityDeliveries(
+    event.id,
+    args.executor,
+    args.revokedRegistryIssuanceId
+  );
 
   // Drain the queued deliveries in the background. Anything that fails is
   // marked retrying with attempt-count semantics; the scheduler picks it up
@@ -176,10 +184,27 @@ export async function recordChainAttestationConfirmed(args: {
   txHash?: string;
   consent?: OnChainConsentReceipt | null;
 }): Promise<{
-  status: "confirmed" | "revocation_pending" | "revoked" | "unmatched";
+  status: "confirmed" | "revocation_pending" | "revoked" | "unmatched" | "held";
   eventCreated: boolean;
 }> {
   const { attestation } = args;
+  if (
+    !attestation.issuedVerificationId &&
+    args.txHash &&
+    attestation.registryAddress &&
+    attestation.txHash === args.txHash
+  ) {
+    const issuance = await confirmLegacyAttestationFromReceipt(attestation, {
+      commitment: args.commitment,
+      chainAttestationId: args.chainAttestationId,
+      txHash: args.txHash,
+      blockNumber: args.blockNumber,
+    });
+    return {
+      status: issuance ? "held" : "unmatched",
+      eventCreated: false,
+    };
+  }
   if (
     !attestation.issuedVerificationId ||
     attestation.issuedCommitment !== args.commitment
@@ -195,6 +220,7 @@ export async function recordChainAttestationConfirmed(args: {
       .get();
     if (
       !issued ||
+      issued.issuedVerificationId !== verificationId ||
       issued.issuedCommitment !== args.commitment ||
       (issued.chainAttestationId &&
         issued.chainAttestationId !== args.chainAttestationId)

@@ -143,11 +143,20 @@ async function refreshSubmittedAttestation(attestation: BlockchainAttestation) {
           txHash: attestation.txHash,
           consent: validation.consent,
         });
+        if (confirmed.status === "held") {
+          return {
+            status: "revocation_pending",
+            blockNumber: txStatus.blockNumber,
+          };
+        }
         if (confirmed.status !== "unmatched") {
           return {
             status: confirmed.status,
             blockNumber: txStatus.blockNumber,
           };
+        }
+        if (!attestation.issuedCommitment) {
+          return { status: "submitted", pending: true };
         }
       }
       errorMessage =
@@ -193,8 +202,13 @@ export const attestationRouter = router({
         networks.map(({ id }) => id)
       ),
       Promise.all(
-        networks.map(({ id }) =>
-          getSubmittedBlockchainAttestation(ctx.userId, id)
+        networks.map(({ id, contracts }) =>
+          getSubmittedBlockchainAttestation(
+            ctx.userId,
+            id,
+            undefined,
+            contracts.identityRegistry
+          )
         )
       ),
     ]);

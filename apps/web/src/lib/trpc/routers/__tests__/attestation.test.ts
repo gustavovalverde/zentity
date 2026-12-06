@@ -5,6 +5,7 @@
 import type { SecurityPosture } from "@zentity/sdk/protocol";
 import type { Session } from "@/lib/auth/auth-config";
 
+import { eq } from "drizzle-orm";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { rateLimiters } = vi.hoisted(() => ({
@@ -991,6 +992,71 @@ describe("attestation router", () => {
     await expect(
       caller.refresh({ networkId: "confidential_sepolia" })
     ).resolves.toMatchObject({ status: "confirmed" });
+    expect(provider.checkTransaction).toHaveBeenCalledExactlyOnceWith(TX_HASH);
+    expect(mockRecordChainAttestationConfirmed).toHaveBeenCalledWith(
+      expect.objectContaining({
+        attestation: submitted,
+        chainAttestationId: "7",
+      })
+    );
+  });
+
+  it("keeps a mined legacy submission eligible for reconciliation", async () => {
+    const { db } = await import("@/lib/db/connection");
+    const { blockchainAttestations } = await import("@/lib/db/schema/identity");
+    const { createTestUser } = await import("@/test-utils/db-test-utils");
+    const userId = await createTestUser();
+    const submitted = await db
+      .insert(blockchainAttestations)
+      .values({
+        userId,
+        registryAddress: IDENTITY_REGISTRY.toLowerCase(),
+        networkId: "confidential_sepolia",
+        chainId: 11_155_111,
+        status: "submitted",
+        txHash: TX_HASH,
+        walletAddress: WALLET_A,
+      })
+      .returning()
+      .get();
+    const provider = createProviderMock({
+      getAttestationStatus: vi.fn().mockResolvedValue({
+        isAttested: true,
+        proofSetHash: PROOF_SET_HASH,
+        attestationId: 7n,
+      }),
+    });
+    mockCreateProvider.mockReturnValue(provider);
+    mockListSubmittedBlockchainAttestations.mockResolvedValueOnce([submitted]);
+    mockGetBlockchainAttestationByUserAndNetwork.mockResolvedValue({
+      id: "other-issuance",
+      status: "pending",
+    });
+
+    const actual = await vi.importActual<
+      typeof import("@/lib/identity/validity/transition")
+    >("@/lib/identity/validity/transition");
+    mockRecordChainAttestationConfirmed.mockImplementationOnce(
+      actual.recordChainAttestationConfirmed
+    );
+    const caller = await createCaller(authedSession);
+    await expect(
+      caller.refresh({ networkId: "confidential_sepolia" })
+    ).resolves.toMatchObject({ status: "revocation_pending" });
+    await expect(
+      db
+        .select()
+        .from(blockchainAttestations)
+        .where(eq(blockchainAttestations.id, submitted.id))
+        .get()
+    ).resolves.toMatchObject({
+      status: "confirmed",
+      issuedCommitment: PROOF_SET_HASH,
+      chainAttestationId: "7",
+      issuedVerificationId: null,
+      reconciliationReason: "legacy_unmatched",
+    });
+    expect(mockUpdateBlockchainAttestationFailed).not.toHaveBeenCalled();
     expect(provider.checkTransaction).toHaveBeenCalledExactlyOnceWith(TX_HASH);
     expect(mockRecordChainAttestationConfirmed).toHaveBeenCalledWith(
       expect.objectContaining({

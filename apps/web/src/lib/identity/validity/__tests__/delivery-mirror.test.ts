@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mockWriteMirrorCompliance = vi.fn();
@@ -8,6 +8,8 @@ const mockWriteMirrorRevocation = vi.fn();
 
 const mockRevokeAttestation = vi.fn();
 const mockRegistryStatus = vi.fn();
+const mockCheckTransaction = vi.fn();
+const mockValidateAttestationTransaction = vi.fn();
 const registryAddress = "0x0000000000000000000000000000000000000001";
 const mockNetwork = {
   chainId: 11_155_111,
@@ -17,6 +19,8 @@ vi.mock("@/lib/blockchain/attestation/providers", () => ({
   canCreateProvider: () => true,
   createProvider: () => ({
     getAttestationStatus: mockRegistryStatus,
+    checkTransaction: mockCheckTransaction,
+    validateAttestationTransaction: mockValidateAttestationTransaction,
     revokeAttestation: mockRevokeAttestation,
   }),
 }));
@@ -355,7 +359,60 @@ describe("identity validity mirror deliveries", () => {
     });
   });
 
-  it("does not revoke a new registry owner from an old delivery", async () => {
+  it("revokes a mined legacy submission even if fanout runs before refresh", async () => {
+    const { userId, attestationId } = await seedConfirmedAttestation();
+    const txHash = `0x${"b".repeat(64)}`;
+    const commitment = `0x${"c".repeat(64)}`;
+    await db
+      .update(blockchainAttestations)
+      .set({
+        status: "submitted",
+        txHash,
+        submittedAt: "2020-01-01T00:00:00.000Z",
+        updatedAt: "2020-01-01T00:00:00.000Z",
+      })
+      .where(eq(blockchainAttestations.id, attestationId))
+      .run();
+    const { eventId } = await revokeIdentity(userId, "admin", "fraud", "admin");
+    mockRegistryStatus.mockResolvedValue({
+      isAttested: true,
+      attestationId: 7n,
+      proofSetHash: commitment,
+    });
+    mockCheckTransaction.mockResolvedValue({
+      confirmed: true,
+      blockNumber: 54,
+    });
+    mockValidateAttestationTransaction.mockResolvedValue({
+      verdict: "valid",
+      commitment,
+    });
+
+    await expect(
+      deliverPendingValidityDeliveries({
+        eventId: eventId ?? "",
+        targets: ["blockchain_attestation_revocation"],
+      })
+    ).resolves.toMatchObject({ delivered: 1 });
+    expect(mockCheckTransaction).toHaveBeenCalledExactlyOnceWith(txHash);
+    expect(mockRevokeAttestation).toHaveBeenCalledExactlyOnceWith(
+      "0x0000000000000000000000000000000000000003",
+      7n
+    );
+    await expect(
+      db
+        .select()
+        .from(blockchainAttestations)
+        .where(eq(blockchainAttestations.id, attestationId))
+        .get()
+    ).resolves.toMatchObject({
+      status: "revoked",
+      issuedCommitment: commitment,
+      chainAttestationId: "7",
+    });
+  });
+
+  it("preserves the new owner in the registry and mirror", async () => {
     const { userId, verificationId, attestationId } =
       await seedConfirmedAttestation();
     await db
@@ -384,6 +441,24 @@ describe("identity validity mirror deliveries", () => {
       })
     ).resolves.toMatchObject({ delivered: 1 });
     expect(mockRevokeAttestation).not.toHaveBeenCalled();
+
+    const replacement = await seedConfirmedAttestation();
+    await db
+      .update(blockchainAttestations)
+      .set({
+        issuedCommitment: "new",
+        issuedVerificationId: replacement.verificationId,
+        chainAttestationId: "2",
+      })
+      .where(eq(blockchainAttestations.id, replacement.attestationId))
+      .run();
+    await expect(
+      deliverPendingValidityDeliveries({
+        eventId: result.eventId ?? "",
+        targets: ["mirror_revocation_write"],
+      })
+    ).resolves.toMatchObject({ delivered: 1 });
+    expect(mockWriteMirrorRevocation).not.toHaveBeenCalled();
   });
 
   it.each([false, true])(
@@ -548,6 +623,27 @@ describe("identity validity mirror deliveries", () => {
       eventId: eventId ?? "",
       targets: ["blockchain_attestation_revocation_fanout" as const],
     };
+    await db.run(sql`CREATE TRIGGER stop_batch BEFORE UPDATE OF registry_revocation_cursor
+      ON identity_validity_events BEGIN SELECT RAISE(ABORT, 'interrupted fanout'); END`);
+    try {
+      await expect(
+        deliverPendingValidityDeliveries(options)
+      ).resolves.toMatchObject({ retrying: 1 });
+      expect(await countScheduled()).toBe(50);
+    } finally {
+      await db.run(sql`DROP TRIGGER stop_batch`);
+    }
+    await db
+      .update(identityValidityDeliveries)
+      .set({ availableAt: "2020-01-01T00:00:00.000Z" })
+      .where(
+        eq(
+          identityValidityDeliveries.target,
+          "blockchain_attestation_revocation_fanout"
+        )
+      )
+      .run();
+
     await expect(
       deliverPendingValidityDeliveries(options)
     ).resolves.toMatchObject({ retrying: 1 });
@@ -610,10 +706,28 @@ describe("identity validity mirror deliveries", () => {
       attestationId: 1n,
       proofSetHash: "legacy",
     });
-    await deliverPendingValidityDeliveries({
-      eventId: result.eventId as string,
-    });
-
+    mockWriteMirrorRevocation.mockResolvedValueOnce({ status: "deferred" });
+    await expect(
+      deliverPendingValidityDeliveries({
+        eventId: result.eventId as string,
+      })
+    ).resolves.toMatchObject({ retrying: 1 });
+    const [mirror] = await db
+      .select()
+      .from(identityValidityDeliveries)
+      .where(eq(identityValidityDeliveries.target, "mirror_revocation_write"))
+      .all();
+    expect(mirror).toMatchObject({ status: "retrying", attemptCount: 0 });
+    await db
+      .update(identityValidityDeliveries)
+      .set({ availableAt: "2020-01-01T00:00:00.000Z" })
+      .where(eq(identityValidityDeliveries.target, "mirror_revocation_write"))
+      .run();
+    await expect(
+      deliverPendingValidityDeliveries({
+        eventId: result.eventId as string,
+      })
+    ).resolves.toMatchObject({ delivered: 1 });
     expect(mockWriteMirrorRevocation).toHaveBeenCalledWith(attestationId);
   });
 });
