@@ -1,9 +1,21 @@
 import { createHash, randomUUID } from "node:crypto";
 
+import { BackendType, Barretenberg } from "@aztec-foundation/bb.js";
 import { createClient } from "@libsql/client";
 import { encode } from "@msgpack/msgpack";
 import { type APIRequestContext, type Page, request } from "@playwright/test";
+import { bytesToHex, numberToBytes } from "viem";
 
+import { computeFheBundleFingerprint } from "../../src/lib/privacy/fhe/bundle-fingerprint";
+import {
+  deriveBindingSecret,
+  prepareBindingProofInputs,
+} from "../../src/lib/privacy/zk/binding-secret";
+import {
+  HASH_TO_FIELD_INFO,
+  hashToFieldHexFromHex,
+} from "../../src/lib/privacy/zk/hash-to-field";
+import { AuthMode } from "../../src/lib/privacy/zk/proof-types";
 import { createE2EVaultSecret } from "../vault-secret-seed";
 import {
   deriveOpaqueExportKey,
@@ -25,7 +37,7 @@ async function markEmailVerified(email: string) {
   if (!url) {
     throw new Error("E2E database URL is not configured.");
   }
-  const client = createClient({ url });
+  const client = createClient({ url, timeout: 5000 });
   try {
     await client.execute({
       sql: 'UPDATE "user" SET emailVerified = 1 WHERE email = ?',
@@ -36,10 +48,45 @@ async function markEmailVerified(email: string) {
   }
 }
 
+async function vaultBindingCommitment(vaultKey: Uint8Array, userId: string) {
+  const inputs = prepareBindingProofInputs(
+    await deriveBindingSecret({
+      authMode: AuthMode.VAULT,
+      vaultKey,
+      userId,
+      documentHash: "0x00",
+    })
+  );
+  const [secret, subject] = await Promise.all([
+    hashToFieldHexFromHex(
+      inputs.bindingSecretField,
+      HASH_TO_FIELD_INFO.IDENTITY_BINDING_SECRET
+    ),
+    hashToFieldHexFromHex(
+      inputs.userIdHashField,
+      HASH_TO_FIELD_INFO.IDENTITY_USER_ID_HASH
+    ),
+  ]);
+  const bb = await Barretenberg.new({
+    backend: BackendType.Wasm,
+    crsPath: process.env.BB_CRS_PATH ?? "/tmp/.bb-crs",
+  });
+  try {
+    const { hash } = await bb.poseidon2Hash({
+      inputs: [secret, subject].map((value) =>
+        numberToBytes(BigInt(value), { size: 32 })
+      ),
+    });
+    return bytesToHex(hash);
+  } finally {
+    await bb.destroy();
+  }
+}
+
 export async function storeVaultSecret(
   api: APIRequestContext,
   params: Parameters<typeof createE2EVaultSecret>[0] & {
-    publicKeyFingerprint?: string;
+    bundleFingerprint?: string;
     vaultRootId?: string;
   }
 ): Promise<Uint8Array> {
@@ -62,7 +109,11 @@ export async function storeVaultSecret(
       data: {
         secretId: params.secretId,
         secretType: params.secretType,
-        publicKeyFingerprint: params.publicKeyFingerprint,
+        bundleFingerprint: params.bundleFingerprint,
+        credentialBindingCommitment:
+          params.secretType === "fhe_keys"
+            ? await vaultBindingCommitment(dek, params.userId)
+            : undefined,
         vaultRootId: params.vaultRootId,
         blobRef: createHash("sha256").update(params.secretId).digest("hex"),
         blobHash: createHash("sha256")
@@ -128,16 +179,20 @@ export async function createPasswordVaultUser(
 
   const vaultRootId = randomUUID();
   const publicKey = new Uint8Array(32);
+  const serverKey = new Uint8Array(32);
   const vaultKey = await storeVaultSecret(api, {
     secretId: vaultRootId,
-    publicKeyFingerprint: createHash("sha256").update(publicKey).digest("hex"),
+    bundleFingerprint: await computeFheBundleFingerprint({
+      publicKey,
+      serverKey,
+    }),
     secretType: "fhe_keys",
     userId,
     envelopeFormat: "msgpack",
     plaintext: encode({
       clientKey: new Uint8Array(32),
       publicKey,
-      serverKey: new Uint8Array(32),
+      serverKey,
       createdAt: new Date().toISOString(),
     }),
     wrapWith: { type: "opaque", exportKey },

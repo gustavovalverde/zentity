@@ -4,16 +4,37 @@ import type { OpaquePluginOptions, PasswordChangeVia } from "./types";
 import { randomBytes } from "node:crypto";
 
 import { ready, server } from "@serenity-kit/opaque";
+import { TRPCError } from "@trpc/server";
 import { APIError, type BetterAuthPlugin } from "better-auth";
 import {
   createAuthEndpoint,
+  getSessionFromCtx,
   sensitiveSessionMiddleware,
 } from "better-auth/api";
 import { setSessionCookie } from "better-auth/cookies";
+import { and, desc, eq, gt } from "drizzle-orm";
 import { z } from "zod";
 
 import { replaceSessionAuthenticationContext } from "@/lib/auth/auth-context";
+import {
+  checkRecoveryFactorChange,
+  REVERIFICATION_REQUIRED,
+} from "@/lib/auth/recovery-factors";
 import { isServiceAccountEmail } from "@/lib/auth/service-account";
+import { db } from "@/lib/db/connection";
+import {
+  getEncryptedSecretByUserAndType,
+  getSecretWrappersBySecretId,
+} from "@/lib/db/queries/privacy";
+import { accounts, verifications } from "@/lib/db/schema/auth";
+import {
+  OPAQUE_CREDENTIAL_ID,
+  RECOVERY_KEY_CREDENTIAL_ID,
+  VAULT_ROOT_SECRET_TYPE,
+  wrappedDekSchema,
+} from "@/lib/privacy/secrets/catalog";
+import { runSecretBlobTransaction } from "@/lib/privacy/secrets/uploads.server";
+import { changeVaultWrapper } from "@/lib/privacy/secrets/wrappers.server";
 
 import { finishOpaqueLogin, OpaqueLoginError, startOpaqueLogin } from "./login";
 import {
@@ -28,6 +49,12 @@ import {
   validateBase64LengthRange,
 } from "./validation";
 
+const passwordWrapperSchema = z.object({
+  secretId: z.string().min(1),
+  wrappedDek: wrappedDekSchema,
+  wrapperVersion: z.number().int().nonnegative(),
+});
+
 const RESET_TOKEN_PREFIX = "opaque-reset";
 const SIGNUP_TOKEN_PREFIX = "opaque-signup";
 const DEFAULT_RESET_TOKEN_EXPIRY = 60 * 60;
@@ -35,6 +62,20 @@ const DEFAULT_SIGNUP_TOKEN_EXPIRY = 15 * 60; // 15 minutes for sign-up
 
 const normalizeIdentifier = (identifier: string) =>
   identifier.trim().toLowerCase();
+
+function findResetVerification(token: string) {
+  return db
+    .select()
+    .from(verifications)
+    .where(
+      and(
+        eq(verifications.identifier, `${RESET_TOKEN_PREFIX}:${token}`),
+        gt(verifications.expiresAt, new Date())
+      )
+    )
+    .orderBy(desc(verifications.createdAt))
+    .get();
+}
 
 function buildResetUrl(params: {
   baseURL: string;
@@ -75,45 +116,165 @@ export const opaque = (options: OpaquePluginOptions) => {
       sessionId: string | null;
       userId: string;
       via: PasswordChangeVia;
-    }
+      vaultWrapper?: z.infer<typeof passwordWrapperSchema> | undefined;
+      resetVerification?: { id: string; identifier: string } | undefined;
+    },
+    afterCommit?: () => Promise<void>
   ) => {
-    // biome-ignore lint/suspicious/noExplicitAny: better-auth internal types omit plugin account fields
-    const internalAdapter: any = ctx.context.internalAdapter;
-    const accounts = (await internalAdapter.findAccounts(
-      params.userId
-    )) as Array<{ id: string; providerId: string }>;
-    const existing = accounts.find((a) => a.providerId === "opaque");
-    const passwordSetMethod =
-      (await options.authorizePasswordChange?.({
-        hasPassword: Boolean(existing),
-        sessionId: params.sessionId,
-        userId: params.userId,
-        via: params.via,
-      })) ?? null;
-    const now = new Date();
+    try {
+      await runSecretBlobTransaction(async (tx) => {
+        const existing = await tx
+          .select()
+          .from(accounts)
+          .where(
+            and(
+              eq(accounts.userId, params.userId),
+              eq(accounts.providerId, "opaque")
+            )
+          )
+          .get();
+        const passwordSetMethod =
+          (await options.authorizePasswordChange?.({
+            hasPassword: Boolean(existing),
+            sessionId: params.sessionId,
+            userId: params.userId,
+            via: params.via,
+          })) ?? null;
+        const root = await getEncryptedSecretByUserAndType(
+          params.userId,
+          VAULT_ROOT_SECRET_TYPE,
+          tx
+        );
+        const wrappers = root
+          ? await getSecretWrappersBySecretId(root.id, tx)
+          : [];
+        const passwordWrapper = wrappers.find(
+          (wrapper) => wrapper.credentialId === OPAQUE_CREDENTIAL_ID
+        );
+        const replacement = params.vaultWrapper;
+        if (passwordWrapper && !replacement) {
+          throw new APIError("CONFLICT", {
+            message:
+              "Open your encrypted data before changing the password that protects it.",
+          });
+        }
+        if (
+          replacement &&
+          (!passwordWrapper ||
+            root?.id !== replacement.secretId ||
+            root.wrapperVersion !== replacement.wrapperVersion)
+        ) {
+          throw new APIError("CONFLICT", {
+            message: "Your vault changed. Please try again.",
+          });
+        }
 
-    if (!existing) {
-      const accountId = ctx.context.generateId({ model: "account" });
-      if (!accountId) {
-        throw new Error("Failed to generate account ID");
+        if (replacement && params.via === "reset") {
+          const decision = await checkRecoveryFactorChange({
+            change: "password",
+            userId: params.userId,
+            sessionId: params.sessionId,
+          });
+          if (!decision.allowed) {
+            throw new APIError("FORBIDDEN", {
+              code: REVERIFICATION_REQUIRED,
+              message:
+                "Confirm your sign-in before resetting the password that protects this vault.",
+            });
+          }
+        }
+        if (params.resetVerification) {
+          const consumed = await tx
+            .delete(verifications)
+            .where(
+              and(
+                eq(verifications.id, params.resetVerification.id),
+                eq(
+                  verifications.identifier,
+                  params.resetVerification.identifier
+                ),
+                gt(verifications.expiresAt, new Date())
+              )
+            )
+            .returning({ id: verifications.id })
+            .get();
+          if (!consumed) {
+            throw new APIError("BAD_REQUEST", {
+              message: "Invalid reset token",
+            });
+          }
+          await tx
+            .delete(verifications)
+            .where(
+              eq(verifications.identifier, params.resetVerification.identifier)
+            )
+            .run();
+        }
+        const now = new Date();
+        const record = {
+          registrationRecord: params.registrationRecord,
+          passwordSetMethod,
+          updatedAt: now,
+        };
+        if (existing) {
+          await tx
+            .update(accounts)
+            .set(record)
+            .where(eq(accounts.id, existing.id))
+            .run();
+        } else {
+          const accountId = ctx.context.generateId({ model: "account" });
+          if (!accountId) {
+            throw new Error("Failed to generate account ID");
+          }
+          await tx
+            .insert(accounts)
+            .values({
+              ...record,
+              id: accountId,
+              accountId,
+              providerId: "opaque",
+              userId: params.userId,
+              createdAt: now,
+            })
+            .run();
+        }
+        if (replacement) {
+          await changeVaultWrapper(
+            tx,
+            params.userId,
+            {
+              add: {
+                secretId: replacement.secretId,
+                userId: params.userId,
+                credentialId: OPAQUE_CREDENTIAL_ID,
+                kekSource: "opaque",
+                wrappedDek: replacement.wrappedDek,
+              },
+            },
+            () => {
+              // The account check above authorizes the password and its wrapper together.
+              if (params.via === "sign_up" || !passwordSetMethod) {
+                throw new APIError("FORBIDDEN", {
+                  message:
+                    "Confirm your sign-in before replacing this wrapper.",
+                });
+              }
+            }
+          );
+        }
+      }, afterCommit);
+    } catch (error) {
+      if (error instanceof TRPCError) {
+        throw new APIError(
+          error.code === "CONFLICT" ? "CONFLICT" : "BAD_REQUEST",
+          {
+            message: error.message,
+          }
+        );
       }
-      await internalAdapter.createAccount({
-        accountId,
-        providerId: "opaque",
-        userId: params.userId,
-        registrationRecord: params.registrationRecord,
-        passwordSetMethod,
-        createdAt: now,
-        updatedAt: now,
-      });
-      return;
+      throw error;
     }
-
-    await internalAdapter.updateAccount(existing.id, {
-      registrationRecord: params.registrationRecord,
-      passwordSetMethod,
-      updatedAt: now,
-    });
   };
 
   return {
@@ -262,6 +423,7 @@ export const opaque = (options: OpaquePluginOptions) => {
           method: "POST",
           body: z.object({
             registrationRecord: z.base64url(),
+            vaultWrapper: passwordWrapperSchema.optional(),
           }),
           use: [sensitiveSessionMiddleware],
         },
@@ -281,21 +443,26 @@ export const opaque = (options: OpaquePluginOptions) => {
           }
 
           const sessionId = ctx.context.session?.session?.id;
-          await storePassword(ctx, {
-            registrationRecord: ctx.body.registrationRecord,
-            sessionId: sessionId ?? null,
-            userId,
-            via: "registration",
-          });
-
-          if (sessionId) {
-            await replaceSessionAuthenticationContext({
+          await storePassword(
+            ctx,
+            {
+              registrationRecord: ctx.body.registrationRecord,
+              sessionId: sessionId ?? null,
               userId,
-              loginMethod: "opaque",
-              sourceKind: "better_auth",
-              sessionId,
-            });
-          }
+              via: "registration",
+              vaultWrapper: ctx.body.vaultWrapper,
+            },
+            async () => {
+              if (sessionId) {
+                await replaceSessionAuthenticationContext({
+                  userId,
+                  loginMethod: "opaque",
+                  sourceKind: "better_auth",
+                  sessionId,
+                });
+              }
+            }
+          );
 
           return ctx.json({ success: true });
         }
@@ -517,11 +684,8 @@ export const opaque = (options: OpaquePluginOptions) => {
             "registration request"
           );
 
-          const verification =
-            await ctx.context.internalAdapter.findVerificationValue(
-              `${RESET_TOKEN_PREFIX}:${ctx.body.token}`
-            );
-          if (!verification || verification.expiresAt < new Date()) {
+          const verification = await findResetVerification(ctx.body.token);
+          if (!verification) {
             throw new APIError("BAD_REQUEST", {
               message: "Invalid reset token",
             });
@@ -533,7 +697,31 @@ export const opaque = (options: OpaquePluginOptions) => {
             registrationRequest: ctx.body.registrationRequest,
           });
 
-          return { challenge: registrationResponse };
+          const root = await getEncryptedSecretByUserAndType(
+            verification.value,
+            VAULT_ROOT_SECRET_TYPE
+          );
+          const wrappers = root
+            ? await getSecretWrappersBySecretId(root.id)
+            : [];
+          const passwordOpensVault = wrappers.some(
+            ({ credentialId }) => credentialId === OPAQUE_CREDENTIAL_ID
+          );
+          const recovery = wrappers.find(
+            ({ credentialId }) => credentialId === RECOVERY_KEY_CREDENTIAL_ID
+          );
+          return {
+            challenge: registrationResponse,
+            vault:
+              root && passwordOpensVault
+                ? {
+                    secretId: root.id,
+                    userId: verification.value,
+                    wrapperVersion: root.wrapperVersion,
+                    recoveryWrappedDek: recovery?.wrappedDek ?? null,
+                  }
+                : null,
+          };
         }
       ),
       completeReset: createAuthEndpoint(
@@ -543,6 +731,7 @@ export const opaque = (options: OpaquePluginOptions) => {
           body: z.object({
             token: z.string().min(1),
             registrationRecord: z.base64url(),
+            vaultWrapper: passwordWrapperSchema.optional(),
           }),
         },
         async (ctx) => {
@@ -553,39 +742,47 @@ export const opaque = (options: OpaquePluginOptions) => {
             "registration record"
           );
 
-          // Consumed before any write so concurrent redemptions of one token
-          // cannot both reset. A failure after this point burns the token.
-          const verification =
-            await ctx.context.internalAdapter.consumeVerificationValue(
-              `${RESET_TOKEN_PREFIX}:${ctx.body.token}`
-            );
+          const verification = await findResetVerification(ctx.body.token);
           if (!verification) {
             throw new APIError("BAD_REQUEST", {
               message: "Invalid reset token",
             });
           }
 
-          await storePassword(ctx, {
-            registrationRecord: ctx.body.registrationRecord,
-            sessionId: null,
-            userId: verification.value,
-            via: "reset",
-          });
+          const session = await getSessionFromCtx(ctx);
+          await storePassword(
+            ctx,
+            {
+              registrationRecord: ctx.body.registrationRecord,
+              sessionId:
+                session?.user.id === verification.value
+                  ? session.session.id
+                  : null,
+              userId: verification.value,
+              via: "reset",
+              vaultWrapper: ctx.body.vaultWrapper,
+              resetVerification: {
+                id: verification.id,
+                identifier: verification.identifier,
+              },
+            },
+            async () => {
+              if (options.onPasswordReset) {
+                const user = await ctx.context.internalAdapter.findUserById(
+                  verification.value
+                );
+                if (user) {
+                  await options.onPasswordReset({ user }, ctx.request);
+                }
+              }
 
-          if (options.onPasswordReset) {
-            const user = await ctx.context.internalAdapter.findUserById(
-              verification.value
-            );
-            if (user) {
-              await options.onPasswordReset({ user }, ctx.request);
+              if (options.revokeSessionsOnPasswordReset) {
+                await ctx.context.internalAdapter.deleteUserSessions(
+                  verification.value
+                );
+              }
             }
-          }
-
-          if (options.revokeSessionsOnPasswordReset) {
-            await ctx.context.internalAdapter.deleteUserSessions(
-              verification.value
-            );
-          }
+          );
 
           return ctx.json({ success: true });
         }

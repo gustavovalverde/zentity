@@ -23,7 +23,7 @@ We need a privacy-preserving way to store FHE keys without the server ever holdi
 
 Chosen option: generate FHE keys in the browser and store them server-side as a credential-wrapped encrypted secret.
 
-A KEK (derived from passkey PRF, OPAQUE export key, or recovery key via HKDF) wraps a random DEK, which encrypts the FHE key bundle. The server stores only the encrypted blob and per-credential wrappers (with `kek_source` indicating the method: `prf`, `opaque`, or `recovery_key`), and associates a `key_id` for FHE service registration.
+The browser derives a KEK from passkey PRF, an OPAQUE export key, or a recovery key via HKDF. That KEK wraps the random DEK that encrypts the FHE key bundle. The server stores the encrypted blob and its wrappers. Each wrapper records its source as `prf`, `opaque`, or `recovery_key`. The vault root also stores the reserved FHE registration ID, a fingerprint of the public and evaluation keys, and an identity-binding commitment.
 
 A wallet signature never derives a KEK. ECDSA allows many valid signatures for one message, an EIP-712 signature names no requesting origin, and a signature is not secret once a page has seen it. A wallet-only account adds a passkey or a recovery key at the verification preflight, before its first FHE enrollment.
 

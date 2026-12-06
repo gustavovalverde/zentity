@@ -16,12 +16,16 @@ import {
 } from "@/components/ui/field";
 import { InputGroup, InputGroupInput } from "@/components/ui/input-group";
 import { Spinner } from "@/components/ui/spinner";
+import { Textarea } from "@/components/ui/textarea";
 import { reportRejection } from "@/lib/async-handler";
 import { authClient } from "@/lib/auth/auth-client";
+import { withPasskeyConfirmation } from "@/lib/auth/passkey/client";
 import {
   getPasswordLengthError,
   PASSWORD_MIN_LENGTH,
 } from "@/lib/auth/password";
+import { parseRecoveryKey } from "@/lib/privacy/credentials/recovery-key";
+import { rewrapVaultForPasswordReset } from "@/lib/privacy/secrets/vault";
 
 interface ResetPasswordFormProps {
   token: string;
@@ -31,6 +35,9 @@ export function ResetPasswordForm({ token }: Readonly<ResetPasswordFormProps>) {
   const router = useRouter();
   const passwordId = useId();
   const confirmPasswordId = useId();
+  const recoveryKeyId = useId();
+  const [needsRecoveryKey, setNeedsRecoveryKey] = useState(false);
+  const [recoveryWords, setRecoveryWords] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [breachCheckKey, setBreachCheckKey] = useState(0);
@@ -53,10 +60,27 @@ export function ResetPasswordForm({ token }: Readonly<ResetPasswordFormProps>) {
       setError(null);
 
       try {
-        const result = await authClient.opaque.resetPassword({
-          newPassword: value.password,
-          token,
-        });
+        const result = await withPasskeyConfirmation(() =>
+          authClient.opaque.resetPassword({
+            newPassword: value.password,
+            token,
+            prepareWrapper: (vault, exportKey) => {
+              if (!vault.recoveryWrappedDek) {
+                throw new Error(
+                  "This password opens your encrypted data. Sign in with a credential that can open the vault before changing it."
+                );
+              }
+              setNeedsRecoveryKey(true);
+              const key = parseRecoveryKey(recoveryWords);
+              if (!key) {
+                throw new Error(
+                  "Enter your 24-word recovery key to reset this password."
+                );
+              }
+              return rewrapVaultForPasswordReset(vault, key, exportKey);
+            },
+          })
+        );
 
         if (!result.data || result.error) {
           const message = result.error?.message || "Failed to reset password.";
@@ -125,6 +149,20 @@ export function ResetPasswordForm({ token }: Readonly<ResetPasswordFormProps>) {
           <AlertDescription>{error}</AlertDescription>
         </Alert>
       ) : null}
+
+      {needsRecoveryKey && (
+        <Field>
+          <FieldLabel htmlFor={recoveryKeyId}>Recovery key</FieldLabel>
+          <Textarea
+            autoComplete="off"
+            disabled={isLoading}
+            id={recoveryKeyId}
+            onChange={(event) => setRecoveryWords(event.target.value)}
+            spellCheck={false}
+            value={recoveryWords}
+          />
+        </Field>
+      )}
 
       <FieldGroup>
         <form.Field

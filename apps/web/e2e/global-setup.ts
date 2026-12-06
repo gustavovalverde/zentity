@@ -1,25 +1,15 @@
 import { spawnSync } from "node:child_process";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { BackendType, Barretenberg } from "@aztec-foundation/bb.js";
 import { createClient } from "@libsql/client";
 import { decode, encode } from "@msgpack/msgpack";
 import { type APIResponse, request } from "@playwright/test";
-import { bytesToHex, numberToBytes } from "viem";
 
 import { loginMethodToAmr } from "../src/lib/assurance/oidc-claims";
-import {
-  deriveBindingSecret,
-  prepareBindingProofInputs,
-} from "../src/lib/privacy/zk/binding-secret";
-import {
-  HASH_TO_FIELD_INFO,
-  hashToFieldHexFromHex,
-} from "../src/lib/privacy/zk/hash-to-field";
-import { AuthMode } from "../src/lib/privacy/zk/proof-types";
+import { computeFheBundleFingerprint } from "../src/lib/privacy/fhe/bundle-fingerprint";
 import {
   deriveOpaqueExportKey,
   ensureOpaquePasswordRegistration,
@@ -236,10 +226,6 @@ function escapeSqlString(value: string): string {
   return value.replaceAll("'", "''");
 }
 
-function sha256Hex(bytes: Uint8Array): string {
-  return createHash("sha256").update(bytes).digest("hex");
-}
-
 function randomBytes32Hex(): string {
   return `0x${randomBytes(32).toString("hex")}`;
 }
@@ -351,62 +337,6 @@ async function buildSeedFheKeys() {
   }
 }
 
-async function seedVaultBinding(
-  api: ApiContext,
-  vaultKey: Uint8Array,
-  userId: string,
-  secretId: string
-) {
-  const inputs = prepareBindingProofInputs(
-    await deriveBindingSecret({
-      authMode: AuthMode.VAULT,
-      vaultKey,
-      userId,
-      documentHash: "0x00",
-    })
-  );
-  const [secret, subject] = await Promise.all([
-    hashToFieldHexFromHex(
-      inputs.bindingSecretField,
-      HASH_TO_FIELD_INFO.IDENTITY_BINDING_SECRET
-    ),
-    hashToFieldHexFromHex(
-      inputs.userIdHashField,
-      HASH_TO_FIELD_INFO.IDENTITY_USER_ID_HASH
-    ),
-  ]);
-  const bb = await Barretenberg.new({
-    backend: BackendType.Wasm,
-    crsPath: process.env.BB_CRS_PATH ?? "/tmp/.bb-crs",
-  });
-  let commitment: string;
-  try {
-    const { hash } = await bb.poseidon2Hash({
-      inputs: [secret, subject].map((value) =>
-        numberToBytes(BigInt(value), { size: 32 })
-      ),
-    });
-    commitment = bytesToHex(hash);
-  } finally {
-    await bb.destroy();
-  }
-  const response = await postWithRetries(
-    api,
-    "/api/trpc/credentialBindings.register",
-    {
-      secretId,
-      credentialKind: "opaque",
-      credentialId: "opaque",
-      credentialBindingCommitment: commitment,
-    }
-  );
-  if (!response.ok()) {
-    throw new Error(
-      `Seed vault binding failed: ${response.status()} ${await response.text()}`
-    );
-  }
-}
-
 async function seedFheKeySecret(
   api: ApiContext,
   dbUrl: string,
@@ -418,7 +348,7 @@ async function seedFheKeySecret(
   const vaultRootId = randomUUID();
   const vaultKey = await storeVaultSecret(api, {
     envelopeFormat: "msgpack",
-    publicKeyFingerprint: sha256Hex(keys.publicKey),
+    bundleFingerprint: await computeFheBundleFingerprint(keys),
     plaintext: encode({ ...keys, createdAt: new Date().toISOString() }),
     secretId: vaultRootId,
     secretType: "fhe_keys",
@@ -427,7 +357,6 @@ async function seedFheKeySecret(
   });
 
   if (SHOULD_PROMOTE_WEB3_AUTH) {
-    await seedVaultBinding(api, vaultKey, userId, vaultRootId);
     const response = await api.post("/api/fhe/keys/register", {
       data: Buffer.from(
         encode({

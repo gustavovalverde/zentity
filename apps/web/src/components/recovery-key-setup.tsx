@@ -10,10 +10,8 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
 import { Spinner } from "@/components/ui/spinner";
 import { asyncHandler } from "@/lib/async-handler";
-import { withPasskeyConfirmation } from "@/lib/auth/passkey/client";
 import { generateRecoveryKey } from "@/lib/privacy/credentials/recovery-key";
 import { addVaultCredential, type VaultKey } from "@/lib/privacy/secrets/vault";
-import { deriveVaultBindingCommitment } from "@/lib/privacy/zk/prove";
 
 function recoveryKeyText(words: string[]): string {
   const numbered = words.map((word, index) => `${index + 1}. ${word}`);
@@ -29,20 +27,14 @@ function recoveryKeyText(words: string[]): string {
 }
 
 /**
- * Wrap the vault key for a recovery key and register the vault's identity
- * binding under it, so the recovery key alone can prove identity binding.
+ * Wrap the vault key for a recovery key.
  */
 export async function addRecoveryKey(
   vaultKey: VaultKey,
   recoveryKey: Uint8Array
 ): Promise<void> {
   const material = { type: "recovery_key", recoveryKey } as const;
-  const commitment = await deriveVaultBindingCommitment(vaultKey);
-  await withPasskeyConfirmation(() =>
-    addVaultCredential(vaultKey, material, {
-      credentialBindingCommitment: commitment,
-    })
-  );
+  await addVaultCredential(vaultKey, material);
 }
 
 /**

@@ -91,10 +91,6 @@ const vaultMocks = vi.hoisted(() => ({
 
 vi.mock("@/lib/privacy/secrets/vault", () => vaultMocks);
 
-vi.mock("@/lib/privacy/zk/binding-context", () => ({
-  registerVaultBinding: vi.fn().mockResolvedValue(undefined),
-}));
-
 vi.mock("@/lib/auth/redirect", () => ({ redirectTo: vi.fn() }));
 
 vi.mock("@/components/recovery-key-setup", () => ({

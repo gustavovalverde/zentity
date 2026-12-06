@@ -26,7 +26,7 @@ All POST endpoints accept **MessagePack** payloads (`application/msgpack`), opti
 
 - `GET /health` - service health
 - `GET /build-info` - build metadata
-- `POST /keys/register` registers public and server keys under the supplied UUID `keyId`. Retries with that ID return the first registration.
+- `POST /keys/register` registers public and server keys under the supplied UUID `keyId`. The reservation authenticates the ID, bundle fingerprint, and expiration. Valid retries with that ID return the first registration.
 - `POST /keys/retire` removes both keys for a `keyId` and blocks delayed registration under that ID for 24 hours. Key writes prune expired retirement records.
 - `POST /encrypt-batch` - encrypt any non-empty subset of `dobDays`, `countryCode`, `complianceLevel`, and `livenessScore`
 - `POST /verify-age-from-dob` - check an encrypted `dobDays` against a minimum age
@@ -45,13 +45,7 @@ Keys and ciphertexts cross the wire in tfhe's versioned `safe_serialization` for
 Use the same `INTERNAL_SERVICE_TOKEN` that `pnpm setup` writes to
 `apps/web/.env` when starting the service with `cargo run`.
 
-For standalone development without a web app, run the service on loopback.
-
-```bash
-HOST=127.0.0.1 FHE_ALLOW_UNAUTHENTICATED_LOCAL=true cargo run
-```
-
-The default port is 5001. Production always requires a token.
+Set that environment variable before running `cargo run`. The default port is 5001.
 
 ## Configuration
 
@@ -59,5 +53,3 @@ The default port is 5001. Production always requires a token.
 - `FHE_KEYS_DIR` - ReDB directory for persisted keys
 - `FHE_BODY_LIMIT_MB` - max request body size after decompression (default: `96`; must exceed the largest registered server key, about 60 MB with tfhe 1.8)
 - `INTERNAL_SERVICE_TOKEN` - shared token required for protected routes
-- `FHE_ALLOW_UNAUTHENTICATED_LOCAL` - opt out on a loopback address in development
-- `INTERNAL_SERVICE_TOKEN_REQUIRED` - require a token even when the local opt-out is set

@@ -1,14 +1,10 @@
 "use client";
 
 import { recordClientMetric } from "@/lib/observability/client-metrics";
-import { sha256Hex } from "@/lib/privacy/primitives/symmetric";
+
+import { computeFheBundleFingerprint } from "./bundle-fingerprint";
 
 /** SHA-256 fingerprint of an FHE public key; detects server-side key substitution. */
-export function computePublicKeyFingerprint(
-  publicKey: Uint8Array
-): Promise<string> {
-  return sha256Hex(publicKey);
-}
 
 interface WorkerRequest {
   id: number;
@@ -53,7 +49,7 @@ interface RawKeygenResult {
 }
 
 export interface FheKeygenResult extends RawKeygenResult {
-  publicKeyFingerprint: string;
+  bundleFingerprint: string;
 }
 
 const FHE_KEYGEN_TIMEOUT_MS = 120_000;
@@ -167,10 +163,8 @@ export async function generateFheKeyMaterialInWorker(): Promise<FheKeygenResult>
     worker.postMessage(payload);
   });
 
-  const publicKeyFingerprint = await computePublicKeyFingerprint(
-    raw.storedKeys.publicKey
-  );
-  return { ...raw, publicKeyFingerprint };
+  const bundleFingerprint = await computeFheBundleFingerprint(raw.storedKeys);
+  return { ...raw, bundleFingerprint };
 }
 
 /**

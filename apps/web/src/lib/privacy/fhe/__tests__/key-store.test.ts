@@ -1,7 +1,7 @@
 import { encode } from "@msgpack/msgpack";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { sha256Hex } from "@/lib/privacy/primitives/symmetric";
+import { computeFheBundleFingerprint } from "../bundle-fingerprint";
 
 const secretsMocks = vi.hoisted(() => ({
   storeSecretWithCredential: vi.fn(),
@@ -41,10 +41,10 @@ describe("fhe-key-store", () => {
   });
 
   it("stores the fingerprint with the FHE keys and caches the keys", async () => {
-    const publicKeyFingerprint = await sha256Hex(keys.publicKey);
+    const bundleFingerprint = await computeFheBundleFingerprint(keys);
     await storeFheKeysWithCredential({
       keys,
-      publicKeyFingerprint,
+      bundleFingerprint,
       credential: {
         type: "passkey",
         context: {
@@ -58,24 +58,24 @@ describe("fhe-key-store", () => {
 
     await expect(getStoredFheKeys()).resolves.toEqual(keys);
     expect(secretsMocks.storeSecretWithCredential).toHaveBeenCalledWith(
-      expect.objectContaining({ publicKeyFingerprint })
+      expect.objectContaining({ bundleFingerprint })
     );
     expect(secretsMocks.loadSecret).not.toHaveBeenCalled();
   });
 
-  it("requires a matching public key fingerprint after reloading", async () => {
+  it("requires a matching bundle fingerprint after reloading", async () => {
     const plaintext = encode(keys);
     secretsMocks.loadSecret.mockResolvedValue({
       secretId: "secret-123",
       plaintext,
-      publicKeyFingerprint: null,
+      bundleFingerprint: null,
     });
     await expect(getStoredFheKeys()).rejects.toThrow("fingerprint mismatch");
 
     secretsMocks.loadSecret.mockResolvedValue({
       secretId: "secret-123",
       plaintext,
-      publicKeyFingerprint: await sha256Hex(keys.publicKey),
+      bundleFingerprint: await computeFheBundleFingerprint(keys),
     });
     await expect(getStoredFheKeys()).resolves.toEqual(keys);
   });

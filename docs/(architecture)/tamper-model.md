@@ -175,11 +175,11 @@ tag = HMAC-SHA256(key, encodeAad([userId, attributeType]) || ciphertext)
 
 The tag is verified with timing-safe comparison on every read. A tampered or substituted ciphertext is rejected before it can be used for any computation. The `encodeAad` function uses length-prefixed encoding to prevent concatenation collisions.
 
-### FHE Public Key Fingerprint
+### FHE Public Bundle Fingerprint
 
-**Threat:** A malicious server replaces the stored FHE public key with one it controls, so all subsequent FHE computations use the attacker's key.
+**Threat:** Registration substitutes either the FHE public key or its evaluation key.
 
-**Control:** The browser computes a SHA-256 fingerprint of the public key during key generation. The server records it on the vault root at creation. Key registration checks the submitted public key against that record, and the browser checks it again when it decrypts the saved key bundle.
+**Control:** The browser declares a digest of both keys when storing the vault. The web route and FHE service compare the submitted bundle with that digest. The internal reservation authenticates the digest, registration ID, and expiration. The server cannot see the private key in the encrypted vault.
 
 ### Secret Blob Client Hash
 
@@ -209,13 +209,11 @@ The previous sections addressed data integrity at the proof and storage layers. 
 
 The controls in this section prevent two categories of attack: duplicate identity registration (Sybil) and unauthorized privilege escalation through consent manipulation. Both exploit the binding between a user account and the claims associated with it.
 
-### Credential Binding Commitment Admission
+### Vault Binding Commitment
 
-**Threat:** A signed-in user registers an arbitrary `base_commitment` and later uses it to satisfy identity-binding proof checks without proving that the commitment came from the credential that protects their FHE key material.
+**Threat:** A later wrapper change replaces the commitment used to verify identity-binding proofs for the same vault.
 
-**Control:** Identity-binding commitments are stored in `credential_binding_commitments`, not on `secret_wrappers`. The only admission path is `credentialBindings.register`, which requires a fresh confirmation of the same credential and an existing FHE key wrapper for the same user, secret, credential ID, and KEK source. A passkey or password confirms through a sign-in, and a passkey also through its registration. The browser proves possession of the recovery key with a derived verifier in the registration request. The server checks its hash against the current vault wrapper. The recovery factor rule guards writes to that wrapper on an account with a passkey. The binding secret derives from the vault key, so every credential of one vault registers the same commitment. Removing a credential from the vault, or resetting the password, revokes its commitment. The ZK verifier reads active credential binding commitments from this table when validating the circuit's public `base_commitment`.
-
-Secret wrappers remain key-custody records only. They should not grow proof-admission fields.
+**Control:** The server records one binding commitment on the FHE root at creation. ZK verification compares the public `base_commitment` to that value. Wrapper changes retain the commitment. Resetting the vault removes it with the root.
 
 ### Sybil and Duplicate Identity Prevention
 

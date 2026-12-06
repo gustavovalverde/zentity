@@ -19,7 +19,7 @@ FHE keys are protected by a two-layer encryption scheme. A Data Encryption Key (
 
 ```mermaid
 flowchart TB
-  Bundle["FHE Key Bundle\nclientKey + publicKey + serverKey (~10 MB)"]
+  Bundle["FHE Key Bundle\nclientKey + publicKey + serverKey (evaluation key about 60 MB compressed)"]
   DEK["DEK (Data Encryption Key)\nAES-256-GCM encrypts the bundle"]
   KEK["KEK (Key Encryption Key)\nWraps the DEK, derived from credential"]
 
@@ -155,7 +155,11 @@ All three credential types use the same unified enrollment path during the defer
 
 ### Atomicity Requirement
 
-Before the verification flow continues, all of the following must hold: a stable key identifier exists (FHE service registration complete), the encrypted FHE key secret exists server-side, at least one valid wrapper exists for the FHE key secret, and the identity bundle references the correct key identifier. The first recovery-key vault write requires a fresh session and commits the vault root, recovery wrapper, and identity binding together. The server records the declared public key fingerprint at creation. The registration endpoint checks the submitted public key against that fingerprint and uses the ID assigned to the root. The FHE service uses the same ID on retries, and deleting the vault queues retirement of its service keys. If any step fails, the user retries preflight, and verification does not start.
+Verification starts after the vault root exists and the identity bundle references its registered FHE key ID. The root, first wrapper, binding commitment, and public bundle fingerprint commit together. A recovery-key enrollment also needs a fresh session.
+
+Registration compares the fingerprint with the submitted public and evaluation keys. The web server signs a reservation for the root's key ID, fingerprint, and expiration using the internal service token. The reservation lasts 10 minutes. The FHE service verifies it before writing keys and keeps each retirement record for 24 hours, longer than the lifetime of a reservation.
+
+After enrollment, every wrapper change checks the recovery-factor rule and updates the wrapper set in one transaction. The mutation checks the root's wrapper version and refuses to leave the vault without an unlocking method. Password rotation stores the new OPAQUE record and replacement wrapper in the same transaction.
 
 ## OAuth Flows
 
@@ -175,9 +179,9 @@ DEK wrapping uses Authenticated Additional Data (AAD) binding the wrapped key to
 
 Every FHE ciphertext stored in encrypted attributes includes an HMAC-SHA256 tag binding the ciphertext to its owner and attribute type. The tag is verified with timing-safe comparison on every read, preventing ciphertext swap attacks where an attacker substitutes one user's encrypted data with another's.
 
-### FHE Public Key Fingerprint
+### FHE Public Bundle Fingerprint
 
-The browser computes a SHA-256 fingerprint during key generation. The server records it on the vault root. The browser checks the fingerprint before using the decrypted public key. See [Tamper Model](<../(architecture)/tamper-model.md#fhe-public-key-fingerprint>) for the threat model.
+The browser hashes the ordered SHA-256 digests of the public and evaluation keys. The server records the result on the vault root at creation. The browser checks it after opening the saved bundle. The web route and FHE service independently check it during key registration. See [Tamper Model](<../(architecture)/tamper-model.md#fhe-public-bundle-fingerprint>).
 
 ### Server-Side FHE Input Validation
 
@@ -189,7 +193,7 @@ The FHE key secret is the vault root, and its DEK is the vault key. Every unlock
 
 The recovery key is 256 bits of browser-generated entropy shown once as 24 BIP-39 words. Its KEK is HKDF-SHA256 with its own info string (`zentity:kek:recovery-key`). The server stores its wrapper and the SHA-256 of a verifier, which the browser derives from the key with another info string (`zentity:verifier:recovery-key`). The verifier lets the key confirm an account recovery (`POST /api/auth/recovery-key/verify`) without the server learning anything that opens the vault. A key that confirmed a recovery loses its verifier but still opens the vault; the recovery page then offers a new key.
 
-On an account that holds a passkey, creating, replacing, or removing the recovery key, detaching a passkey or the password from the vault, resetting the vault, and deleting the account need one of these: a user-verified passkey sign-in in the last 5 minutes (15 for the recovery key, which covers key generation after an enrollment sign-in), an account recovery in the last 10 minutes, or an email link on an account that has nothing else. An account recovery is one recovery code (an email link to an address verified before the sign-in, or the recovery key) plus the password, a wallet, or the other code; a password that a reset by email set never counts. Otherwise the server refuses with `REVERIFICATION_REQUIRED`, and the page asks the user to confirm with their passkey, or with the recovery proofs the session still lacks, and tries again. Accounts without a passkey need only their session, and a vault reset also needs a sign-in in the last 15 minutes.
+On an account that holds a passkey, adding, replacing, or removing a passkey, password, or recovery-key wrapper, resetting the vault, and deleting the account need one of these: a user-verified passkey sign-in in the last 5 minutes (15 for the recovery key, which covers key generation after an enrollment sign-in), an account recovery in the last 10 minutes, or an email link on an account that has nothing else. An account recovery is one recovery code (an email link to an address verified before the sign-in, or the recovery key) plus the password, a wallet, or the other code; a password that a reset by email set never counts. Otherwise the server refuses with `REVERIFICATION_REQUIRED`, and the page asks the user to confirm with their passkey, or with the recovery proofs the session still lacks, and tries again. Accounts without a passkey need only their session, and a vault reset also needs a sign-in in the last 15 minutes.
 
 ## Related Documentation
 

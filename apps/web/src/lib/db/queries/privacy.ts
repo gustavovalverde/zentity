@@ -1,5 +1,4 @@
 import type {
-  CredentialBindingCommitmentRecord,
   EncryptedSecretRecord,
   NewEncryptedAttribute,
   NewProofArtifact,
@@ -18,7 +17,6 @@ import {
   eq,
   inArray,
   isNotNull,
-  isNull,
   or,
   type SQL,
   type SQLWrapper,
@@ -36,7 +34,6 @@ import {
 import { type DbExecutor, db } from "../connection";
 import { isoTimestampNow } from "../schema/auth";
 import {
-  credentialBindingCommitments,
   encryptedAttributes,
   encryptedSecrets,
   fheKeyRetirements,
@@ -126,9 +123,10 @@ export async function getEncryptedSecretById(
 }
 
 export async function getSecretWrappersBySecretId(
-  secretId: string
+  secretId: string,
+  executor: DbExecutor = db
 ): Promise<SecretWrapperRecord[]> {
-  return await db
+  return await executor
     .select()
     .from(secretWrappers)
     .where(eq(secretWrappers.secretId, secretId))
@@ -202,38 +200,6 @@ export async function upsertSecretWrapper(
   return row;
 }
 
-/**
- * Stop a credential from unlocking the vault: delete its wrappers and revoke
- * the identity-binding commitment derived from it.
- */
-export async function detachVaultCredential(
-  userId: string,
-  credentialId: string
-): Promise<void> {
-  await db.transaction(async (tx) => {
-    await tx
-      .delete(secretWrappers)
-      .where(
-        and(
-          eq(secretWrappers.userId, userId),
-          eq(secretWrappers.credentialId, credentialId)
-        )
-      )
-      .run();
-    await tx
-      .update(credentialBindingCommitments)
-      .set({ revokedAt: isoTimestampNow })
-      .where(
-        and(
-          eq(credentialBindingCommitments.userId, userId),
-          eq(credentialBindingCommitments.credentialId, credentialId),
-          isNull(credentialBindingCommitments.revokedAt)
-        )
-      )
-      .run();
-  });
-}
-
 export async function retireStoredSecretBlobs(
   tx: DbExecutor,
   filter: SQL
@@ -270,10 +236,6 @@ export function deleteVaultSecrets(
   executor: Pick<typeof db, "transaction"> = db
 ): Promise<{ blobIds: string[]; hadSecrets: boolean }> {
   return executor.transaction(async (tx) => {
-    await tx
-      .delete(credentialBindingCommitments)
-      .where(inArray(credentialBindingCommitments.userId, userIds))
-      .run();
     await tx
       .delete(secretWrappers)
       .where(inArray(secretWrappers.userId, userIds))
@@ -554,51 +516,6 @@ export async function insertSignedClaim(
     .run();
 }
 
-export async function upsertCredentialBindingCommitment(
-  data: {
-    authContextId?: string | null | undefined;
-    commitment: string;
-    credentialId: string;
-    credentialKind: CredentialBindingCommitmentRecord["credentialKind"];
-    id: string;
-    secretId: string;
-    userId: string;
-  },
-  executor: DbExecutor = db
-): Promise<CredentialBindingCommitmentRecord> {
-  const row = await executor
-    .insert(credentialBindingCommitments)
-    .values({
-      id: data.id,
-      secretId: data.secretId,
-      userId: data.userId,
-      credentialId: data.credentialId,
-      credentialKind: data.credentialKind,
-      commitment: data.commitment,
-      authContextId: data.authContextId ?? null,
-      revokedAt: null,
-    })
-    .onConflictDoUpdate({
-      target: [
-        credentialBindingCommitments.secretId,
-        credentialBindingCommitments.credentialId,
-      ],
-      set: {
-        credentialKind: data.credentialKind,
-        commitment: data.commitment,
-        authContextId: data.authContextId ?? null,
-        revokedAt: null,
-      },
-    })
-    .returning()
-    .get();
-
-  if (!row) {
-    throw new Error("Failed to upsert credential binding commitment");
-  }
-  return row;
-}
-
 export async function recordVaultFheRegistration(data: {
   userId: string;
   secretId: string;
@@ -629,9 +546,9 @@ export async function getVaultEnrollment(
       secretId: encryptedSecrets.id,
       keyId: encryptedSecrets.registeredFheKeyId,
       registrationId: encryptedSecrets.fheRegistrationId,
-      publicKeyFingerprint: encryptedSecrets.fhePublicKeyFingerprint,
+      bundleFingerprint: encryptedSecrets.fheBundleFingerprint,
       wrapperId: secretWrappers.id,
-      commitment: credentialBindingCommitments.commitment,
+      commitment: encryptedSecrets.bindingCommitment,
     })
     .from(encryptedSecrets)
     .leftJoin(
@@ -655,18 +572,6 @@ export async function getVaultEnrollment(
         )
       )
     )
-    .leftJoin(
-      credentialBindingCommitments,
-      and(
-        eq(credentialBindingCommitments.secretId, encryptedSecrets.id),
-        eq(credentialBindingCommitments.userId, userId),
-        eq(
-          credentialBindingCommitments.credentialId,
-          secretWrappers.credentialId
-        ),
-        isNull(credentialBindingCommitments.revokedAt)
-      )
-    )
     .where(
       and(
         eq(encryptedSecrets.userId, userId),
@@ -682,27 +587,20 @@ export async function getVaultEnrollment(
     secretId: root.secretId,
     keyId: root.keyId,
     registrationId: root.registrationId,
-    publicKeyFingerprint: root.publicKeyFingerprint,
+    bundleFingerprint: root.bundleFingerprint,
     hasUnlockingWrapper: rows.some((row) => row.wrapperId !== null),
-    commitments: rows.flatMap((row) =>
-      row.commitment ? [row.commitment] : []
-    ),
+    commitment: root.commitment,
   };
 }
 
-export async function getActiveCredentialBindingCommitments(
+export async function getVaultBindingCommitment(
   userId: string
-): Promise<string[]> {
-  const rows = await db
-    .select({ commitment: credentialBindingCommitments.commitment })
-    .from(credentialBindingCommitments)
-    .where(
-      and(
-        eq(credentialBindingCommitments.userId, userId),
-        isNull(credentialBindingCommitments.revokedAt)
-      )
-    );
-  return rows.map((r) => r.commitment);
+): Promise<string | null> {
+  const root = await getEncryptedSecretByUserAndType(
+    userId,
+    VAULT_ROOT_SECRET_TYPE
+  );
+  return root?.bindingCommitment ?? null;
 }
 
 export async function getLatestSignedClaimByUserTypeAndVerification(

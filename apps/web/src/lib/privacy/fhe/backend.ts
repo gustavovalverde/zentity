@@ -1,5 +1,6 @@
 import "server-only";
 
+import { createHmac } from "node:crypto";
 import { gzipSync } from "node:zlib";
 
 import { decode, encode } from "@msgpack/msgpack";
@@ -248,14 +249,30 @@ export function encryptBatchFhe(args: {
 
 export function registerFheKey(args: {
   keyId: string;
+  bundleFingerprint: string;
+  reservationExpiresAt: number;
   serverKey: Uint8Array;
   publicKey: Uint8Array;
   requestId?: string | undefined;
   flowId?: string | undefined;
 }): Promise<FheRegisterKeyResult> {
   const url = `${env.FHE_SERVICE_URL}/keys/register`;
+  const { reservationExpiresAt } = args;
+  const token = env.INTERNAL_SERVICE_TOKEN;
+  if (!token) {
+    throw new Error("INTERNAL_SERVICE_TOKEN is required to register FHE keys.");
+  }
+  const reservation = createHmac("sha256", token)
+    .update(`zentity-fhe-registration-v1
+${args.keyId}
+${reservationExpiresAt}
+${args.bundleFingerprint}`)
+    .digest("hex");
   const payload = {
     keyId: args.keyId,
+    bundleFingerprint: args.bundleFingerprint,
+    reservationExpiresAt,
+    reservation,
     serverKey: args.serverKey,
     publicKey: args.publicKey,
   };

@@ -14,10 +14,6 @@ import "client-only";
 
 import type { BindingContext } from "@/lib/identity/verification/finalize-and-prove";
 import type { CachedBindingMaterial } from "@/lib/privacy/credentials/cache";
-import type {
-  VaultCredentialMaterial,
-  VaultKey,
-} from "@/lib/privacy/secrets/vault";
 
 import { evaluatePrf } from "@/lib/auth/passkey/prf";
 import { buildEnrollmentCredential } from "@/lib/privacy/credentials/build-enrollment-credential";
@@ -25,11 +21,7 @@ import {
   clearCachedBindingMaterial,
   getCachedBindingMaterial,
 } from "@/lib/privacy/credentials/cache";
-import { deriveRecoveryKeyVerifier } from "@/lib/privacy/credentials/derivation";
-import {
-  base64ToBytes,
-  bytesToBase64Url,
-} from "@/lib/privacy/primitives/symmetric";
+import { base64ToBytes } from "@/lib/privacy/primitives/symmetric";
 import {
   OPAQUE_CREDENTIAL_ID,
   RECOVERY_KEY_CREDENTIAL_ID,
@@ -38,13 +30,11 @@ import {
 import {
   materialFromEnrollment,
   unlockVaultKey,
-  vaultCredentialId,
 } from "@/lib/privacy/secrets/vault";
 import { trpc } from "@/lib/trpc/client";
 
 import { deriveBindingSecret } from "./binding-secret";
 import { AuthMode } from "./proof-types";
-import { deriveVaultBindingCommitment } from "./prove";
 
 interface PasskeyCredentialSalt {
   credentialId: string;
@@ -243,36 +233,4 @@ export async function getBindingContext(
           : "Failed to prepare binding context",
     };
   }
-}
-
-/**
- * Register the identity-binding commitment for the credential opening the vault.
- */
-export async function registerVaultBinding(
-  vaultKey: VaultKey,
-  material: VaultCredentialMaterial
-): Promise<void> {
-  const commitment = await deriveVaultBindingCommitment(vaultKey);
-  const binding = {
-    secretId: vaultKey.secretId,
-    credentialId: vaultCredentialId(material),
-    credentialBindingCommitment: commitment,
-  };
-  if (material.type === "recovery_key") {
-    const verifier = await deriveRecoveryKeyVerifier(
-      material.recoveryKey,
-      vaultKey.userId
-    );
-    await trpc.credentialBindings.register.mutate({
-      ...binding,
-      credentialId: RECOVERY_KEY_CREDENTIAL_ID,
-      credentialKind: material.type,
-      recoveryKeyVerifier: bytesToBase64Url(verifier),
-    });
-    return;
-  }
-  await trpc.credentialBindings.register.mutate({
-    ...binding,
-    credentialKind: material.type,
-  });
 }

@@ -62,7 +62,10 @@ import {
 import { secretWrappers } from "@/lib/db/schema/privacy";
 import { sendAccountSecurityNotice } from "@/lib/email/auth";
 import { logError, logWarn } from "@/lib/logging/error-logger";
-import { RECOVERY_KEY_CREDENTIAL_ID } from "@/lib/privacy/secrets/catalog";
+import {
+  OPAQUE_CREDENTIAL_ID,
+  RECOVERY_KEY_CREDENTIAL_ID,
+} from "@/lib/privacy/secrets/catalog";
 
 export const PASSKEY_REVERIFICATION_WINDOW_MS = 5 * 60 * 1000;
 /** Also covers encryption key setup between its passkey sign-in and the save. */
@@ -1026,6 +1029,28 @@ export async function checkPasskeyRemoval(input: {
 /** A passkey enrollment a successful deletion takes back. */
 const pendingUndo = defineRequestState<SessionRecord | null>(() => null);
 
+async function requireDetachedVaultCredential(
+  userId: string,
+  credentialId: string
+) {
+  const wrapper = await db
+    .select({ id: secretWrappers.id })
+    .from(secretWrappers)
+    .where(
+      and(
+        eq(secretWrappers.userId, userId),
+        eq(secretWrappers.credentialId, credentialId)
+      )
+    )
+    .get();
+  if (wrapper) {
+    throw new APIError("CONFLICT", {
+      message:
+        "Disconnect this credential from your encrypted data before removing it.",
+    });
+  }
+}
+
 async function beforeDeletePasskey(ctx: HookCtx) {
   const session = await getSessionFromCtx(ctx);
   const passkeyId = typeof ctx.body?.id === "string" ? ctx.body.id : null;
@@ -1049,6 +1074,14 @@ async function beforeDeletePasskey(ctx: HookCtx) {
           message: LAST_PASSKEY_MESSAGE,
         })
       : reverificationRequired();
+  }
+  const target = await db
+    .select({ credentialId: passkeys.credentialID })
+    .from(passkeys)
+    .where(and(eq(passkeys.id, passkeyId), eq(passkeys.userId, userId)))
+    .get();
+  if (target) {
+    await requireDetachedVaultCredential(userId, target.credentialId);
   }
   await pendingUndo.set(decision.undo);
   await pendingNotice.set({ notice: "passkey_removed", userId });
@@ -1180,6 +1213,9 @@ async function beforeUnlinkAccount(ctx: HookCtx) {
     notice: factor.removed,
     providerId: account.providerId,
   });
+  if (account.providerId === "opaque") {
+    await requireDetachedVaultCredential(session.user.id, OPAQUE_CREDENTIAL_ID);
+  }
 }
 
 /**

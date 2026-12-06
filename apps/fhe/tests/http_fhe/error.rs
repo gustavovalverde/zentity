@@ -95,6 +95,10 @@ async fn error_format_undecodable_key() {
             Request::builder()
                 .method("POST")
                 .uri("/keys/register")
+                .header(
+                    "x-zentity-internal-token",
+                    http::fixtures::REGISTRATION_TOKEN,
+                )
                 .header("content-type", "application/msgpack")
                 .body(Body::from(http::msgpack_body(&body)))
                 .unwrap(),
@@ -289,6 +293,10 @@ async fn status_codes_mapping() {
                 Request::builder()
                     .method("POST")
                     .uri("/keys/register")
+                    .header(
+                        "x-zentity-internal-token",
+                        http::fixtures::REGISTRATION_TOKEN,
+                    )
                     .header("content-type", "application/msgpack")
                     .body(Body::from(http::msgpack_body(&body)))
                     .unwrap(),

@@ -263,6 +263,27 @@ async function addPasswordWrapper(
 }
 
 /** A vault root opened by a passkey and the recovery key. */
+async function connectFixturePasskey(userId: string, rootId: string) {
+  const credential = await db
+    .select({ id: passkeys.credentialID })
+    .from(passkeys)
+    .where(eq(passkeys.userId, userId))
+    .get();
+  if (!credential) {
+    throw new Error("The fixture has no passkey.");
+  }
+  await db
+    .update(secretWrappers)
+    .set({ credentialId: credential.id })
+    .where(
+      and(
+        eq(secretWrappers.secretId, rootId),
+        eq(secretWrappers.kekSource, "prf")
+      )
+    )
+    .run();
+}
+
 async function createVault(userId: string): Promise<string> {
   const rootId = crypto.randomUUID();
   await db
@@ -365,7 +386,8 @@ function newRoot() {
   return {
     secretId,
     secretType: "fhe_keys" as const,
-    publicKeyFingerprint: "a".repeat(64),
+    bundleFingerprint: "a".repeat(64),
+    credentialBindingCommitment: "0x01",
     blobRef: computeSecretBlobRef(secretId),
     blobHash: BLOB_HASH,
     blobSize: 1,
@@ -504,6 +526,29 @@ describe("recovery factor changes on a passkey account", () => {
         .where(eq(secretWrappers.secretId, rootId))
         .all();
       expect(wrappers).toHaveLength(2);
+    });
+
+    it("refuses to overwrite a passkey or password vault wrapper without confirmation", async () => {
+      const rootId = await createVault(userId);
+      await addPasswordWrapper(userId, rootId);
+      const caller = secrets(userId, session);
+
+      for (const wrapper of [
+        {
+          credentialId: "passkey-credential",
+          kekSource: "prf",
+          prfSalt: PRF_SALT,
+        },
+        { credentialId: "opaque", kekSource: "opaque" },
+      ] as const) {
+        await expect(
+          caller.addWrapper({
+            secretId: rootId,
+            wrappedDek: WRAPPED_DEK,
+            ...wrapper,
+          })
+        ).rejects.toMatchObject({ code: "FORBIDDEN" });
+      }
     });
 
     it("refuses a passkey wrapper under a reserved credential id", async () => {
@@ -660,8 +705,85 @@ describe("recovery factor changes on a passkey account", () => {
       expect(response.status).toBe(200);
     });
 
+    it("keeps the existing password when its replacement vault wrapper is missing", async () => {
+      const current = "old password for encrypted data";
+      const next = "new password for encrypted data";
+      async function finish(password: string) {
+        const { clientRegistrationState, registrationRequest } =
+          opaqueClient.startRegistration({ password });
+        const challenge = await post(
+          "/password/opaque/registration/challenge",
+          { registrationRequest },
+          session.cookie
+        );
+        const { challenge: registrationResponse } =
+          (await challenge.json()) as { challenge: string };
+        return opaqueClient.finishRegistration({
+          password,
+          clientRegistrationState,
+          registrationResponse,
+        }).registrationRecord;
+      }
+
+      const original = await finish(current);
+      const first = await post(
+        "/password/opaque/registration/complete",
+        { registrationRecord: original },
+        session.cookie
+      );
+      expect(first.status).toBe(200);
+      const rootId = await createVault(userId);
+      await addPasswordWrapper(userId, rootId);
+
+      const nextRecord = await finish(next);
+      const refused = await post(
+        "/password/opaque/registration/complete",
+        { registrationRecord: nextRecord },
+        session.cookie
+      );
+      expect(refused.status).toBe(409);
+      const [account] = await db
+        .select()
+        .from(accounts)
+        .where(eq(accounts.userId, userId));
+      expect(account?.registrationRecord).toBe(original);
+      expect(await wrapperIds(rootId)).toContain("opaque");
+
+      const wrappedDek = JSON.stringify({
+        alg: "A256GCM",
+        iv: "new",
+        ciphertext: "wrapper",
+      });
+      const rotated = await post(
+        "/password/opaque/registration/complete",
+        {
+          registrationRecord: nextRecord,
+          vaultWrapper: { secretId: rootId, wrapperVersion: 0, wrappedDek },
+        },
+        session.cookie
+      );
+      expect(rotated.status).toBe(200);
+      const [updated] = await db
+        .select()
+        .from(accounts)
+        .where(eq(accounts.userId, userId));
+      expect(updated?.registrationRecord).toBe(nextRecord);
+      const wrapper = await db
+        .select()
+        .from(secretWrappers)
+        .where(
+          and(
+            eq(secretWrappers.secretId, rootId),
+            eq(secretWrappers.credentialId, "opaque")
+          )
+        )
+        .get();
+      expect(wrapper?.wrappedDek).toBe(wrappedDek);
+    });
+
     it("allows recovery key and vault changes", async () => {
       const rootId = await createVault(userId);
+      await connectFixturePasskey(userId, rootId);
       const caller = secrets(userId, session);
 
       await caller.addWrapper({ secretId: rootId, ...RECOVERY_KEY_WRAPPER });
@@ -724,6 +846,30 @@ describe("recovery factor changes on a passkey account", () => {
       expect(await providerIds(userId)).toEqual(["opaque"]);
     });
 
+    it("refuses direct deletion of a vault-connected passkey", async () => {
+      const connected = new TestAuthenticator();
+      await connected.register(userId);
+      const rootId = await createVault(userId);
+      await db
+        .update(secretWrappers)
+        .set({ credentialId: connected.credentialId })
+        .where(
+          and(
+            eq(secretWrappers.secretId, rootId),
+            eq(secretWrappers.kekSource, "prf")
+          )
+        )
+        .run();
+      const response = await post(
+        "/passkey/delete-passkey",
+        { id: connected.passkeyId },
+        session.cookie
+      );
+      expect(response.status).toBe(409);
+      expect(await passkeyCount(userId)).toBe(2);
+      expect(await wrapperIds(rootId)).toContain(connected.credentialId);
+    });
+
     it("keeps the only passkey opening the vault when it refuses to remove it", async () => {
       const rootId = await createVault(userId);
       await db
@@ -758,6 +904,41 @@ describe("recovery factor changes on a passkey account", () => {
         credentialId: authenticator.credentialId,
       });
       expect(await wrapperIds(rootId)).toEqual(["recovery_key"]);
+    });
+
+    it("rejects detaching the recovery key when only a missing passkey remains", async () => {
+      const rootId = await createVault(userId);
+      await expect(
+        secrets(userId, session).removeCredential({
+          credentialId: "recovery_key",
+        })
+      ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+      expect(await wrapperIds(rootId)).toContain("recovery_key");
+    });
+
+    it("keeps an unlocking wrapper after concurrent detachments", async () => {
+      const rootId = await createVault(userId);
+      const other = new TestAuthenticator();
+      await other.register(userId);
+      await db
+        .update(secretWrappers)
+        .set({ credentialId: other.credentialId })
+        .where(
+          and(
+            eq(secretWrappers.secretId, rootId),
+            eq(secretWrappers.kekSource, "prf")
+          )
+        )
+        .run();
+      const caller = secrets(userId, session);
+      const results = await Promise.allSettled([
+        caller.removeCredential({ credentialId: other.credentialId }),
+        caller.removeCredential({ credentialId: "recovery_key" }),
+      ]);
+      expect(
+        results.filter((result) => result.status === "fulfilled")
+      ).toHaveLength(1);
+      expect(await wrapperIds(rootId)).toHaveLength(1);
     });
 
     it("allows a passkey to be detached from the vault", async () => {
@@ -1156,6 +1337,7 @@ describe("recovery factor notices", () => {
 
   it("sends one notice for each recovery key and vault change", async () => {
     const rootId = await createVault(userId);
+    await connectFixturePasskey(userId, rootId);
     const caller = secrets(userId, session);
 
     await caller.removeCredential({ credentialId: "recovery_key" });
@@ -1210,6 +1392,7 @@ describe("recovery factor notices", () => {
 
   it("emails an unverified address but never a wallet placeholder", async () => {
     const rootId = await createVault(userId);
+    await connectFixturePasskey(userId, rootId);
     await db
       .update(users)
       .set({ emailVerified: false })

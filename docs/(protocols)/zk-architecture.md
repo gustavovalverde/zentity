@@ -69,16 +69,7 @@ binding_commitment = Poseidon2(binding_secret, user_id_hash, document_hash, msg_
 
 The circuit returns `pub bool` (`is_bound`), which is `true` when both commitments match; otherwise the circuit panics via `assert`. This is a return value, not a public input.
 
-`base_commitment` is a circuit-level term. At the application boundary it is stored as a **credential binding commitment** in `credential_binding_commitments`, not on `secret_wrappers`. This separation is intentional: `secret_wrappers` prove that a DEK can be unwrapped by a credential, while `credential_binding_commitments` prove that an identity-binding commitment was registered after a fresh matching credential ceremony. The server accepts a credential binding commitment only through `credentialBindings.register`, and only when all of these conditions hold:
-
-- the credential was confirmed:
-  - `passkey`: a passkey sign-in or registration of that passkey in the last five minutes
-  - `opaque`: a password sign-in or verification in the last five minutes
-  - `recovery_key`: a verifier derived from the current recovery key accompanies the request in a browser session. Its hash must match the vault wrapper.
-- the referenced secret is an FHE key secret owned by the same user
-- the same credential already has a matching FHE secret wrapper
-
-Developers should not add identity-binding fields back to secret wrappers. That would mix encryption custody with proof admission and would reintroduce a broad "authenticated user can claim any commitment" footgun.
+The server stores `base_commitment` on the vault root as its binding commitment. It records the value in the same transaction as the first wrapper. Every credential able to open the vault derives the same binding secret, and later wrapper changes keep the commitment fixed. The verifier compares the proof's public commitment with that one value.
 
 This ensures that:
 

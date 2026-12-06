@@ -117,10 +117,9 @@ export function RecoveryKeySection({
               <Alert variant="warning">
                 <TriangleAlert />
                 <AlertDescription>
-                  This recovery key still opens your encrypted data, but it
-                  can't confirm an account recovery: it was used for one, or it
-                  was saved before keys could. Replace it to use it if you lose
-                  your passkey.
+                  This recovery key still opens your encrypted data, but it has
+                  already confirmed an account recovery. Replace it to use it
+                  again if you lose your passkey.
                 </AlertDescription>
               </Alert>
             ) : null}

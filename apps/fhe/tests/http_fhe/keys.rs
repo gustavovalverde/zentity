@@ -22,6 +22,63 @@ struct RegisterKeyResponse {
 // Happy Path Tests
 // ============================================================================
 
+#[tokio::test]
+async fn refuses_a_registration_with_an_expired_reservation() {
+    let app = http::test_app();
+    let mut body = http::fixtures::register_key_request(
+        &common::get_server_key_bytes(),
+        &common::get_public_key_bytes(),
+    );
+    body.reservation_expires_at = 1;
+    body.sign_reservation();
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/keys/register")
+                .header(
+                    "x-zentity-internal-token",
+                    http::fixtures::REGISTRATION_TOKEN,
+                )
+                .header("content-type", "application/msgpack")
+                .body(Body::from(http::msgpack_body(&body)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn refuses_key_bytes_that_do_not_match_the_signed_bundle() {
+    let app = http::test_app();
+    let mut body = http::fixtures::register_key_request(
+        &common::get_server_key_bytes(),
+        &common::get_public_key_bytes(),
+    );
+    body.server_key[0] ^= 1;
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/keys/register")
+                .header("content-type", "application/msgpack")
+                .header(
+                    "x-zentity-internal-token",
+                    http::fixtures::REGISTRATION_TOKEN,
+                )
+                .body(Body::from(http::msgpack_body(&body)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        http::parse_json_body(response).await["error"],
+        "Invalid input: FHE key bundle does not match the reservation"
+    );
+}
+
 /// Register and retire a key through the service using the vault's ID.
 #[tokio::test]
 async fn register_and_retire_use_the_reserved_id() {
@@ -33,6 +90,10 @@ async fn register_and_retire_use_the_reserved_id() {
         Request::builder()
             .method("POST")
             .uri("/keys/register")
+            .header(
+                "x-zentity-internal-token",
+                http::fixtures::REGISTRATION_TOKEN,
+            )
             .header("content-type", "application/msgpack")
             .body(Body::from(http::msgpack_body(&body)))
             .unwrap()
@@ -81,6 +142,10 @@ async fn register_key_unique_ids() {
                 Request::builder()
                     .method("POST")
                     .uri("/keys/register")
+                    .header(
+                        "x-zentity-internal-token",
+                        http::fixtures::REGISTRATION_TOKEN,
+                    )
                     .header("content-type", "application/msgpack")
                     .body(Body::from(http::msgpack_body(&body)))
                     .unwrap(),
@@ -118,6 +183,10 @@ async fn register_key_invalid_bytes() {
             Request::builder()
                 .method("POST")
                 .uri("/keys/register")
+                .header(
+                    "x-zentity-internal-token",
+                    http::fixtures::REGISTRATION_TOKEN,
+                )
                 .header("content-type", "application/msgpack")
                 .body(Body::from(http::msgpack_body(&body)))
                 .unwrap(),
@@ -141,6 +210,10 @@ async fn register_key_invalid_content() {
             Request::builder()
                 .method("POST")
                 .uri("/keys/register")
+                .header(
+                    "x-zentity-internal-token",
+                    http::fixtures::REGISTRATION_TOKEN,
+                )
                 .header("content-type", "application/msgpack")
                 .body(Body::from(http::msgpack_body(&body)))
                 .unwrap(),
@@ -163,6 +236,10 @@ async fn register_key_empty_string() {
             Request::builder()
                 .method("POST")
                 .uri("/keys/register")
+                .header(
+                    "x-zentity-internal-token",
+                    http::fixtures::REGISTRATION_TOKEN,
+                )
                 .header("content-type", "application/msgpack")
                 .body(Body::from(http::msgpack_body(&body)))
                 .unwrap(),
@@ -192,6 +269,10 @@ async fn register_key_missing_field() {
             Request::builder()
                 .method("POST")
                 .uri("/keys/register")
+                .header(
+                    "x-zentity-internal-token",
+                    http::fixtures::REGISTRATION_TOKEN,
+                )
                 .header("content-type", "application/msgpack")
                 .body(Body::from(http::msgpack_body(&body)))
                 .unwrap(),
@@ -223,6 +304,10 @@ async fn register_key_null_field() {
             Request::builder()
                 .method("POST")
                 .uri("/keys/register")
+                .header(
+                    "x-zentity-internal-token",
+                    http::fixtures::REGISTRATION_TOKEN,
+                )
                 .header("content-type", "application/msgpack")
                 .body(Body::from(http::msgpack_body(&body)))
                 .unwrap(),
@@ -254,6 +339,10 @@ async fn register_key_wrong_type() {
             Request::builder()
                 .method("POST")
                 .uri("/keys/register")
+                .header(
+                    "x-zentity-internal-token",
+                    http::fixtures::REGISTRATION_TOKEN,
+                )
                 .header("content-type", "application/msgpack")
                 .body(Body::from(http::msgpack_body(&body)))
                 .unwrap(),
@@ -279,6 +368,10 @@ async fn register_key_malformed_json() {
             Request::builder()
                 .method("POST")
                 .uri("/keys/register")
+                .header(
+                    "x-zentity-internal-token",
+                    http::fixtures::REGISTRATION_TOKEN,
+                )
                 .header("content-type", "application/msgpack")
                 .body(Body::from(http::fixtures::malformed_json()))
                 .unwrap(),
@@ -299,6 +392,10 @@ async fn register_key_empty_body() {
             Request::builder()
                 .method("POST")
                 .uri("/keys/register")
+                .header(
+                    "x-zentity-internal-token",
+                    http::fixtures::REGISTRATION_TOKEN,
+                )
                 .header("content-type", "application/msgpack")
                 .body(Body::empty())
                 .unwrap(),
@@ -319,6 +416,10 @@ async fn register_key_invalid_msgpack() {
             Request::builder()
                 .method("POST")
                 .uri("/keys/register")
+                .header(
+                    "x-zentity-internal-token",
+                    http::fixtures::REGISTRATION_TOKEN,
+                )
                 .header("content-type", "text/plain")
                 .body(Body::from("not-msgpack"))
                 .unwrap(),
@@ -339,6 +440,10 @@ async fn register_key_missing_content_type() {
             Request::builder()
                 .method("POST")
                 .uri("/keys/register")
+                .header(
+                    "x-zentity-internal-token",
+                    http::fixtures::REGISTRATION_TOKEN,
+                )
                 .body(Body::from("not-msgpack"))
                 .unwrap(),
         )
@@ -358,6 +463,10 @@ async fn register_key_rejects_get() {
             Request::builder()
                 .method("GET")
                 .uri("/keys/register")
+                .header(
+                    "x-zentity-internal-token",
+                    http::fixtures::REGISTRATION_TOKEN,
+                )
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -381,6 +490,10 @@ async fn register_then_encrypt_batch_succeeds() {
             Request::builder()
                 .method("POST")
                 .uri("/keys/register")
+                .header(
+                    "x-zentity-internal-token",
+                    http::fixtures::REGISTRATION_TOKEN,
+                )
                 .header("content-type", "application/msgpack")
                 .body(Body::from(http::msgpack_body(&body)))
                 .unwrap(),
@@ -434,6 +547,10 @@ async fn register_key_error_format() {
             Request::builder()
                 .method("POST")
                 .uri("/keys/register")
+                .header(
+                    "x-zentity-internal-token",
+                    http::fixtures::REGISTRATION_TOKEN,
+                )
                 .header("content-type", "application/msgpack")
                 .body(Body::from(http::msgpack_body(&body)))
                 .unwrap(),

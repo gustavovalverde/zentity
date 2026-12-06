@@ -1,5 +1,3 @@
-import { createHash } from "node:crypto";
-
 import { decode } from "@msgpack/msgpack";
 import { z } from "zod";
 
@@ -15,6 +13,7 @@ import {
   sanitizeAndLogApiError,
 } from "@/lib/http/route-responses";
 import { registerFheKey } from "@/lib/privacy/fhe/backend";
+import { computeFheBundleFingerprint } from "@/lib/privacy/fhe/bundle-fingerprint";
 
 export const runtime = "nodejs";
 
@@ -54,6 +53,7 @@ export async function POST(req: Request) {
     return rateLimitResponse(retryAfter);
   }
 
+  const reservationExpiresAt = Math.floor(Date.now() / 1000) + 10 * 60;
   const existingSecret = await getVaultEnrollment(userId);
   if (
     !(existingSecret?.hasUnlockingWrapper && existingSecret.registrationId) ||
@@ -65,12 +65,10 @@ export async function POST(req: Request) {
     );
   }
   // The vault conceals the private key from the server. This binds registration
-  // to the public key the vault declared at creation.
-  const fingerprint = createHash("sha256")
-    .update(payload.publicKey)
-    .digest("hex");
-  if (fingerprint !== existingSecret.publicKeyFingerprint) {
-    return jsonError("Public key does not match the saved vault.", 409);
+  // to the public and evaluation keys the vault declared at creation.
+  const fingerprint = await computeFheBundleFingerprint(payload);
+  if (fingerprint !== existingSecret.bundleFingerprint) {
+    return jsonError("FHE key bundle does not match the saved vault.", 409);
   }
   if (existingSecret.keyId) {
     return msgpackResponse({ keyId: existingSecret.keyId });
@@ -79,6 +77,8 @@ export async function POST(req: Request) {
   try {
     const { keyId } = await registerFheKey({
       keyId: existingSecret.registrationId,
+      bundleFingerprint: existingSecret.bundleFingerprint,
+      reservationExpiresAt,
       serverKey: payload.serverKey,
       publicKey: payload.publicKey,
       requestId: req.headers.get("x-request-id") ?? undefined,

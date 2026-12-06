@@ -13,7 +13,6 @@ import {
 } from "@/lib/privacy/secrets/vault";
 import { trpc } from "@/lib/trpc/client";
 
-import { registerVaultBinding } from "../zk/binding-context";
 import { getPreGeneratedKeys } from "./background-keygen";
 import {
   getStoredFheKeys,
@@ -102,7 +101,7 @@ export async function enrollFheKeys(params: {
     try {
       await storeFheKeysWithCredential({
         keys: material.storedKeys,
-        publicKeyFingerprint: material.publicKeyFingerprint,
+        bundleFingerprint: material.bundleFingerprint,
         credential,
       });
     } catch (error) {
@@ -121,11 +120,6 @@ export async function enrollFheKeys(params: {
     throw new Error("Your encryption keys were not saved. Please try again.");
   }
   const current = existing?.secretId === vaultKey.secretId ? existing : null;
-  const boundDuringCreation = !existing && credential.type === "recovery_key";
-  if (!(current?.hasBinding || boundDuringCreation)) {
-    await registerVaultBinding(vaultKey, vaultMaterial);
-  }
-
   await finishFheEnrollment(vaultKey, current?.keyId, onStage);
   return vaultKey;
 }

@@ -25,7 +25,6 @@ const USE_PASSWORD = /^use your password$/i;
 const USE_PASSKEY = /^use a passkey$/i;
 const USE_RECOVERY_KEY = /^use your recovery key$/i;
 const UNLOCK = /^unlock$/i;
-const UNLOCK_WITH_RECOVERY_KEY = /^unlock with recovery key$/i;
 const SAVED_CONFIRMATION = /i saved my recovery key somewhere safe/i;
 const SAVE_RECOVERY_KEY = /^save recovery key$/i;
 const RECOVERY_KEY_CREATED = /^Created /;
@@ -39,7 +38,6 @@ const RECOVERY_VAULT_URL = /\/recovery\/vault/;
 const RECOVERY_PASSKEY_URL = /\/recovery\/passkey/;
 const VERIFY_URL = /\/dashboard\/verify/;
 const SIGN_IN_URL = /\/sign-in/;
-const CONFIRM_PASSKEY = /^use passkey$/i;
 const EMAIL_ME_A_LINK = /^email me a link$/i;
 const LINK_SENT = /we sent a sign-in link/i;
 const START_OVER = /^start over with new keys$/i;
@@ -214,9 +212,7 @@ async function createRecoveryKeyWithPasskey(page: Page): Promise<string> {
     .getByRole("dialog")
     .getByRole("button", { name: USE_PASSKEY })
     .click();
-  // The account holds a passkey, and the session signed in with the
-  // password, so the recovery key needs a passkey confirmation.
-  return saveRecoveryKey(page, { confirmWithPasskey: true });
+  return saveRecoveryKey(page);
 }
 
 /** Approves a CIBA request on the approval page with the page's passkey. */
@@ -260,10 +256,7 @@ function confirmationDialog(page: Page) {
   return page.getByRole("alertdialog");
 }
 
-async function saveRecoveryKey(
-  page: Page,
-  options: { confirmWithPasskey?: boolean } = {}
-): Promise<string> {
+async function saveRecoveryKey(page: Page): Promise<string> {
   const words = page.getByTestId("recovery-key-words");
   await expect(words.locator("li")).toHaveCount(24, { timeout: 30_000 });
   const phrase = (await words.locator("li span:last-child").allTextContents())
@@ -274,16 +267,15 @@ async function saveRecoveryKey(
   });
   await page.getByLabel(SAVED_CONFIRMATION).check();
   await page.getByRole("button", { name: SAVE_RECOVERY_KEY }).click();
-  if (options.confirmWithPasskey) {
-    await confirmationDialog(page)
-      .getByRole("button", { name: CONFIRM_PASSKEY })
-      .click();
-  }
   await expect(page.getByText(RECOVERY_KEY_CREATED)).toBeVisible();
   return phrase;
 }
 
-async function resetPassword(page: Page, email: string): Promise<string> {
+async function resetPassword(
+  page: Page,
+  email: string,
+  recoveryWords?: string
+): Promise<string> {
   await page.goto("/recovery/password");
   await page.getByRole("textbox", { name: EMAIL_LABEL }).fill(email);
   await page.getByRole("button", { name: "Send Reset Link" }).click();
@@ -299,11 +291,15 @@ async function resetPassword(page: Page, email: string): Promise<string> {
   });
   await page.getByRole("button", { name: "Reset Password" }).click();
 
+  if (recoveryWords) {
+    await page.getByLabel("Recovery key").fill(recoveryWords);
+    await page.getByRole("button", { name: "Reset Password" }).click();
+  }
   await page.waitForURL(SIGN_IN_URL);
   await page.getByRole("textbox", { name: EMAIL_LABEL }).fill(email);
   await page.getByLabel(PASSWORD_LABEL).fill(newPassword);
   await page.getByRole("button", { name: SIGN_IN }).click();
-  await page.waitForURL(RECOVERY_VAULT_URL);
+  await page.waitForURL(recoveryWords ? DASHBOARD_URL : RECOVERY_VAULT_URL);
   return newPassword;
 }
 
@@ -317,10 +313,7 @@ test.describe("Vault recovery", () => {
       firstName: "Ada",
     });
 
-    await page.goto("/dashboard/settings");
-    await page.getByRole("button", { name: ADD_PASSKEY }).click();
-    await unlockWithPassword(page, password);
-    await expect(page.getByText("Passkey 1")).toBeVisible({ timeout: 30_000 });
+    await registerPasskeyForUser(page, password);
 
     const phrase = await createRecoveryKeyWithPasskey(page);
 
@@ -383,33 +376,21 @@ test.describe("Vault recovery", () => {
     const phrase = await saveRecoveryKey(page);
 
     await page.context().clearCookies();
-    const newPassword = await resetPassword(page, email);
-
-    await page.getByRole("button", { name: USE_RECOVERY_KEY }).click();
-    await page.getByLabel("Recovery key").fill(phrase);
-    await page.getByRole("button", { name: UNLOCK_WITH_RECOVERY_KEY }).click();
-
-    await page.getByLabel("Your password").fill(newPassword);
-    await page.getByRole("button", { name: "Connect" }).click();
-    await expect(page.getByText("Password connected")).toBeVisible({
-      timeout: 60_000,
-    });
-    await page.getByRole("button", { name: "Done" }).click();
-
-    await expect(page.getByText(DATA_OPEN)).toBeVisible({ timeout: 30_000 });
-    await expect(page.getByTestId("recovered-secrets")).toContainText(
-      "Verified profile"
-    );
+    const newPassword = await resetPassword(page, email, phrase);
+    await page.goto("/dashboard/settings");
+    await page.getByRole("button", { name: "Replace recovery key" }).click();
+    await unlockWithPassword(page, newPassword);
+    await expect(
+      page.getByTestId("recovery-key-words").locator("li")
+    ).toHaveCount(24);
   });
 
   test("says plainly when nothing can open the vault", async ({ page }) => {
     await page.goto("/");
-    const { email } = await createPasswordVaultUser(page, {
+    await createPasswordVaultUser(page, {
       firstName: "Linus",
     });
-
-    await page.context().clearCookies();
-    await resetPassword(page, email);
+    await page.goto("/recovery/vault?intent=reset");
 
     await expect(page.getByText(DATA_LOCKED)).toBeVisible();
     await page.screenshot({
@@ -428,11 +409,13 @@ test.describe("Vault recovery", () => {
     const { email, password } = await createPasswordVaultUser(page, {
       firstName: "Barbara",
     });
-    await page.goto("/dashboard/settings");
-    await page.getByRole("button", { name: ADD_PASSKEY }).click();
-    await unlockWithPassword(page, password);
-    await expect(page.getByText("Passkey 1")).toBeVisible({ timeout: 30_000 });
+    await registerPasskeyForUser(page, password);
 
+    await expect(
+      await page.request.post("/api/trpc/secrets.removeCredential", {
+        data: { credentialId: "opaque" },
+      })
+    ).toBeOK();
     await authenticator.remove();
     await page.context().clearCookies();
     const newPassword = await resetPassword(page, email);
@@ -584,11 +567,12 @@ test.describe("Vault recovery", () => {
     page,
   }) => {
     await page.goto("/");
-    await addPrfAuthenticator(page, { userVerification: false });
+    const authenticator = await addPrfAuthenticator(page);
     const credentials = await createPasswordVaultUser(page, {
       firstName: "Barbara",
     });
     await registerPasskeyForUser(page, credentials.password);
+    await authenticator.setUserVerified(false);
 
     await page.context().clearCookies();
     await signInWithPassword(page, credentials, "/recovery/passkey");

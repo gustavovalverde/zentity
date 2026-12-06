@@ -18,7 +18,6 @@ import { recordVaultFheRegistration } from "@/lib/db/queries/privacy";
 import { users } from "@/lib/db/schema/auth";
 import { identityBundles } from "@/lib/db/schema/identity";
 import {
-  credentialBindingCommitments,
   encryptedAttributes,
   encryptedSecrets,
   fheKeyRetirements,
@@ -30,6 +29,7 @@ import {
   registerFheKey,
   retireFheKey,
 } from "@/lib/privacy/fhe/backend";
+import { computeFheBundleFingerprint } from "@/lib/privacy/fhe/bundle-fingerprint";
 import { scheduleFheEncryption } from "@/lib/privacy/fhe/encryption";
 import { sweepFheKeyRetirements } from "@/lib/privacy/fhe/key-retirements";
 import {
@@ -94,8 +94,8 @@ async function newUpload(userId: string, secretType = "fhe_keys") {
     ...blob,
     secretId,
     secretType: "fhe_keys" as const,
-    publicKeyFingerprint:
-      secretType === "fhe_keys" ? "a".repeat(64) : undefined,
+    credentialBindingCommitment: secretType === "fhe_keys" ? "0x01" : undefined,
+    bundleFingerprint: secretType === "fhe_keys" ? "a".repeat(64) : undefined,
     credentialId: "opaque",
     kekSource: "opaque" as const,
     wrappedDek: JSON.stringify({ alg: "A256GCM", iv: "aa", ciphertext: "bb" }),
@@ -293,10 +293,10 @@ describe("secret blob uploads", () => {
     const root = await newUpload(userId);
     await owner.storeSecret({
       ...root,
-      publicKeyFingerprint: crypto
-        .createHash("sha256")
-        .update(CIPHERTEXT)
-        .digest("hex"),
+      bundleFingerprint: await computeFheBundleFingerprint({
+        publicKey: CIPHERTEXT,
+        serverKey: CIPHERTEXT,
+      }),
     });
 
     const started = Promise.withResolvers<string>();
@@ -437,13 +437,6 @@ describe("secret blob uploads", () => {
         throw new Error("Missing FHE registration ID.");
       }
       await recordVaultFheRegistration({ userId, secretId, keyId: fheKeyId });
-      await db.insert(credentialBindingCommitments).values({
-        userId,
-        secretId,
-        credentialKind: "opaque",
-        credentialId: "opaque",
-        commitment: "fixture",
-      });
       await identity.setFheStatus({
         secretId,
         fheKeyId,

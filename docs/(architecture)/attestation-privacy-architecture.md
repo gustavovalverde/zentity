@@ -138,7 +138,7 @@ Zentity provides the cryptographic infrastructure; the relying party determines 
 | Address (full plaintext) | — | — | — | ✅ | Plaintext only in vault. |
 | User salt (for commitments) | — | — | — | ✅ | Lives with profile; delete breaks linkability. |
 | FHE client keys (secret key material) | — | — | — | ✅ | Stored as encrypted secrets + wrappers. |
-| Credential binding commitment | ✅ | — | ✅ | — | Poseidon2 commitment for identity binding. Stored in `credential_binding_commitments` after fresh credential confirmation; not stored on `secret_wrappers`. |
+| Credential binding commitment | ✅ | — | ✅ | — | Poseidon2 commitment for identity binding. Stored once on the vault root at creation. |
 
 **Document metadata** (`documentType`, `issuerCountry`) is stored directly on `identity_verifications` for operational use. Full PII lives only in the profile vault. It also exists in:
 
@@ -220,7 +220,7 @@ The recovery key's wrapper also stores `verifier_hash`: the SHA-256 of a 32-byte
 12. **Consent HMAC integrity**: consent scope lists are HMAC-tagged; any DB-level scope widening is detected and the consent is invalidated.
 13. **FHE ciphertext integrity binding**: every FHE ciphertext is HMAC-bound to its owner and attribute type; ciphertext swap attacks are detected before use.
 14. **Sybil HMAC deduplication**: same identity document always produces the same `dedup_key` via `HMAC-SHA256(DEDUP_HMAC_SECRET, docNumber+issuerCountry+dob)`, enforcing one-verification-per-document across accounts without storing PII.
-15. **FHE public key fingerprint**: SHA-256 fingerprint computed client-side at keygen, verified on every key load; prevents server-side key substitution. See [Tamper Model](tamper-model.md#fhe-public-key-substitution).
+15. **FHE public bundle fingerprint**: The browser hashes the public and evaluation keys. The browser, registration route, and FHE service check the saved digest. See [Tamper Model](tamper-model.md#fhe-public-key-substitution).
 16. **Client-computed blob hash**: secret blob integrity hash computed client-side before upload, cross-validated against server record; prevents coordinated blob+hash replacement. See [Tamper Model](tamper-model.md#secret-blob-integrity).
 17. **Public mirror minimization**: the Base mirror exposes only wallet address, active mirrored attestation state, and numeric compliance level. It does not expose PII, proof hashes, commitments, ciphertext handles, age, jurisdiction, sanctions state, or document metadata. See [ADR-0005](../adr/fhe/0005-base-compliance-mirror-for-payment-reads.md).
 
@@ -273,7 +273,7 @@ The diagram above shows cardinality only. The Drizzle schema is the authoritativ
 
 Two tables carry security-critical binding state:
 
-- `credential_binding_commitments` stores credential-confirmed identity-binding commitments for FHE key secrets. These rows are consulted by identity proof verification; `secret_wrappers` are not.
+- `encrypted_secrets.binding_commitment` stores the vault root commitment that identity proof verification uses.
 - `identity_verification_sessions` stores short-lived NFC proof sessions. Each row carries the expected provider/method, stable proof scope, one-time proof binding, query-profile hash, expiry, and consumption metadata.
 
 ---

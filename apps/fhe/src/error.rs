@@ -10,6 +10,9 @@ use thiserror::Error;
 
 #[derive(Error, Debug)]
 pub enum FheError {
+    #[error("Invalid or expired FHE registration reservation")]
+    InvalidReservation,
+
     #[error("Key not found: {0}")]
     KeyNotFound(String),
 
@@ -32,6 +35,7 @@ pub enum FheError {
 impl IntoResponse for FheError {
     fn into_response(self) -> Response {
         let (status, message) = match &self {
+            FheError::InvalidReservation => (StatusCode::UNAUTHORIZED, self.to_string()),
             FheError::KeyNotFound(_) => (StatusCode::NOT_FOUND, self.to_string()),
             FheError::InvalidInput(_) => (StatusCode::BAD_REQUEST, self.to_string()),
             FheError::MsgpackDecode(_) => (StatusCode::BAD_REQUEST, self.to_string()),

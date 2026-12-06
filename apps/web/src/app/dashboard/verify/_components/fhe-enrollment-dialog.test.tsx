@@ -58,6 +58,11 @@ it("offers every connected way to unlock an interrupted recovery-key enrollment"
   expect(
     screen.getByRole("button", { name: "Use your recovery key" })
   ).toBeDefined();
+  expect(
+    screen
+      .getByRole("link", { name: "Reset encrypted data" })
+      .getAttribute("href")
+  ).toBe("/recovery/vault?intent=reset");
 });
 
 it("offers reset instead of creating a password when PRF is unavailable for a saved vault", async () => {

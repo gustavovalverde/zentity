@@ -200,8 +200,10 @@ export const encryptedSecrets = sqliteTable(
     blobRef: text("blob_ref").notNull(),
     blobHash: text("blob_hash").notNull(),
     blobSize: integer("blob_size").notNull(),
+    bindingCommitment: text("binding_commitment"),
+    wrapperVersion: integer("wrapper_version").notNull().default(0),
     fheRegistrationId: text("fhe_registration_id").unique(),
-    fhePublicKeyFingerprint: text("fhe_public_key_fingerprint"),
+    fheBundleFingerprint: text("fhe_bundle_fingerprint"),
     registeredFheKeyId: text("registered_fhe_key_id"),
     metadata: text("metadata", { mode: "json" }).$type<
       Record<string, unknown>
@@ -282,39 +284,6 @@ export const secretWrappers = sqliteTable(
   ]
 );
 
-export const credentialBindingCommitments = sqliteTable(
-  "credential_binding_commitments",
-  {
-    id: text("id")
-      .primaryKey()
-      .$defaultFn(() => crypto.randomUUID()),
-    secretId: text("secret_id")
-      .notNull()
-      .references(() => encryptedSecrets.id, { onDelete: "cascade" }),
-    userId: text("user_id")
-      .notNull()
-      .references(() => users.id, { onDelete: "cascade" }),
-    credentialId: text("credential_id").notNull(),
-    credentialKind: text("credential_kind", {
-      enum: ["passkey", "opaque", "recovery_key"],
-    }).notNull(),
-    commitment: text("commitment").notNull(),
-    authContextId: text("auth_context_id"),
-    createdAt: text("created_at").notNull().default(isoTimestampNow),
-    revokedAt: text("revoked_at"),
-  },
-  (table) => [
-    index("idx_credential_binding_commitments_user_id").on(table.userId),
-    index("idx_credential_binding_commitments_credential_id").on(
-      table.credentialId
-    ),
-    uniqueIndex("credential_binding_secret_credential_unique").on(
-      table.secretId,
-      table.credentialId
-    ),
-  ]
-);
-
 export type ProofArtifactRecord = typeof proofArtifacts.$inferSelect;
 export type NewProofArtifact = typeof proofArtifacts.$inferInsert;
 
@@ -338,8 +307,3 @@ export type NewEncryptedSecret = typeof encryptedSecrets.$inferInsert;
 
 export type SecretWrapperRecord = typeof secretWrappers.$inferSelect;
 export type NewSecretWrapper = typeof secretWrappers.$inferInsert;
-
-export type CredentialBindingCommitmentRecord =
-  typeof credentialBindingCommitments.$inferSelect;
-export type NewCredentialBindingCommitment =
-  typeof credentialBindingCommitments.$inferInsert;

@@ -4,7 +4,12 @@
 //! for testing various scenarios.
 #![allow(dead_code)]
 
+use hmac::{Hmac, Mac};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const REGISTRATION_TOKEN: &str = "local-http-test-reservation-secret";
 
 // ============================================================================
 // Key Registration Fixtures
@@ -14,19 +19,51 @@ use serde::Serialize;
 #[serde(rename_all = "camelCase")]
 pub struct RegisterKeyRequest {
     pub key_id: String,
+    pub reservation_expires_at: u64,
+    pub bundle_fingerprint: String,
+    pub reservation: String,
     #[serde(with = "serde_bytes")]
     pub server_key: Vec<u8>,
     #[serde(with = "serde_bytes")]
     pub public_key: Vec<u8>,
 }
 
+impl RegisterKeyRequest {
+    pub fn sign_reservation(&mut self) {
+        let mut mac = Hmac::<Sha256>::new_from_slice(REGISTRATION_TOKEN.as_bytes()).unwrap();
+        mac.update(
+            format!(
+                "zentity-fhe-registration-v1\n{}\n{}\n{}",
+                self.key_id, self.reservation_expires_at, self.bundle_fingerprint
+            )
+            .as_bytes(),
+        );
+        self.reservation = hex::encode(mac.finalize().into_bytes());
+    }
+}
+
 /// Build a valid key registration request body.
 pub fn register_key_request(server_key: &[u8], public_key: &[u8]) -> RegisterKeyRequest {
-    RegisterKeyRequest {
-        key_id: uuid::Uuid::new_v4().to_string(),
+    let key_id = uuid::Uuid::new_v4().to_string();
+    let reservation_expires_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 600;
+    let mut digest = Sha256::new();
+    digest.update(Sha256::digest(public_key));
+    digest.update(Sha256::digest(server_key));
+    let bundle_fingerprint = hex::encode(digest.finalize());
+    let mut request = RegisterKeyRequest {
+        key_id,
+        reservation_expires_at,
+        bundle_fingerprint,
+        reservation: String::new(),
         server_key: server_key.to_vec(),
         public_key: public_key.to_vec(),
-    }
+    };
+    request.sign_reservation();
+    request
 }
 
 // ============================================================================

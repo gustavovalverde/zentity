@@ -1,5 +1,6 @@
 import { expect, type Page } from "@playwright/test";
 
+const CONFIRM_PASSKEY = /^use passkey$/i;
 const ADD_PASSKEY = /^add passkey$/i;
 const USE_PASSWORD = /^use your password$/i;
 const PASSWORD_LABEL = /^Password$/i;
@@ -80,5 +81,9 @@ export async function registerPasskeyForUser(
   await dialog.getByRole("button", { name: USE_PASSWORD }).click();
   await dialog.getByLabel(PASSWORD_LABEL).fill(password);
   await dialog.getByRole("button", { name: UNLOCK }).click();
+  await page
+    .getByRole("alertdialog")
+    .getByRole("button", { name: CONFIRM_PASSKEY })
+    .click();
   await expect(page.getByText("Passkey 1")).toBeVisible({ timeout: 30_000 });
 }

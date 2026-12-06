@@ -16,14 +16,6 @@ fn env_trim(name: &str) -> String {
     env::var(name).unwrap_or_default().trim().to_string()
 }
 
-fn env_lower(name: &str) -> String {
-    env_trim(name).to_lowercase()
-}
-
-fn is_truthy(value: &str) -> bool {
-    matches!(value.trim(), "1" | "true" | "yes")
-}
-
 #[derive(Clone, Debug)]
 pub struct Settings {
     port: u16,
@@ -31,7 +23,6 @@ pub struct Settings {
     body_limit_mb: usize,
     body_limit_bytes: usize,
     internal_token: Option<String>,
-    internal_token_required: bool,
     concurrency_limit: usize,
     cpu_concurrency_limit: usize,
     request_timeout_ms: u64,
@@ -46,22 +37,10 @@ impl Settings {
             Some(internal_token)
         };
 
-        let node_env = env_lower("NODE_ENV");
-        let app_env = env_lower("APP_ENV");
-        let rust_env = env_lower("RUST_ENV");
-        let is_production = matches!(node_env.as_str(), "production")
-            || matches!(app_env.as_str(), "production")
-            || matches!(rust_env.as_str(), "production");
-
         let port = env_trim("PORT").parse::<u16>().unwrap_or(DEFAULT_PORT);
         let host = env_trim("HOST")
             .parse::<IpAddr>()
             .unwrap_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED));
-        let allow_unauthenticated_local =
-            is_truthy(&env_lower("FHE_ALLOW_UNAUTHENTICATED_LOCAL")) && host.is_loopback();
-        let internal_token_required = is_production
-            || is_truthy(&env_lower("INTERNAL_SERVICE_TOKEN_REQUIRED"))
-            || !allow_unauthenticated_local;
         let body_limit_mb = env_trim("FHE_BODY_LIMIT_MB")
             .parse::<usize>()
             .unwrap_or(DEFAULT_BODY_LIMIT_MB);
@@ -90,7 +69,6 @@ impl Settings {
             body_limit_mb,
             body_limit_bytes,
             internal_token,
-            internal_token_required,
             concurrency_limit,
             cpu_concurrency_limit,
             request_timeout_ms,
@@ -104,7 +82,6 @@ impl Settings {
             body_limit_mb: DEFAULT_BODY_LIMIT_MB,
             body_limit_bytes: DEFAULT_BODY_LIMIT_MB.saturating_mul(1024 * 1024),
             internal_token: None,
-            internal_token_required: false,
             concurrency_limit: 32,
             cpu_concurrency_limit: 32,
             request_timeout_ms: DEFAULT_TEST_TIMEOUT_MS,
@@ -112,10 +89,8 @@ impl Settings {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.internal_token_required && self.internal_token.is_none() {
-            return Err("INTERNAL_SERVICE_TOKEN is required. \
-For local development only, set HOST to a loopback address and FHE_ALLOW_UNAUTHENTICATED_LOCAL=true."
-                .to_string());
+        if self.internal_token.is_none() {
+            return Err("INTERNAL_SERVICE_TOKEN is required.".to_string());
         }
         Ok(())
     }

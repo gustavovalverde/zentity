@@ -399,7 +399,7 @@ const setFheStatusProcedure = fheStatusProcedure
         !enrollment?.hasUnlockingWrapper ||
         enrollment.secretId !== input.secretId ||
         enrollment.keyId !== input.fheKeyId ||
-        enrollment.commitments.length === 0
+        !enrollment.commitment
       ) {
         throw new TRPCError({
           code: "CONFLICT",

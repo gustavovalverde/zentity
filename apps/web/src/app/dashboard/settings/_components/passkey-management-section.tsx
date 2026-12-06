@@ -75,7 +75,6 @@ import {
   type VaultKey,
   vaultPasskeySalts,
 } from "@/lib/privacy/secrets/vault";
-import { registerVaultBinding } from "@/lib/privacy/zk/binding-context";
 
 interface PasskeyCredential {
   backedUp?: boolean | undefined;
@@ -243,7 +242,6 @@ export function PasskeyManagementSection({
         prfSalt,
       } as const;
       await addVaultCredential(opened, material);
-      await registerVaultBinding(opened, material);
     }
     router.refresh();
     return "registered";

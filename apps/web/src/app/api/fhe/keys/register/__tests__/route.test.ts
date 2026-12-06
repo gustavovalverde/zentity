@@ -22,6 +22,7 @@ const dbMocks = vi.hoisted(() => ({
 vi.mock("@/lib/db/queries/privacy", () => dbMocks);
 
 import { requireBrowserSession } from "@/lib/auth/resource-auth";
+import { computeFheBundleFingerprint } from "@/lib/privacy/fhe/bundle-fingerprint";
 
 import { POST } from "../route";
 
@@ -127,7 +128,7 @@ describe("fhe keys/register route", () => {
       hasUnlockingWrapper: true,
       keyId: null,
       registrationId: "registration-1",
-      publicKeyFingerprint: "a".repeat(64),
+      bundleFingerprint: "a".repeat(64),
     });
     fheMocks.registerFheKey.mockResolvedValue({ keyId: "service-key" });
     dbMocks.recordVaultFheRegistration.mockResolvedValue("service-key");
@@ -136,6 +137,35 @@ describe("fhe keys/register route", () => {
         secretId: "root-1",
         serverKey: new Uint8Array([9]),
         publicKey: new Uint8Array([8]),
+      })
+    );
+
+    expect(response.status).toBe(409);
+    expect(fheMocks.registerFheKey).not.toHaveBeenCalled();
+  });
+
+  it("rejects an evaluation key that differs from the saved bundle", async () => {
+    authenticate();
+    const publicKey = new Uint8Array([8]);
+    const serverKey = new Uint8Array([9]);
+    const registrationId = "9ac5b9c9-a73c-4501-ba1a-6994e83a2039";
+    dbMocks.getVaultEnrollment.mockResolvedValue({
+      secretId: "root-1",
+      hasUnlockingWrapper: true,
+      keyId: null,
+      registrationId,
+      bundleFingerprint: createHash("sha256")
+        .update(createHash("sha256").update(publicKey).digest())
+        .update(createHash("sha256").update(serverKey).digest())
+        .digest("hex"),
+    });
+    fheMocks.registerFheKey.mockResolvedValue({ keyId: registrationId });
+    dbMocks.recordVaultFheRegistration.mockResolvedValue(registrationId);
+    const response = await POST(
+      makeRequest({
+        secretId: "root-1",
+        publicKey,
+        serverKey: new Uint8Array([7]),
       })
     );
 
@@ -152,9 +182,10 @@ describe("fhe keys/register route", () => {
       hasUnlockingWrapper: true,
       keyId: null,
       registrationId,
-      publicKeyFingerprint: createHash("sha256")
-        .update(publicKey)
-        .digest("hex"),
+      bundleFingerprint: await computeFheBundleFingerprint({
+        publicKey,
+        serverKey: new Uint8Array([9]),
+      }),
     });
     fheMocks.registerFheKey.mockResolvedValue({ keyId: registrationId });
     dbMocks.recordVaultFheRegistration.mockResolvedValue(registrationId);
@@ -182,9 +213,10 @@ describe("fhe keys/register route", () => {
       hasUnlockingWrapper: true,
       keyId: "existing-key",
       registrationId: "existing-key",
-      publicKeyFingerprint: createHash("sha256")
-        .update(new Uint8Array([2]))
-        .digest("hex"),
+      bundleFingerprint: await computeFheBundleFingerprint({
+        publicKey: new Uint8Array([2]),
+        serverKey: new Uint8Array([1]),
+      }),
     });
 
     const response = await POST(
@@ -247,9 +279,10 @@ describe("fhe keys/register route", () => {
       hasUnlockingWrapper: true,
       keyId: null,
       registrationId: "new-key",
-      publicKeyFingerprint: createHash("sha256")
-        .update(new Uint8Array([8]))
-        .digest("hex"),
+      bundleFingerprint: await computeFheBundleFingerprint({
+        publicKey: new Uint8Array([8]),
+        serverKey: new Uint8Array([9]),
+      }),
       metadata: { keyId: "legacy-key" },
     });
     dbMocks.recordVaultFheRegistration.mockResolvedValue("new-key");

@@ -9,13 +9,9 @@ import { eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { db } from "@/lib/db/connection";
-import { detachVaultCredential } from "@/lib/db/queries/privacy";
 import { accounts } from "@/lib/db/schema/auth";
 import { identityBundles } from "@/lib/db/schema/identity";
-import {
-  credentialBindingCommitments,
-  encryptedSecrets,
-} from "@/lib/db/schema/privacy";
+import { encryptedSecrets } from "@/lib/db/schema/privacy";
 import { generateRecoveryKey } from "@/lib/privacy/credentials/recovery-key";
 import {
   computeSecretBlobRef,
@@ -98,6 +94,10 @@ vi.mock("@/lib/trpc/client", () => ({
   },
 }));
 
+vi.mock("@/lib/privacy/zk/prove", () => ({
+  deriveVaultBindingCommitment: async () => "0x01",
+}));
+
 vi.mock("@/lib/auth/auth-client", () => ({
   authClient: {
     getSession: () => Promise.resolve({ data: { user: { id: state.userId } } }),
@@ -168,7 +168,7 @@ function opaqueMaterial() {
 async function createVault(credential: EnrollmentCredential) {
   await storeSecretWithCredential({
     secretType: "fhe_keys",
-    publicKeyFingerprint: "a".repeat(64),
+    bundleFingerprint: "a".repeat(64),
     plaintext: new Uint8Array(crypto.randomBytes(64)),
     credential,
     envelopeFormat: "msgpack",
@@ -200,7 +200,7 @@ describe("vault recovery", () => {
     const lostPasskey = passkeyMaterial();
     await storeSecretWithCredential({
       secretType: "fhe_keys",
-      publicKeyFingerprint: "a".repeat(64),
+      bundleFingerprint: "a".repeat(64),
       plaintext: new Uint8Array(crypto.randomBytes(64)),
       credential: {
         type: "passkey",
@@ -284,7 +284,7 @@ describe("vault recovery", () => {
     );
   });
 
-  it("reconnects a reset password through the recovery key", async () => {
+  it("connects a new password wrapper through the recovery key", async () => {
     const oldPassword = opaqueMaterial();
     await createVault({
       type: "opaque",
@@ -295,26 +295,11 @@ describe("vault recovery", () => {
       type: "recovery_key",
       recoveryKey: recoveryKey.key,
     });
-    await db
-      .insert(credentialBindingCommitments)
-      .values({
-        id: crypto.randomUUID(),
-        secretId: (await caller().access())?.secretId ?? "",
-        userId: state.userId,
-        credentialId: "opaque",
-        credentialKind: "opaque",
-        commitment: "0x01",
-      })
-      .run();
-
-    await detachVaultCredential(state.userId, "opaque");
-
-    const [binding] = await db
-      .select({ revokedAt: credentialBindingCommitments.revokedAt })
-      .from(credentialBindingCommitments)
-      .where(eq(credentialBindingCommitments.userId, state.userId))
-      .all();
-    expect(binding?.revokedAt).not.toBeNull();
+    await caller().removeCredential({ credentialId: "opaque" });
+    const savedVault = await caller().getSecretBundle({
+      secretType: "fhe_keys",
+    });
+    expect(savedVault.secret?.bindingCommitment).toBe("0x01");
 
     const newPassword = opaqueMaterial();
     await expect(unlockVaultKey(newPassword)).rejects.toThrow(
@@ -427,7 +412,8 @@ describe("vault recovery", () => {
     };
     const root = {
       secretType: "fhe_keys" as const,
-      publicKeyFingerprint: "a".repeat(64),
+      credentialBindingCommitment: "0x01",
+      bundleFingerprint: "a".repeat(64),
       plaintext: new Uint8Array(64),
       credential,
       envelopeFormat: "msgpack" as const,

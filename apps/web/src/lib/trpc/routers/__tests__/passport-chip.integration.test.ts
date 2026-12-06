@@ -116,7 +116,9 @@ async function createFixture() {
         ...upload,
         ...binding,
         secretId,
-        publicKeyFingerprint:
+        credentialBindingCommitment:
+          binding.secretType === "fhe_keys" ? "0x01" : undefined,
+        bundleFingerprint:
           binding.secretType === "fhe_keys" ? "a".repeat(64) : undefined,
         wrappedDek: JSON.stringify({
           alg: "A256GCM",

@@ -26,6 +26,7 @@ import {
   confirmTransactionIfPrompted,
 } from "../helpers/wallet-popup";
 
+const BINDING_COMMITMENT_PATTERN = /^0x[0-9a-f]+$/;
 const WELCOME_HEADING_PATTERN = /welcome/i;
 const SIGNATURE_PATTERN = /^0x[0-9a-f]{130}$/;
 const TRANSACTION_HASH_PATTERN = /^0x[0-9a-f]{64}$/;
@@ -77,7 +78,7 @@ function ethereumRequest(page: Page, payload: EthereumRequest) {
 }
 
 interface VaultRecord {
-  bindingKinds: string[];
+  bindingCommitment: string | null;
   fheKeyId: string | null;
   secretId: string | null;
   wrappers: { kekSource: string; hasVerifier: boolean }[];
@@ -120,7 +121,7 @@ async function readVaultRecord(address: string): Promise<VaultRecord> {
     if (typeof userId !== "string") {
       throw new Error(`No account for wallet ${address}`);
     }
-    const [wrappers, bindings, bundle, root] = await Promise.all([
+    const [wrappers, bundle, root] = await Promise.all([
       client.execute({
         sql: `SELECT kek_source, verifier_hash FROM secret_wrappers
               WHERE user_id = ? AND secret_id IN (
@@ -130,23 +131,21 @@ async function readVaultRecord(address: string): Promise<VaultRecord> {
         args: [userId, userId],
       }),
       client.execute({
-        sql: `SELECT credential_kind FROM credential_binding_commitments
-              WHERE user_id = ? AND revoked_at IS NULL`,
-        args: [userId],
-      }),
-      client.execute({
         sql: "SELECT fhe_key_id FROM identity_bundles WHERE user_id = ?",
         args: [userId],
       }),
       client.execute({
-        sql: "SELECT id FROM encrypted_secrets WHERE user_id = ? AND secret_type = 'fhe_keys'",
+        sql: "SELECT id, binding_commitment FROM encrypted_secrets WHERE user_id = ? AND secret_type = 'fhe_keys'",
         args: [userId],
       }),
     ]);
     const fheKeyId = bundle.rows[0]?.fhe_key_id;
     const secretId = root.rows[0]?.id;
     return {
-      bindingKinds: bindings.rows.map((row) => String(row.credential_kind)),
+      bindingCommitment:
+        typeof root.rows[0]?.binding_commitment === "string"
+          ? root.rows[0].binding_commitment
+          : null,
       fheKeyId: typeof fheKeyId === "string" ? fheKeyId : null,
       secretId: typeof secretId === "string" ? secretId : null,
       wrappers: wrappers.rows.map((row) => ({
@@ -345,7 +344,7 @@ test.describe("MetaMask wallet (Hardhat)", () => {
       await expect(connectWallet.or(confirmWallet)).toBeVisible();
       await expect(page.getByTestId("recovery-key-words")).toHaveCount(0);
       expect(await readVaultRecord(address ?? "")).toEqual({
-        bindingKinds: [],
+        bindingCommitment: null,
         fheKeyId: null,
         secretId: null,
         wrappers: [],
@@ -411,7 +410,7 @@ test.describe("MetaMask wallet (Hardhat)", () => {
       expect(pending.wrappers).toEqual([
         { kekSource: "recovery_key", hasVerifier: true },
       ]);
-      expect(pending.bindingKinds).toEqual(["recovery_key"]);
+      expect(pending.bindingCommitment).toMatch(BINDING_COMMITMENT_PATTERN);
 
       await saveRecoveryKey.click();
       await expect(secured.or(enrollmentError)).toBeVisible({
@@ -429,7 +428,7 @@ test.describe("MetaMask wallet (Hardhat)", () => {
       expect(record.wrappers).toEqual([
         { kekSource: "recovery_key", hasVerifier: true },
       ]);
-      expect(record.bindingKinds).toEqual(["recovery_key"]);
+      expect(record.bindingCommitment).toBe(pending.bindingCommitment);
 
       await stalePage.bringToFront();
       await stalePage

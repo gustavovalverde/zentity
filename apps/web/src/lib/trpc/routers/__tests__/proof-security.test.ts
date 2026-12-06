@@ -35,7 +35,7 @@ const mockGetProofTypesByUserVerificationAndSession = vi.fn();
 const mockGetProofHashesByUserVerificationAndSession = vi.fn();
 const mockCloseProofSession = vi.fn();
 const mockCreateProofSession = vi.fn();
-const mockGetActiveCredentialBindingCommitments = vi.fn();
+const mockGetVaultBindingCommitment = vi.fn();
 const mockInsertProofArtifact = vi.fn();
 const mockGetLatestSignedClaimByUserTypeAndVerification = vi.fn();
 const mockUpsertAttestationEvidence = vi.fn();
@@ -102,8 +102,8 @@ vi.mock("@/lib/db/queries/privacy", async (importOriginal) => {
       mockGetProofHashesByUserVerificationAndSession(...args),
     closeProofSession: (...args: unknown[]) => mockCloseProofSession(...args),
     createProofSession: (...args: unknown[]) => mockCreateProofSession(...args),
-    getActiveCredentialBindingCommitments: (...args: unknown[]) =>
-      mockGetActiveCredentialBindingCommitments(...args),
+    getVaultBindingCommitment: (...args: unknown[]) =>
+      mockGetVaultBindingCommitment(...args),
     insertProofArtifact: (...args: unknown[]) =>
       mockInsertProofArtifact(...args),
     getLatestSignedClaimByUserTypeAndVerification: (...args: unknown[]) =>
@@ -286,9 +286,7 @@ describe("proof router replay and context binding", () => {
     mockGetProofHashesByUserVerificationAndSession.mockResolvedValue([]);
     mockCloseProofSession.mockResolvedValue(undefined);
     mockCreateProofSession.mockResolvedValue(undefined);
-    mockGetActiveCredentialBindingCommitments.mockResolvedValue([
-      baseCommitment,
-    ]);
+    mockGetVaultBindingCommitment.mockResolvedValue(baseCommitment);
     mockGetActiveChallengeCount.mockResolvedValue(1);
     mockReconcileIdentityBundle.mockResolvedValue({
       changed: false,

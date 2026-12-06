@@ -702,15 +702,10 @@ export function FheEnrollmentDialog({
     recoveryBody = checkingPasskeyForVault ? (
       <Spinner size="lg" />
     ) : (
-      <div className="space-y-3">
-        <p className="text-muted-foreground text-sm">
-          None of your saved credentials can open this vault on this device. Try
-          another device or reset your encrypted data.
-        </p>
-        <Button asChild variant="outline">
-          <Link href="/recovery/vault?intent=reset">Reset encrypted data</Link>
-        </Button>
-      </div>
+      <p className="text-muted-foreground text-sm">
+        None of your saved credentials can open this vault on this device. Try
+        another device or reset your encrypted data.
+      </p>
     );
   } else if (savedUnlockMethods?.recoveryKey) {
     recoveryBody = (
@@ -892,6 +887,11 @@ export function FheEnrollmentDialog({
       {(recoveryBody || walletConfirmation) && enrollmentError}
       {recoveryBody && walletConfirmation}
       {body}
+      {vaultAccess && !isRunning && (
+        <Button asChild variant="outline">
+          <Link href="/recovery/vault?intent=reset">Reset encrypted data</Link>
+        </Button>
+      )}
     </>
   );
 

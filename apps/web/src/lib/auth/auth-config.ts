@@ -216,7 +216,6 @@ import {
   findCibaApproval,
 } from "@/lib/db/queries/ciba";
 import { getActiveHumanityCredentials } from "@/lib/db/queries/humanity";
-import { detachVaultCredential } from "@/lib/db/queries/privacy";
 import {
   accounts,
   passkeys,
@@ -258,7 +257,6 @@ import {
   getConsentHmacKey,
   getConsentReferenceKey,
 } from "@/lib/privacy/primitives/derived-keys";
-import { OPAQUE_CREDENTIAL_ID } from "@/lib/privacy/secrets/catalog";
 
 const betterAuthSchema = {
   user: users,
@@ -2401,7 +2399,6 @@ export const auth = betterAuth({
         await sendResetPasswordEmail({ user, url });
       },
       onPasswordReset: async ({ user }) => {
-        await detachVaultCredential(user.id, OPAQUE_CREDENTIAL_ID);
         await notifyRecoveryFactorChange({
           notice: "password_reset",
           userId: user.id,

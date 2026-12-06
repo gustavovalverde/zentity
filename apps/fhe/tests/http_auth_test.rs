@@ -368,3 +368,8 @@ fn production_refuses_to_start_with_the_local_opt_out() {
         ("FHE_ALLOW_UNAUTHENTICATED_LOCAL", "true"),
     ]);
 }
+
+#[test]
+fn service_requires_a_token_even_on_loopback_with_the_old_opt_out() {
+    assert_service_refuses_without_token(&[("FHE_ALLOW_UNAUTHENTICATED_LOCAL", "true")]);
+}

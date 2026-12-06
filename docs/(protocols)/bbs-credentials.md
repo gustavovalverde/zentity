@@ -162,7 +162,7 @@ BBS+ presentations integrate with the identity binding circuit
 
 3. **Circuit Integration**: The identity binding circuit accepts:
    - The BBS+ presentation proof bytes
-   - A binding secret derived from wallet signature
+   - A binding secret derived from the unlocked vault key
    - A nonce for replay protection
 
 ```typescript
@@ -176,7 +176,7 @@ const presentation = await createPresentation(
 // The presentation.proof.proof bytes are used as circuit input
 const circuitInputs = {
   bbsProof: presentation.proof.proof,
-  bindingSecret: deriveBindingSecret(walletSignature),
+  bindingSecret: vaultBindingSecret,
   nonce: circuitNonce,
 };
 ```

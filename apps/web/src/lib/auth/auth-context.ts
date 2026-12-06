@@ -22,7 +22,6 @@ import {
   oauthAccessTokens,
   oauthRefreshTokens,
 } from "@/lib/db/schema/oauth-provider";
-import { credentialBindingCommitments } from "@/lib/db/schema/privacy";
 
 type AuthenticationReferenceType =
   | "session"
@@ -360,7 +359,7 @@ export function resolveAuthenticationContext(input: {
 
 /**
  * Deletes an authentication context that no session, token, agent session,
- * CIBA request or approval record, or credential binding refers to. A context that something
+ * CIBA request or approval record refers to. A context that something
  * still refers to stays, since those references outlive the session that
  * created it.
  */
@@ -375,7 +374,6 @@ export async function deleteUnreferencedAuthenticationContext(
       | typeof agentSessions
       | typeof cibaRequests
       | typeof cibaApprovals
-      | typeof credentialBindingCommitments
   ) =>
     notExists(
       db
@@ -393,8 +391,7 @@ export async function deleteUnreferencedAuthenticationContext(
         unreferenced(oauthRefreshTokens),
         unreferenced(agentSessions),
         unreferenced(cibaRequests),
-        unreferenced(cibaApprovals),
-        unreferenced(credentialBindingCommitments)
+        unreferenced(cibaApprovals)
       )
     )
     .run();

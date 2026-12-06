@@ -31,7 +31,7 @@ describe("background-keygen", () => {
     generateFheKeyMaterialInWorker.mockResolvedValue({
       storedKeys: mockStoredKeys,
       durationMs: 30_000,
-      publicKeyFingerprint: "test-fingerprint",
+      bundleFingerprint: "test-fingerprint",
     });
   });
 
@@ -47,7 +47,7 @@ describe("background-keygen", () => {
 
     expect(generateFheKeyMaterialInWorker).toHaveBeenCalledOnce();
     expect(result).not.toBeNull();
-    expect(result?.publicKeyFingerprint).toBe("test-fingerprint");
+    expect(result?.bundleFingerprint).toBe("test-fingerprint");
   });
 
   it("returns cached result on success", async () => {
@@ -61,7 +61,7 @@ describe("background-keygen", () => {
     expect(result).toEqual({
       storedKeys: mockStoredKeys,
       durationMs: 30_000,
-      publicKeyFingerprint: "test-fingerprint",
+      bundleFingerprint: "test-fingerprint",
     });
   });
 

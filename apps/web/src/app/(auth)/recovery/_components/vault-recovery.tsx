@@ -44,7 +44,6 @@ import {
   type VaultKey,
   verifyVaultCredential,
 } from "@/lib/privacy/secrets/vault";
-import { registerVaultBinding } from "@/lib/privacy/zk/binding-context";
 import { trpc } from "@/lib/trpc/client";
 
 type PasskeyMaterial = Extract<VaultCredentialMaterial, { type: "passkey" }>;
@@ -146,7 +145,6 @@ export function VaultRecovery({
       }
 
       await addVaultCredential(vaultKey, newPasskey);
-      await registerVaultBinding(vaultKey, newPasskey).catch(reportRejection);
 
       const candidates = (currentAccess?.passkeys ?? []).filter(
         (passkey) =>
@@ -456,7 +454,7 @@ function ConnectCredentials({
     try {
       const material = await resolve();
       await addVaultCredential(vaultKey, material);
-      await registerVaultBinding(vaultKey, material).catch(reportRejection);
+
       setConnected((prev) => ({
         ids: [...prev.ids, id],
         last: { material, label },

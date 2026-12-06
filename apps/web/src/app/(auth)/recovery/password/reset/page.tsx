@@ -64,11 +64,10 @@ export default async function ResetPasswordPage({
         <Alert>
           <LockKeyhole />
           <AlertDescription>
-            A new password restores sign-in. It can&apos;t open your encryption
-            keys or verified profile on its own. After you sign in, open them
-            with a passkey, your wallet, or your recovery key to connect the new
-            password. Without one of those, you&apos;ll need to start over with
-            new keys and verify your identity again.
+            A new password restores sign-in. If the current password opens your
+            encrypted data, use your recovery key to connect the new password
+            during the reset. A vault protected by a passkey may also require
+            sign-in confirmation.
           </AlertDescription>
         </Alert>
         <ResetPasswordForm token={token} />

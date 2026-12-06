@@ -13,7 +13,7 @@ import {
   type VaultKey,
 } from "@/lib/privacy/secrets/vault";
 
-import { computePublicKeyFingerprint } from "./keygen-client";
+import { computeFheBundleFingerprint } from "./bundle-fingerprint";
 
 interface StoredFheKeys {
   clientKey: Uint8Array;
@@ -60,7 +60,7 @@ function getCachedKeys(): StoredFheKeys | null {
 
 export async function storeFheKeysWithCredential(params: {
   keys: StoredFheKeys;
-  publicKeyFingerprint: string;
+  bundleFingerprint: string;
   credential: EnrollmentCredential;
 }): Promise<{ secretId: string }> {
   const secretPayload = serializeKeys(params.keys);
@@ -69,7 +69,7 @@ export async function storeFheKeysWithCredential(params: {
     plaintext: secretPayload,
     credential: params.credential,
     envelopeFormat: FHE_ENVELOPE_FORMAT,
-    publicKeyFingerprint: params.publicKeyFingerprint,
+    bundleFingerprint: params.bundleFingerprint,
   });
 
   cacheKeys(result.secretId, params.keys);
@@ -122,9 +122,9 @@ export async function getStoredFheKeys(
   }
 
   const keys = decode(result.plaintext) as StoredFheKeys;
-  const fingerprint = await computePublicKeyFingerprint(keys.publicKey);
-  if (fingerprint !== result.publicKeyFingerprint) {
-    throw new Error("FHE public key fingerprint mismatch.");
+  const fingerprint = await computeFheBundleFingerprint(keys);
+  if (fingerprint !== result.bundleFingerprint) {
+    throw new Error("FHE key bundle fingerprint mismatch.");
   }
 
   cacheKeys(result.secretId, keys);

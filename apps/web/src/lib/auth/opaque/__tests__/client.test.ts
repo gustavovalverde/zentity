@@ -182,15 +182,25 @@ describe("opaque client", () => {
     expect(verify.data?.exportKey).toEqual(signUp.data?.exportKey);
   });
 
-  it("changes the password and returns both export keys", async () => {
+  it("changes the password after preparing the replacement wrapper", async () => {
     const oldExportKey = await register("old password");
 
     const change = await actions().opaque.changePassword({
       currentPassword: "old password",
       newPassword: "new password",
+      openVault: (oldKey) => {
+        expect(oldKey).toEqual(oldExportKey);
+        return Promise.resolve((newKey: Uint8Array) => {
+          expect(newKey).not.toEqual(oldExportKey);
+          return Promise.resolve({
+            secretId: "root",
+            wrappedDek: "wrapped",
+            wrapperVersion: 0,
+          });
+        });
+      },
     });
     expect(change.error).toBeNull();
-    expect(change.data?.oldExportKey).toEqual(oldExportKey);
     expect(change.data?.exportKey).not.toEqual(oldExportKey);
 
     const verify = await actions().opaque.verifyPassword({

@@ -35,11 +35,16 @@ type UploadOwner = Pick<
 const BLOB_TRANSACTION_QUEUE = Symbol.for("zentity.secrets.blobTransaction");
 
 export function runSecretBlobTransaction<T>(
-  operation: (tx: Transaction) => Promise<T>
+  operation: (tx: Transaction) => Promise<T>,
+  afterCommit?: () => Promise<void>
 ): Promise<T> {
   const scope = globalThis as Record<symbol, Promise<void> | undefined>;
   const previous = scope[BLOB_TRANSACTION_QUEUE] ?? Promise.resolve();
-  const result = previous.then(() => db.transaction(operation));
+  const result = previous.then(async () => {
+    const value = await db.transaction(operation);
+    await afterCommit?.();
+    return value;
+  });
   scope[BLOB_TRANSACTION_QUEUE] = result.then(
     () => undefined,
     () => undefined

@@ -2,7 +2,7 @@ import "server-only";
 
 import { and, eq } from "drizzle-orm";
 
-import { db } from "@/lib/db/connection";
+import { type DbExecutor, db } from "@/lib/db/connection";
 import {
   getEncryptedSecretByUserAndType,
   getSecretWrappersBySecretId,
@@ -38,19 +38,21 @@ export interface VaultAccess {
  * the user has no vault yet.
  */
 export async function getVaultAccess(
-  userId: string
+  userId: string,
+  executor: DbExecutor = db
 ): Promise<VaultAccess | null> {
   const root = await getEncryptedSecretByUserAndType(
     userId,
-    VAULT_ROOT_SECRET_TYPE
+    VAULT_ROOT_SECRET_TYPE,
+    executor
   );
   if (!root) {
     return null;
   }
 
   const [wrappers, passkeyRows, opaqueAccount] = await Promise.all([
-    getSecretWrappersBySecretId(root.id),
-    db
+    getSecretWrappersBySecretId(root.id, executor),
+    executor
       .select({
         id: passkeys.id,
         credentialId: passkeys.credentialID,
@@ -60,7 +62,7 @@ export async function getVaultAccess(
       .from(passkeys)
       .where(eq(passkeys.userId, userId))
       .all(),
-    db
+    executor
       .select({ id: accounts.id })
       .from(accounts)
       .where(

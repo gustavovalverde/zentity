@@ -159,7 +159,6 @@ const ISO_TIMESTAMP_DEFAULT = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 const ISO_TIMESTAMP_COLUMNS: Record<string, readonly string[]> = {
   attestation_evidence: ["created_at", "updated_at"],
   blockchain_attestations: ["created_at", "updated_at"],
-  credential_binding_commitments: ["created_at"],
   encrypted_attributes: ["created_at"],
   encrypted_secrets: ["created_at", "updated_at"],
   humanity_challenges: ["created_at"],

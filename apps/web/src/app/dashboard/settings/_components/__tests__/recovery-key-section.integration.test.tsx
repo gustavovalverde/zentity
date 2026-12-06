@@ -5,7 +5,7 @@ import type { VaultAccess } from "@/lib/privacy/secrets/vault-access";
 import { render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
-const SPENT_NOTICE = /can't confirm an account recovery/i;
+const SPENT_NOTICE = /has already confirmed an account recovery/i;
 const REPLACE_LABEL = /replace recovery key/i;
 
 vi.mock("@/components/vault-unlock", () => ({
@@ -18,10 +18,6 @@ vi.mock("@/lib/auth/passkey/client", () => ({
 
 vi.mock("@/lib/privacy/secrets/vault", () => ({
   removeVaultCredential: vi.fn(),
-}));
-
-vi.mock("@/lib/privacy/zk/binding-context", () => ({
-  registerVaultBinding: vi.fn(),
 }));
 
 vi.mock("next/navigation", () => ({
