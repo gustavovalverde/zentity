@@ -24,7 +24,7 @@ Chosen option: compute and persist both Poseidon2 and SHA-256 vkey hashes.
 
 We store `verificationKeyPoseidonHash` as the canonical registry-compatible identity and keep `verificationKeyHash` (SHA-256) for ops and auditability.
 
-Verification records bind each accepted key to the circuit revision, verifier implementation, verification time, and freshness deadline. This allows operators to find identities that relied on a retired verifier. The verifier records the key it actually used. ZKPassport records use the validated registry manifest release. For Solidity verification, the contract key selector must match the manifest entry, and the record identifies the chain state used for that call. Version 2 records hash the proof bytes and ordered public inputs separately at the verifier boundary. The effective identity deadline incorporates evidence expiry and gates current compliance as well as scheduled stale transitions. See [Verification evidence and retirement](<../../(protocols)/zk-architecture.md#verification-evidence-and-retirement>).
+Verification records bind each accepted key to the circuit revision, verifier implementation, verification time, and freshness deadline. This allows operators to find identities that relied on a retired verifier. The verifier records the key it actually used. ZKPassport records use the validated registry manifest release. For Solidity verification, the contract key selector must match the manifest entry. The record stores that entry as lowercase `0x`-prefixed 32-byte hex and identifies the chain state used for the call. Version 2 records hash the proof bytes and ordered public inputs separately at the verifier boundary. The effective identity deadline incorporates evidence expiry and gates current compliance as well as scheduled stale transitions. See [Verification evidence and retirement](<../../(protocols)/zk-architecture.md#verification-evidence-and-retirement>).
 
 ### Expected Consequences
 
@@ -46,3 +46,4 @@ Verification records bind each accepted key to the circuit revision, verifier im
 
 * 2026-12-06. Record versioned Noir and NFC evidence and define when verifier retirement requires fresh proof.
 * 2026-12-06. Bind version 2 evidence to verifier inputs and registry releases. Enforce evidence expiry at read time and preserve old records on renewal.
+* 2026-12-06. Use the same deadline for proof claims, assurance, RP validity, and mirror tier. Canonicalize EVM key identifiers for retirement queries.

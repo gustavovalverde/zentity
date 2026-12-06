@@ -544,7 +544,7 @@ const getOverviewProcedure = adminProcedure
       userId: input.userId,
       bundle: accountIdentity.bundle
         ? {
-            validityStatus: accountIdentity.bundle.validityStatus,
+            validityStatus: verificationModel.bundle.validityStatus,
             effectiveVerificationId:
               accountIdentity.bundle.effectiveVerificationId,
             walletAddress: accountIdentity.bundle.walletAddress,

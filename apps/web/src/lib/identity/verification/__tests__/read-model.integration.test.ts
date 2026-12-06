@@ -4,8 +4,15 @@ import { and, eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { getAccountAssurance } from "@/lib/assurance/posture";
+import {
+  buildCredentialClaims,
+  buildOidcVerifiedClaims,
+  buildProofClaims,
+} from "@/lib/auth/oidc/disclosure/claims";
+import { filterProofClaimsByScopes } from "@/lib/auth/oidc/disclosure/registry";
 import { POLICY_VERSION } from "@/lib/blockchain/attestation/policy";
 import { db } from "@/lib/db/connection";
+import { getCurrentMirrorComplianceLevel } from "@/lib/db/queries/attestation";
 import {
   attachHumanityCredential,
   detachHumanityCredential,
@@ -27,8 +34,11 @@ import {
   insertProofArtifact,
   insertSignedClaim,
 } from "@/lib/db/queries/privacy";
+import { oauthClients } from "@/lib/db/schema/oauth-provider";
 import { verificationChecks } from "@/lib/db/schema/privacy";
 import { markDueIdentitiesStale } from "@/lib/identity/validity/freshness";
+import { getIdentityValidityOverview } from "@/lib/identity/validity/read-model";
+import { getRpValidityState } from "@/lib/identity/validity/rp-notice";
 import {
   materializeVerificationChecks,
   rematerializeAllUserVerifications,
@@ -239,6 +249,27 @@ describe("verification read model", () => {
     }
 
     const original = await seedVerification(evidence);
+    const clientId = "proof-reader";
+    await db
+      .insert(oauthClients)
+      .values({
+        clientId,
+        name: "Proof reader",
+        redirectUris: '["https://client.example/callback"]',
+        subjectType: "public",
+      })
+      .run();
+    const readChipClaim = async () =>
+      filterProofClaimsByScopes(
+        await buildProofClaims(userId),
+        ["proof:chip"],
+        "userinfo"
+      );
+    expect(await readChipClaim()).toMatchObject({ chip_verified: true });
+    expect(await getCurrentMirrorComplianceLevel(userId)).toBe(3);
+    expect(await getRpValidityState({ clientId, sub: userId })).toMatchObject({
+      validityStatus: "verified",
+    });
     await recordRead(original.id, recordProofVerification(verifier, []));
     await reconcileIdentityBundle(userId);
     expect(
@@ -251,7 +282,32 @@ describe("verification read model", () => {
         "verified"
       );
       const model = await getVerificationReadModel(userId);
-      expect(model.compliance.identity.verified).toBe(false);
+      expect(await readChipClaim()).toEqual({ chip_verified: false });
+      expect(await buildOidcVerifiedClaims(userId)).toBeNull();
+      expect(await buildCredentialClaims(userId)).toMatchObject({
+        verification_level: "none",
+        verified: false,
+        chip_verified: false,
+        document_verified: false,
+        liveness_verified: false,
+        age_verification: false,
+        face_match_verified: false,
+        nationality_verified: false,
+        identity_bound: false,
+        sybil_resistant: false,
+      });
+      expect(await getCurrentMirrorComplianceLevel(userId)).toBe(0);
+      expect(await getRpValidityState({ clientId, sub: userId })).toMatchObject(
+        { validityStatus: "stale", eventId: null }
+      );
+      expect(
+        (await getIdentityValidityOverview(userId)).snapshot?.validityStatus
+      ).toBe("stale");
+      expect(model.compliance.identity).toMatchObject({
+        verified: false,
+        strength: "none",
+      });
+      expect(model.checks).toEqual([]);
       expect(model.bundle).toMatchObject({
         validityStatus: "stale",
         verificationExpiresAt: expiresAt,
@@ -330,6 +386,12 @@ describe("verification read model", () => {
         (await getVerificationReadModel(userId)).compliance.identity.verified
       ).toBe(false);
       expect((await getAccountAssurance(userId)).tier).toBe(1);
+      expect(await buildProofClaims(userId)).toMatchObject({
+        verification_level: "none",
+        document_verified: false,
+        humanity_proven: true,
+        sybil_resistant: true,
+      });
     } finally {
       vi.useRealTimers();
     }

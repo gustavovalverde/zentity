@@ -16,6 +16,7 @@ import {
 } from "@/lib/db/queries/identity-validity";
 
 import { getLatestValidityDeliveryState } from "./delivery";
+import { currentVerificationStatus } from "./freshness-deadline";
 
 interface IdentityValidityOverview {
   deliverySummary: Record<ValidityDeliveryStatus, number>;
@@ -62,7 +63,7 @@ export const getIdentityValidityOverview = cache(
       snapshot: snapshot
         ? {
             verificationExpiresAt: snapshot.verificationExpiresAt,
-            validityStatus: snapshot.validityStatus,
+            validityStatus: currentVerificationStatus(snapshot),
             revokedAt: snapshot.revokedAt,
             revokedBy: snapshot.revokedBy,
             revokedReason: snapshot.revokedReason,

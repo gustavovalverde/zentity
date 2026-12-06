@@ -11,6 +11,7 @@ import { env } from "@/env";
 import { POLICY_VERSION } from "@/lib/blockchain/attestation/policy";
 import { POLICY_HASH } from "@/lib/blockchain/attestation/policy-hash";
 import { db } from "@/lib/db/connection";
+import { isSqliteWriteContention } from "@/lib/db/errors";
 import { upsertAttestationEvidence } from "@/lib/db/queries/attestation";
 import {
   consumeIdentityVerificationSession,
@@ -29,7 +30,7 @@ import {
   insertProofArtifact,
   insertSignedClaim,
 } from "@/lib/db/queries/privacy";
-import { isVerificationExpired } from "@/lib/identity/validity/freshness-deadline";
+import { currentVerificationStatus } from "@/lib/identity/validity/freshness-deadline";
 import { recordValidityTransition } from "@/lib/identity/validity/transition";
 import {
   calculateBirthYearOffsetFromYear,
@@ -266,7 +267,7 @@ export const passportChipRouter = router({
 
       const now = verifyResult.evidence.verifiedAt;
 
-      const { verificationId, created } = await db.transaction(async (tx) => {
+      const writeVerification = db.transaction(async (tx) => {
         const [accountIdentity, nullifierUsed] = await Promise.all([
           getAccountIdentity(userId, tx),
           isNullifierUsedByOtherUser(chipNullifier, userId, tx),
@@ -283,8 +284,7 @@ export const passportChipRouter = router({
 
         const hasCurrentChip =
           isChipVerified(existingVerification) &&
-          bundle.validityStatus !== "stale" &&
-          !isVerificationExpired(bundle.verificationExpiresAt);
+          currentVerificationStatus(bundle) !== "stale";
         // A current identity can reopen the vault with a fresh read of the same chip.
         const vaultVerification =
           hasCurrentChip &&
@@ -442,6 +442,18 @@ export const passportChipRouter = router({
         });
         return { verificationId: id, created: true };
       });
+      const { verificationId, created } = await writeVerification.catch(
+        (error: unknown) => {
+          if (isSqliteWriteContention(error)) {
+            throw new TRPCError({
+              code: "CONFLICT",
+              message: "Passport chip verification is in progress. Try again.",
+              cause: error,
+            });
+          }
+          throw error;
+        }
+      );
 
       if (created) {
         // Convert DOB to dobDays for FHE encryption

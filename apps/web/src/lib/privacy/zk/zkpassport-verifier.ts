@@ -2726,12 +2726,15 @@ async function verifyOuterEvmProofOnChain(params: {
   validity?: number;
 }): Promise<ProofVerificationEvidence | null> {
   try {
-    const [{ ZKPassport }, { createPublicClient, http }, { mainnet, sepolia }] =
-      await Promise.all([
-        import("@zkpassport/sdk"),
-        import("viem"),
-        import("viem/chains"),
-      ]);
+    const [
+      { ZKPassport },
+      { createPublicClient, http, numberToHex },
+      { mainnet, sepolia },
+    ] = await Promise.all([
+      import("@zkpassport/sdk"),
+      import("viem"),
+      import("viem/chains"),
+    ]);
 
     const sdk = new ZKPassport(params.domain);
     const { address, abi, functionName } = sdk.getSolidityVerifierDetails();
@@ -2767,12 +2770,14 @@ async function verifyOuterEvmProofOnChain(params: {
     const { vkeyHash, proof, publicInputs } =
       verifierParams.proofVerificationData;
     const circuit = params.manifest.circuits[params.proof.name ?? ""];
-    if (
-      !circuit ||
-      BigInt(vkeyHash) !== BigInt(`0x${circuit.hash.replace(HEX_PREFIX, "")}`)
-    ) {
+    if (!circuit) {
       return null;
     }
+    const manifestKey = BigInt(`0x${circuit.hash.replace(HEX_PREFIX, "")}`);
+    if (BigInt(vkeyHash) !== manifestKey) {
+      return null;
+    }
+    const verificationKeyHash = numberToHex(manifestKey, { size: 32 });
     const block = await client.getBlock({ blockTag: "latest" });
     const result = await client.readContract({
       blockHash: block.hash,
@@ -2793,13 +2798,13 @@ async function verifyOuterEvmProofOnChain(params: {
       },
       [
         {
-          circuitId: `outer_evm:${vkeyHash}`,
+          circuitId: `outer_evm:${verificationKeyHash}`,
           circuitVersion: params.manifest.version,
           ...hashVerifierInputs(
             Buffer.from(proof.slice(2), "hex"),
             publicInputs
           ),
-          verificationKeyHash: vkeyHash,
+          verificationKeyHash,
         },
       ]
     );

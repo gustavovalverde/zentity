@@ -240,6 +240,32 @@ describe("recordChainAttestationConfirmed", () => {
     await resetDatabase();
   });
 
+  it("records stale validity when the chain confirmation arrives after the deadline", async () => {
+    const userId = await createTestUser();
+    await createVerification({
+      id: crypto.randomUUID(),
+      userId,
+      method: "ocr",
+      status: "verified",
+      verifiedAt: "2000-01-01T00:00:00.000Z",
+    });
+    await reconcileIdentityBundle(userId);
+    const sourceEventId = `${ATTESTATION_TX}:0`;
+    await expect(
+      recordChainAttestationConfirmed({
+        userId,
+        networkId: "confidential_sepolia",
+        sourceEventId,
+      })
+    ).resolves.toBe(true);
+    const events = await db
+      .select()
+      .from(identityValidityEvents)
+      .where(eq(identityValidityEvents.sourceEventId, sourceEventId))
+      .all();
+    expect(events).toMatchObject([{ validityStatus: "stale" }]);
+  });
+
   it("records a chain confirmation once and reports a replay as a duplicate", async () => {
     const userId = await createTestUser();
     await createVerification({

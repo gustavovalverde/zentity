@@ -23,12 +23,11 @@ import {
   getLatestSignedClaimByUserTypeAndVerification,
 } from "@/lib/db/queries/privacy";
 import { proofArtifacts, verificationChecks } from "@/lib/db/schema/privacy";
-import { isVerificationExpired } from "@/lib/identity/validity/freshness-deadline";
+import { currentVerificationStatus } from "@/lib/identity/validity/freshness-deadline";
 
 import {
   type ComplianceResult,
   deriveComplianceFromChecks,
-  deriveComplianceStatus,
   isFheComplete,
   type VerificationMethod,
 } from "./compliance";
@@ -202,7 +201,6 @@ async function checkNeedsReprocessing(
 type BundleData = Awaited<ReturnType<typeof getAccountIdentity>>["bundle"];
 
 function buildBundle(bundle: BundleData): VerificationReadModel["bundle"] {
-  const validityStatus = bundle?.validityStatus ?? "pending";
   return {
     exists: bundle !== null,
     fheKeyId: bundle?.fheKeyId ?? null,
@@ -210,33 +208,12 @@ function buildBundle(bundle: BundleData): VerificationReadModel["bundle"] {
     attestationExpiresAt: bundle?.attestationExpiresAt ?? null,
     verificationExpiresAt: bundle?.verificationExpiresAt ?? null,
     updatedAt: bundle?.updatedAt ?? null,
-    validityStatus:
-      validityStatus === "verified" &&
-      isVerificationExpired(bundle?.verificationExpiresAt)
-        ? "stale"
-        : validityStatus,
+    validityStatus: currentVerificationStatus(bundle),
   };
 }
 
 function isHumanityUsable(hasActive: boolean, bundle: BundleData): boolean {
   return hasActive && bundle?.validityStatus !== "revoked";
-}
-
-function gateVerifiedFlagByBundleValidity(
-  compliance: ComplianceResult,
-  bundle: VerificationReadModel["bundle"]
-): ComplianceResult {
-  if (!bundle.exists || bundle.validityStatus === "verified") {
-    return compliance;
-  }
-
-  return {
-    ...compliance,
-    identity: {
-      ...compliance.identity,
-      verified: false,
-    },
-  };
 }
 
 function buildEmptyModel(args: {
@@ -248,15 +225,12 @@ function buildEmptyModel(args: {
   humanityUsable: boolean;
   profileExists: boolean;
 }): VerificationReadModel {
-  const compliance = deriveComplianceStatus({
-    verificationMethod: null,
-    birthYearOffset: null,
-    zkProofs: [],
-    signedClaims: [],
-    hasDocumentSybilSignal: false,
-    hasHumanityCredential: args.humanityUsable,
-    hasNationalityCommitment: false,
-  });
+  const compliance = deriveComplianceFromChecks(
+    [],
+    null,
+    null,
+    args.humanityUsable
+  );
 
   return {
     method: null,
@@ -355,20 +329,18 @@ export const getVerificationReadModel = cache(
         ? checkNeedsReprocessing(userId, verificationId)
         : Promise.resolve(false);
 
-    const [checks, proofs, needsDocumentReprocessing] = await Promise.all([
-      ...secondBatch,
-      reprocessPromise,
-    ]);
+    const [storedChecks, proofs, needsDocumentReprocessing] = await Promise.all(
+      [...secondBatch, reprocessPromise]
+    );
 
     const currentBundle = buildBundle(bundle);
-    const compliance = gateVerifiedFlagByBundleValidity(
-      deriveComplianceFromChecks(
-        checks,
-        method,
-        verification.birthYearOffset ?? null,
-        humanityUsable
-      ),
-      currentBundle
+    const isCurrent = currentBundle.validityStatus === "verified";
+    const checks = isCurrent ? storedChecks : [];
+    const compliance = deriveComplianceFromChecks(
+      checks,
+      isCurrent ? method : null,
+      isCurrent ? verification.birthYearOffset : null,
+      humanityUsable
     );
 
     return {
@@ -391,11 +363,6 @@ export const getVerificationReadModel = cache(
   }
 );
 
-/**
- * The identity strength the user holds now. A bundle whose validity is not
- * `verified` (stale, revoked, pending, or failed) holds none, even though the
- * effective verification and its derived strength remain on record.
- */
 export function currentIdentityStrength(
   model: VerificationReadModel
 ): ComplianceResult["identity"]["strength"] {

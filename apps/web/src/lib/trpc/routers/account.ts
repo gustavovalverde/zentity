@@ -78,10 +78,12 @@ export const accountRouter = router({
       },
       humanityCredentials: verificationModel.humanityCredentials,
       groupedIdentity: verificationModel.groupedIdentity,
-      documentVerified: verificationModel.groupedIdentity.credentials.some(
-        (credential) =>
-          credential.isEffective && credential.status === "verified"
-      ),
+      documentVerified:
+        verificationModel.bundle.validityStatus === "verified" &&
+        verificationModel.groupedIdentity.credentials.some(
+          (credential) =>
+            credential.isEffective && credential.status === "verified"
+        ),
     };
   }),
 

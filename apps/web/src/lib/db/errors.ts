@@ -28,3 +28,16 @@ export function isUniqueConstraintError(error: unknown): boolean {
   }
   return isUniqueConstraintError(error.cause);
 }
+
+export function isSqliteWriteContention(error: unknown): boolean {
+  if (!(error instanceof Error)) {
+    return false;
+  }
+  if ("code" in error && typeof error.code === "string") {
+    const [engine, code] = error.code.split("_");
+    if (engine === "SQLITE" && (code === "BUSY" || code === "LOCKED")) {
+      return true;
+    }
+  }
+  return isSqliteWriteContention(error.cause);
+}

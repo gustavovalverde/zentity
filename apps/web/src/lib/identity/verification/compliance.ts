@@ -178,7 +178,7 @@ export function complianceOnchainTier(compliance: ComplianceResult): number {
  */
 export function deriveComplianceFromChecks(
   rows: ReadonlyArray<{ checkType: string; passed: boolean }>,
-  method: "ocr" | "nfc_chip",
+  method: VerificationMethod,
   birthYearOffset: number | null,
   hasHumanityCredential: boolean
 ): ComplianceResult {
@@ -195,7 +195,7 @@ export function deriveComplianceFromChecks(
   }
   checks.sybilResistant = checks.sybilResistant || hasHumanityCredential;
 
-  const verified = Object.values(checks).every(Boolean);
+  const verified = method !== null && Object.values(checks).every(Boolean);
 
   return {
     identity: {

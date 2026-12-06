@@ -5,7 +5,7 @@ import {
   listExpiredIdentityBundles,
 } from "@/lib/db/queries/identity-validity";
 
-import { isVerificationExpired } from "./freshness-deadline";
+import { currentVerificationStatus } from "./freshness-deadline";
 import { recordValidityTransition } from "./transition";
 
 export async function markDueIdentitiesStale(
@@ -26,7 +26,7 @@ export async function markDueIdentitiesStale(
     const snapshot = await getIdentityValiditySnapshot(bundle.userId);
     if (
       snapshot?.validityStatus !== "verified" ||
-      !isVerificationExpired(snapshot.verificationExpiresAt, Date.parse(now))
+      currentVerificationStatus(snapshot, Date.parse(now)) !== "stale"
     ) {
       continue;
     }

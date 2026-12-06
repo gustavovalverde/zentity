@@ -19,6 +19,7 @@ import {
   deliverPendingValidityDeliveries,
   scheduleValidityDeliveries,
 } from "./delivery";
+import { currentVerificationStatus } from "./freshness-deadline";
 
 interface ValiditySnapshotInput {
   effectiveVerificationId?: string | null;
@@ -87,6 +88,10 @@ async function writeValidityTransition(
     );
   }
 
+  const validityStatus = currentVerificationStatus(
+    nextSnapshot,
+    args.occurredAt ? Date.parse(args.occurredAt) : undefined
+  );
   const event = await appendIdentityValidityEvent(
     {
       eventKind: args.eventKind,
@@ -97,7 +102,7 @@ async function writeValidityTransition(
       sourceNetwork: args.sourceNetwork,
       triggeredBy: args.triggeredBy,
       userId: args.userId,
-      validityStatus: nextSnapshot.validityStatus,
+      validityStatus,
       verificationId: args.verificationId,
       createdAt: args.occurredAt,
     },

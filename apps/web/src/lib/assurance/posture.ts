@@ -35,7 +35,7 @@ function toAccountAssuranceInput(
     chipVerified ||
     (model.method === "ocr" &&
       model.verifiedAt !== null &&
-      model.bundle.validityStatus !== "stale");
+      model.bundle.validityStatus === "verified");
   const zkProofsComplete = hasRequiredOcrProofTypes(
     model.proofs.map((proof) => proof.proofType)
   );

@@ -230,7 +230,7 @@ describe("zkpassport-verifier root validation", () => {
     });
     const params = {
       proofVerificationData: {
-        vkeyHash: `0x${"abc".padStart(64, "0")}`,
+        vkeyHash: `0x${"aBc".padStart(64, "0")}`,
         proof: "0x0102",
         publicInputs: [`0x${"3".padStart(64, "0")}`],
       },
@@ -250,8 +250,9 @@ describe("zkpassport-verifier root validation", () => {
     const manifest = {
       version: "1.0.0",
       root: "0x1",
-      circuits: { outer_evm_v1: { hash: "0xabc", size: 2 } },
+      circuits: { outer_evm_v1: { hash: "0xAbC", size: 2 } },
     };
+    const canonicalKeyHash = `0x${"abc".padStart(64, "0")}`;
     await expect(
       testApi.verifyOuterEvmProofOnChain({
         proof,
@@ -270,8 +271,8 @@ describe("zkpassport-verifier root validation", () => {
       circuits: [
         {
           circuitVersion: "1.0.0",
-          verificationKeyHash: params.proofVerificationData.vkeyHash,
-          circuitId: `outer_evm:${params.proofVerificationData.vkeyHash}`,
+          verificationKeyHash: canonicalKeyHash,
+          circuitId: `outer_evm:${canonicalKeyHash}`,
           proofHash: createHash("sha256")
             .update(Buffer.from([1, 2]))
             .digest("hex"),

@@ -5,10 +5,11 @@ import type {
 
 import { and, desc, eq, sql } from "drizzle-orm";
 
+import { currentVerificationStatus } from "@/lib/identity/validity/freshness-deadline";
 import {
   COMPLIANCE_ONCHAIN_TIERS,
-  type ComplianceChecks,
-  EMPTY_CHECKS,
+  complianceOnchainTier,
+  deriveComplianceFromChecks,
 } from "@/lib/identity/verification/compliance";
 
 import { type DbExecutor, db } from "../connection";
@@ -20,16 +21,6 @@ import {
   identityVerifications,
 } from "../schema/identity";
 import { verificationChecks } from "../schema/privacy";
-
-const CHECK_TYPE_TO_COMPLIANCE_KEY = {
-  document: "documentVerified",
-  age: "ageVerified",
-  liveness: "livenessVerified",
-  face_match: "faceMatchVerified",
-  nationality: "nationalityVerified",
-  identity_binding: "identityBound",
-  sybil_resistant: "sybilResistant",
-} as const;
 
 export async function upsertAttestationEvidence(
   args: {
@@ -140,6 +131,7 @@ export async function getCurrentMirrorComplianceLevel(
       checkType: verificationChecks.checkType,
       passed: verificationChecks.passed,
       validityStatus: identityBundles.validityStatus,
+      verificationExpiresAt: identityBundles.verificationExpiresAt,
     })
     .from(identityBundles)
     .leftJoin(
@@ -156,46 +148,16 @@ export async function getCurrentMirrorComplianceLevel(
     .where(eq(identityBundles.userId, userId))
     .all();
 
-  if (rows[0]?.validityStatus !== "verified") {
+  const [snapshot] = rows;
+  if (!snapshot?.method || currentVerificationStatus(snapshot) !== "verified") {
     return COMPLIANCE_ONCHAIN_TIERS.none;
   }
-
-  const method = rows[0]?.method;
-  if (!method) {
-    return COMPLIANCE_ONCHAIN_TIERS.none;
-  }
-
-  const checks: ComplianceChecks = { ...EMPTY_CHECKS };
-  for (const row of rows) {
-    if (!row.checkType) {
-      continue;
-    }
-    const key =
-      CHECK_TYPE_TO_COMPLIANCE_KEY[
-        row.checkType as keyof typeof CHECK_TYPE_TO_COMPLIANCE_KEY
-      ];
-    if (key) {
-      checks[key] = Boolean(row.passed);
-    }
-  }
-
-  if (method === "nfc_chip" && checks.documentVerified) {
-    return COMPLIANCE_ONCHAIN_TIERS.cryptographic_chip;
-  }
-  if (method === "ocr") {
-    const corePassed =
-      checks.documentVerified &&
-      checks.livenessVerified &&
-      checks.faceMatchVerified &&
-      checks.ageVerified;
-    if (corePassed) {
-      return COMPLIANCE_ONCHAIN_TIERS.documentary_full;
-    }
-    if (checks.documentVerified) {
-      return COMPLIANCE_ONCHAIN_TIERS.documentary;
-    }
-  }
-  return COMPLIANCE_ONCHAIN_TIERS.none;
+  const checks = rows.flatMap(({ checkType, passed }) =>
+    checkType === null ? [] : [{ checkType, passed: Boolean(passed) }]
+  );
+  return complianceOnchainTier(
+    deriveComplianceFromChecks(checks, snapshot.method, null, false)
+  );
 }
 
 export async function getBlockchainAttestationByUserAndNetwork(

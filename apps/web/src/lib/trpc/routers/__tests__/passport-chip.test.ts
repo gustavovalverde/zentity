@@ -562,17 +562,6 @@ describe("passportChip.submitResult", () => {
     }
   );
 
-  it("returns conflict when another request consumed the session during verification", async () => {
-    mockConsumeIdentityVerificationSession.mockResolvedValueOnce(false);
-    const caller = await createCaller(authedSession);
-
-    await expect(caller.submitResult(validInput())).rejects.toMatchObject({
-      code: "CONFLICT",
-      message: "Passport chip verification session already used",
-    });
-    expect(mockCreateVerification).not.toHaveBeenCalled();
-  });
-
   it("rejects when nullifier belongs to another user", async () => {
     mockIsNullifierUsedByOtherUser.mockResolvedValue(true);
 
