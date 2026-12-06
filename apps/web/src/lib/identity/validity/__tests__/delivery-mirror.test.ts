@@ -3,16 +3,21 @@ import type { Session } from "@/lib/auth/auth-config";
 import crypto from "node:crypto";
 
 import { eq, sql } from "drizzle-orm";
+import { maxUint256, zeroHash } from "viem";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mockWriteMirrorCompliance = vi.fn();
 const mockWriteMirrorRevocation = vi.fn();
 
 const mockRevokeAttestation = vi.fn();
+const mockConfirmRevocation = vi.fn();
 const mockRegistryStatus = vi.fn();
 const mockCheckTransaction = vi.fn();
 const mockValidateAttestationTransaction = vi.fn();
 const registryAddress = "0x0000000000000000000000000000000000000001";
+const walletAddress = "0x0000000000000000000000000000000000000003";
+const commitment = `0x${"a".repeat(64)}`;
+const txHash = `0x${"b".repeat(64)}`;
 const mockNetwork = {
   chainId: 11_155_111,
   contracts: { identityRegistry: registryAddress },
@@ -24,6 +29,7 @@ vi.mock("@/lib/blockchain/attestation/providers", () => ({
     checkTransaction: mockCheckTransaction,
     validateAttestationTransaction: mockValidateAttestationTransaction,
     revokeAttestation: mockRevokeAttestation,
+    confirmRevocation: mockConfirmRevocation,
   }),
 }));
 
@@ -79,7 +85,8 @@ describe("identity validity mirror deliveries", () => {
     vi.clearAllMocks();
     mockNetwork.contracts.identityRegistry = registryAddress;
     await resetDatabase();
-    mockRevokeAttestation.mockResolvedValue(undefined);
+    mockRevokeAttestation.mockResolvedValue(txHash);
+    mockConfirmRevocation.mockResolvedValue(undefined);
     mockWriteMirrorCompliance.mockResolvedValue({ status: "submitted" });
     mockWriteMirrorRevocation.mockResolvedValue({ status: "submitted" });
   });
@@ -106,13 +113,344 @@ describe("identity validity mirror deliveries", () => {
         status: "confirmed",
         chainId: 11_155_111,
         registryAddress,
-        walletAddress: "0x0000000000000000000000000000000000000003",
+        walletAddress,
         networkId: "confidential_sepolia",
       })
       .run();
 
     return { attestationId, userId, verificationId };
   }
+
+  async function createOperator() {
+    const { adminRouter } = await import("@/lib/trpc/routers/admin");
+    const operatorId = await createTestUser();
+    return {
+      operatorId,
+      operator: adminRouter.createCaller({
+        req: new Request("http://localhost/api/trpc"),
+        authenticatedWith: "session_cookie",
+        requestId: "operator-test",
+        flowId: null,
+        flowIdSource: "none",
+        session: {
+          user: { id: operatorId, role: "admin" },
+          session: { id: "operator-session" },
+        } as unknown as Session,
+      }),
+    };
+  }
+
+  function loadResolutions(issuanceId: string) {
+    return db
+      .select()
+      .from(attestationReconciliationResolutions)
+      .where(eq(attestationReconciliationResolutions.issuanceId, issuanceId))
+      .all();
+  }
+
+  it.each(["receipt", "operator"] as const)(
+    "adds registry evidence from a later %s without changing the binding audit",
+    async (source) => {
+      const { userId, verificationId, attestationId } =
+        await seedConfirmedAttestation();
+      await db
+        .update(blockchainAttestations)
+        .set({
+          status: "submitted",
+          txHash,
+          submittedAt: new Date().toISOString(),
+        })
+        .where(eq(blockchainAttestations.id, attestationId))
+        .run();
+      const { eventId } = await revokeIdentity(
+        userId,
+        "admin",
+        "fraud",
+        "admin"
+      );
+      const run = () =>
+        deliverPendingValidityDeliveries({
+          eventId: eventId ?? "",
+          targets: ["blockchain_attestation_revocation"],
+        });
+      mockRegistryStatus.mockResolvedValue({
+        isAttested: false,
+        attestationId: 0n,
+        proofSetHash: zeroHash,
+      });
+      await expect(run()).resolves.toMatchObject({ retrying: 1 });
+      const { operator, operatorId } = await createOperator();
+      const resolve = operator.resolveAttestationReconciliation;
+      const binding = {
+        kind: "verification_binding" as const,
+        issuanceId: attestationId,
+        verificationId,
+        evidenceReference: "case-binding",
+      };
+      await expect(resolve(binding)).rejects.toMatchObject({
+        code: "PRECONDITION_FAILED",
+      });
+      await expect(loadResolutions(attestationId)).resolves.toEqual([]);
+      await expect(
+        resolve({ ...binding, allowOperatorAssertion: true })
+      ).resolves.toMatchObject({ status: "revocation_pending" });
+      const [original] = await loadResolutions(attestationId);
+      expect(original).toMatchObject({
+        kind: "verification_binding",
+        evidenceSource: "operator_assertion",
+        actorId: operatorId,
+        evidenceReference: "case-binding",
+        chainAttestationId: null,
+        commitment: null,
+      });
+
+      mockRegistryStatus.mockResolvedValue({
+        isAttested: true,
+        attestationId: 7n,
+        proofSetHash: commitment,
+      });
+      if (source === "operator") {
+        const updated = {
+          ...binding,
+          evidenceReference: "case-registry",
+          registryEntry: { commitment, chainAttestationId: "7" },
+        };
+        await expect(resolve(updated)).resolves.toMatchObject({
+          status: "revocation_pending",
+        });
+        await expect(resolve(updated)).resolves.toMatchObject({
+          status: "revocation_pending",
+        });
+      } else {
+        mockCheckTransaction.mockResolvedValue({
+          confirmed: true,
+          blockNumber: 54,
+        });
+        mockValidateAttestationTransaction.mockResolvedValue({
+          verdict: "valid",
+          commitment,
+        });
+      }
+      await expect(run()).resolves.toMatchObject({ delivered: 1 });
+      expect(mockRevokeAttestation).toHaveBeenCalledExactlyOnceWith(
+        walletAddress,
+        7n
+      );
+      await expect(loadResolutions(attestationId)).resolves.toEqual([
+        expect.objectContaining({
+          kind: "registry_evidence",
+          evidenceSource:
+            source === "receipt" ? "transaction_receipt" : "registry",
+          actorId: source === "receipt" ? null : operatorId,
+          evidenceReference: source === "receipt" ? txHash : "case-registry",
+          verificationId,
+          commitment,
+          chainAttestationId: "7",
+        }),
+        original,
+      ]);
+      await expect(
+        db
+          .select()
+          .from(blockchainAttestations)
+          .where(eq(blockchainAttestations.id, attestationId))
+          .get()
+      ).resolves.toMatchObject({
+        status: "revoked",
+        reconciliationReason: null,
+        issuedVerificationId: verificationId,
+      });
+    }
+  );
+
+  it("skips a delivery closed by reconciliation after the worker reads the batch", async () => {
+    const { userId, verificationId, attestationId } =
+      await seedConfirmedAttestation();
+    const boundVerificationId = crypto.randomUUID();
+    await createVerification({
+      id: boundVerificationId,
+      userId,
+      method: "ocr",
+      status: "verified",
+    });
+    await db
+      .update(blockchainAttestations)
+      .set({
+        issuedCommitment: commitment,
+        chainAttestationId: "7",
+        reconciliationReason: "legacy_ambiguous",
+      })
+      .where(eq(blockchainAttestations.id, attestationId))
+      .run();
+    const { event } = await db.transaction((tx) =>
+      recordValidityTransition({
+        executor: tx,
+        userId,
+        verificationId,
+        eventKind: "revoked",
+        source: "admin",
+      })
+    );
+    const started = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const active = {
+      isAttested: true,
+      attestationId: 7n,
+      proofSetHash: commitment,
+    };
+    mockRegistryStatus
+      .mockResolvedValue(active)
+      .mockImplementationOnce(async () => {
+        started.resolve();
+        await resume.promise;
+        return active;
+      });
+    const worker = deliverPendingValidityDeliveries({
+      eventId: event.id,
+      targets: ["blockchain_attestation_revocation"],
+    });
+    try {
+      await started.promise;
+      const { operator } = await createOperator();
+      await expect(
+        operator.resolveAttestationReconciliation({
+          kind: "verification_binding",
+          issuanceId: attestationId,
+          verificationId: boundVerificationId,
+          evidenceReference: "case-stale-delivery",
+        })
+      ).resolves.toMatchObject({
+        status: "confirmed",
+        notApplicableDeliveries: 2,
+      });
+    } finally {
+      resume.resolve();
+      await worker;
+    }
+    expect(mockRevokeAttestation).not.toHaveBeenCalled();
+    await expect(
+      db
+        .select()
+        .from(blockchainAttestations)
+        .where(eq(blockchainAttestations.id, attestationId))
+        .get()
+    ).resolves.toMatchObject({
+      status: "confirmed",
+      issuedVerificationId: boundVerificationId,
+    });
+    await expect(
+      db
+        .select()
+        .from(identityValidityDeliveries)
+        .where(eq(identityValidityDeliveries.eventId, event.id))
+        .all()
+    ).resolves.toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          target: "blockchain_attestation_revocation",
+          status: "delivered",
+          attemptCount: 0,
+        }),
+      ])
+    );
+  });
+
+  it.each([
+    { mismatch: "wallet", expectedCode: "CONFLICT" },
+    { mismatch: "commitment", expectedCode: "CONFLICT" },
+    { mismatch: "other wallet's recorded ID", expectedCode: "CONFLICT" },
+    { mismatch: "uint256 overflow", expectedCode: "BAD_REQUEST" },
+  ])(
+    "rejects binding evidence with $mismatch before closing deliveries",
+    async ({ mismatch, expectedCode }) => {
+      const { userId, verificationId, attestationId } =
+        await seedConfirmedAttestation();
+      const previousVerificationId = crypto.randomUUID();
+      await createVerification({
+        id: previousVerificationId,
+        userId,
+        method: "ocr",
+        status: "revoked",
+      });
+      await db
+        .update(blockchainAttestations)
+        .set({ reconciliationReason: "legacy_unmatched", blockNumber: 54 })
+        .where(eq(blockchainAttestations.id, attestationId))
+        .run();
+      const { event } = await db.transaction((tx) =>
+        recordValidityTransition({
+          executor: tx,
+          userId,
+          verificationId: previousVerificationId,
+          eventKind: "revoked",
+          source: "admin",
+        })
+      );
+      const active = {
+        isAttested: true,
+        attestationId: 7n,
+        proofSetHash: commitment,
+      };
+      if (mismatch === "other wallet's recorded ID") {
+        await db
+          .insert(blockchainAttestations)
+          .values({
+            userId,
+            walletAddress: "0x0000000000000000000000000000000000000004",
+            chainId: 11_155_111,
+            networkId: "confidential_sepolia",
+            registryAddress,
+            chainAttestationId: "7",
+            status: "confirmed",
+          })
+          .run();
+      }
+      mockRegistryStatus.mockResolvedValue({
+        ...active,
+        attestationId: mismatch === "wallet" ? 9n : active.attestationId,
+        proofSetHash:
+          mismatch === "commitment" ? zeroHash : active.proofSetHash,
+      });
+      const { operator } = await createOperator();
+      await expect(
+        operator.resolveAttestationReconciliation({
+          kind: "verification_binding",
+          issuanceId: attestationId,
+          verificationId,
+          evidenceReference: "case-conflict",
+          allowOperatorAssertion: true,
+          registryEntry: {
+            commitment,
+            chainAttestationId:
+              mismatch === "uint256 overflow" ? String(maxUint256 + 1n) : "7",
+          },
+        })
+      ).rejects.toMatchObject({ code: expectedCode });
+      if (mismatch === "wallet" || mismatch === "commitment") {
+        expect(mockRegistryStatus).toHaveBeenCalledExactlyOnceWith(
+          walletAddress,
+          54n
+        );
+      } else {
+        expect(mockRegistryStatus).not.toHaveBeenCalled();
+      }
+      await expect(loadResolutions(attestationId)).resolves.toEqual([]);
+      await expect(
+        db
+          .select()
+          .from(identityValidityDeliveries)
+          .where(eq(identityValidityDeliveries.eventId, event.id))
+          .all()
+      ).resolves.toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            target: "blockchain_attestation_revocation",
+            status: "pending",
+          }),
+        ])
+      );
+    }
+  );
 
   it("schedules and delivers a Base mirror compliance write for chain confirmations", async () => {
     const { attestationId, userId, verificationId } =
@@ -257,11 +595,20 @@ describe("identity validity mirror deliveries", () => {
     );
   });
 
-  it("revokes both issuances after a wallet replacement", async () => {
+  it("revokes both issuances after replacing the wallet and verification", async () => {
     const { userId, verificationId, attestationId } =
       await seedConfirmedAttestation();
     const priorWallet = "0x0000000000000000000000000000000000000003";
     const newWallet = "0x0000000000000000000000000000000000000004";
+    const newVerificationId = crypto.randomUUID();
+    await createVerification({
+      id: newVerificationId,
+      userId,
+      method: "ocr",
+      status: "verified",
+      verifiedAt: "2026-04-25T12:00:00Z",
+    });
+    await reconcileIdentityBundle(userId);
     await db
       .update(blockchainAttestations)
       .set({
@@ -281,7 +628,7 @@ describe("identity validity mirror deliveries", () => {
         walletAddress: newWallet,
         status: "confirmed",
         issuedCommitment: "new",
-        issuedVerificationId: verificationId,
+        issuedVerificationId: newVerificationId,
         chainAttestationId: "2",
       })
       .run();

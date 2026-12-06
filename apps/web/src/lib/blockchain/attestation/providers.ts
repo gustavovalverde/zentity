@@ -172,14 +172,18 @@ export type AttestationTransactionValidation =
 export interface IAttestationProvider {
   checkTransaction(txHash: string): Promise<TransactionStatus>;
   readonly config: NetworkConfig;
-  getAttestationStatus(userAddress: string): Promise<AttestationStatus>;
+  confirmRevocation(txHash: `0x${string}`): Promise<void>;
+  getAttestationStatus(
+    userAddress: string,
+    blockNumber?: bigint
+  ): Promise<AttestationStatus>;
   getWalletClient(): ReturnType<AttestationProvider["getWalletClient"]>;
   readonly networkId: string;
   readonly networkName: string;
   revokeAttestation(
     userAddress: string,
     expectedAttestationId: bigint
-  ): Promise<void>;
+  ): Promise<`0x${string}`>;
   signPermit(params: PermitInput): Promise<PermitResult>;
   validateAttestationTransaction(params: {
     txHash: string;
@@ -416,9 +420,14 @@ export class AttestationProvider implements IAttestationProvider {
     return { verdict: "pending_lookup" };
   }
 
-  async getAttestationStatus(userAddress: string): Promise<AttestationStatus> {
+  async getAttestationStatus(
+    userAddress: string,
+    blockNumber?: bigint
+  ): Promise<AttestationStatus> {
     const client = createNetworkPublicClient(this.config);
-    const block = await client.getBlock({ blockTag: "latest" });
+    const block = await client.getBlock(
+      blockNumber === undefined ? { blockTag: "latest" } : { blockNumber }
+    );
     const read = {
       address: this.getContractAddress(),
       abi: identityRegistryAbi,
@@ -443,7 +452,7 @@ export class AttestationProvider implements IAttestationProvider {
   async revokeAttestation(
     userAddress: string,
     expectedAttestationId: bigint
-  ): Promise<void> {
+  ): Promise<`0x${string}`> {
     const client = this.getWalletClient();
     const wallet = userAddress as `0x${string}`;
     const registry = {
@@ -474,7 +483,7 @@ export class AttestationProvider implements IAttestationProvider {
       );
     }
 
-    const txHash = await client.writeContract(
+    return await client.writeContract(
       supportsGuardedRevocation
         ? {
             ...registry,
@@ -483,7 +492,10 @@ export class AttestationProvider implements IAttestationProvider {
           }
         : { ...registry, functionName: "revokeIdentityFor", args: [wallet] }
     );
-    const receipt = await client.waitForTransactionReceipt({
+  }
+
+  async confirmRevocation(txHash: `0x${string}`): Promise<void> {
+    const receipt = await this.getWalletClient().waitForTransactionReceipt({
       hash: txHash,
       timeout: 60_000,
     });

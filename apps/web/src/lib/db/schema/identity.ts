@@ -720,8 +720,13 @@ export const attestationReconciliationResolutions = sqliteTable(
     issuanceId: text("issuance_id")
       .notNull()
       .references(() => blockchainAttestations.id, { onDelete: "cascade" }),
-    kind: text("kind", { enum: ["verification_binding", "receipt"] }).notNull(),
-    actorId: text("actor_id").notNull(),
+    kind: text("kind", {
+      enum: ["verification_binding", "receipt", "registry_evidence"],
+    }).notNull(),
+    evidenceSource: text("evidence_source", {
+      enum: ["registry", "operator_assertion", "transaction_receipt"],
+    }).notNull(),
+    actorId: text("actor_id"),
     evidenceReference: text("evidence_reference").notNull(),
     verificationId: text("verification_id").notNull(),
     txHash: text("tx_hash"),

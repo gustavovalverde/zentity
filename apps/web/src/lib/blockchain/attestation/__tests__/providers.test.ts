@@ -207,9 +207,8 @@ describe("AttestationProvider revocation", () => {
 
   it("uses the guarded write and completes when the transaction succeeds", async () => {
     const { provider, simulate, wait, write } = mockRevocationClient();
-    await expect(
-      provider.revokeAttestation(WALLET, 32n)
-    ).resolves.toBeUndefined();
+    const txHash = await provider.revokeAttestation(WALLET, 32n);
+    expect(txHash).toBe(COMMITMENT);
     expect(simulate).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({
         functionName: "revokeIdentityForAttestation",
@@ -222,6 +221,8 @@ describe("AttestationProvider revocation", () => {
         args: [WALLET, 32n],
       })
     );
+    expect(wait).not.toHaveBeenCalled();
+    await expect(provider.confirmRevocation(txHash)).resolves.toBeUndefined();
     expect(wait).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ hash: COMMITMENT })
     );
@@ -237,9 +238,8 @@ describe("AttestationProvider revocation", () => {
         data: "0x",
       })
     );
-    await expect(
-      provider.revokeAttestation(WALLET, 32n)
-    ).resolves.toBeUndefined();
+    const txHash = await provider.revokeAttestation(WALLET, 32n);
+    expect(txHash).toBe(COMMITMENT);
     expect(write).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({
         functionName: "revokeIdentityFor",

@@ -1,6 +1,7 @@
 import "server-only";
 
 import { TRPCError } from "@trpc/server";
+import { maxUint256 } from "viem";
 import { z } from "zod";
 
 import {
@@ -27,13 +28,21 @@ const hashSchema = z
   .regex(/^0x[0-9a-f]{64}$/i)
   .transform((value) => value.toLowerCase());
 const registryEntrySchema = z.object({
-  chainAttestationId: z.string().regex(/^[1-9][0-9]{0,77}$/),
+  chainAttestationId: z
+    .string()
+    .regex(/^[1-9][0-9]{0,77}$/)
+    .pipe(
+      z.string().refine((value) => BigInt(value) <= maxUint256, {
+        error: "Attestation ID must fit in uint256.",
+      })
+    ),
   commitment: hashSchema,
 });
 const reconciliationEvidence = {
   issuanceId: z.string().min(1),
   verificationId: z.string().min(1),
   evidenceReference: z.string().trim().min(1).max(200),
+  allowOperatorAssertion: z.boolean().optional(),
 };
 
 export const adminRouter = router({
@@ -100,6 +109,19 @@ export const adminRouter = router({
         throw new TRPCError({
           code: "BAD_REQUEST",
           message: "The verification must belong to the issuance's account.",
+        });
+      }
+      if (result.result === "registry_unavailable") {
+        throw new TRPCError({
+          code: "SERVICE_UNAVAILABLE",
+          message: "The issuing registry could not be read.",
+        });
+      }
+      if (result.result === "registry_evidence_required") {
+        throw new TRPCError({
+          code: "PRECONDITION_FAILED",
+          message:
+            "Provide matching registry evidence or explicitly allow an operator assertion.",
         });
       }
       if (result.result === "conflict") {
