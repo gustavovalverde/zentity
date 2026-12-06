@@ -122,17 +122,17 @@ export async function getBlockchainAttestationById(
 }
 
 export async function getCurrentMirrorComplianceLevel(
-  userId: string
+  userId: string,
+  executor: DbExecutor = db
 ): Promise<number | null> {
-  const rows = await db
+  const rows = await executor
     .select({
       method: identityVerifications.method,
       checkType: verificationChecks.checkType,
       passed: verificationChecks.passed,
-      validityStatus: identityBundles.validityStatus,
     })
     .from(identityBundles)
-    .leftJoin(
+    .innerJoin(
       identityVerifications,
       eq(identityVerifications.id, identityBundles.effectiveVerificationId)
     )
@@ -143,12 +143,15 @@ export async function getCurrentMirrorComplianceLevel(
         identityBundles.effectiveVerificationId
       )
     )
-    .where(eq(identityBundles.userId, userId))
+    .where(
+      and(
+        eq(identityBundles.userId, userId),
+        eq(identityBundles.validityStatus, "verified"),
+        eq(identityVerifications.status, "verified"),
+        sql`(${identityBundles.verificationExpiresAt} is null or julianday(${identityBundles.verificationExpiresAt}) > julianday('now'))`
+      )
+    )
     .all();
-
-  if (rows[0]?.validityStatus !== "verified") {
-    return null;
-  }
 
   const method = rows[0]?.method;
   if (!method) {

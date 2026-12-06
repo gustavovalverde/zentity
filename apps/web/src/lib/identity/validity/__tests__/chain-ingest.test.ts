@@ -1031,6 +1031,22 @@ describe("ingestChainValidityEvents", () => {
     ).rejects.toThrow();
   });
 
+  it("rejects the retired submitted status at the database boundary", async () => {
+    const userId = await createTestUser();
+    const row = await seedIssuance(
+      userId,
+      await seedIdentity(userId),
+      ISSUED_COMMITMENT
+    );
+    await expect(
+      db
+        .update(blockchainAttestations)
+        .set({ status: sql`'submitted'` })
+        .where(eq(blockchainAttestations.id, row.id))
+        .run()
+    ).rejects.toThrow();
+  });
+
   it("rejects a confirmed row with an incomplete receipt", async () => {
     const userId = await createTestUser();
     const row = await seedIssuance(

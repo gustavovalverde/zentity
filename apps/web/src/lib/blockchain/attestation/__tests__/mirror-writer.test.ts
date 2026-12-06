@@ -4,7 +4,7 @@ import { identityRegistryMirrorAbi } from "@zentity/contracts";
 import { ContractFunctionRevertedError, decodeFunctionData } from "viem";
 import { describe, expect, it, vi } from "vitest";
 
-import { compareMirrorState } from "../mirror-writer";
+import { compareMirrorState, readMirrorState } from "../mirror-writer";
 
 const REGISTRY = "0x0000000000000000000000000000000000000001";
 const WALLET = "0x0000000000000000000000000000000000000003";
@@ -14,14 +14,9 @@ describe("Base mirror desired state", () => {
   it("uses the finalized block and guards revocation by the observed generation", async () => {
     const readContract = vi.fn().mockResolvedValue(7n);
     const client = { readContract } as unknown as RegistrarClient;
-    const call = await compareMirrorState(
-      client,
-      REGISTRY,
-      WALLET,
-      BLOCK,
-      null
-    );
-    expect(readContract).toHaveBeenCalledExactlyOnceWith(
+    const observed = await readMirrorState(client, REGISTRY, WALLET, BLOCK);
+    const call = compareMirrorState(REGISTRY, WALLET, observed, null);
+    expect(readContract).toHaveBeenCalledWith(
       expect.objectContaining({
         blockHash: BLOCK,
         requireCanonical: true,
@@ -49,9 +44,9 @@ describe("Base mirror desired state", () => {
       .mockRejectedValueOnce(unavailable)
       .mockResolvedValueOnce(true);
     const client = { readContract } as unknown as RegistrarClient;
-    await expect(
-      compareMirrorState(client, REGISTRY, WALLET, BLOCK, null)
-    ).rejects.toBe(unavailable);
+    await expect(readMirrorState(client, REGISTRY, WALLET, BLOCK)).rejects.toBe(
+      unavailable
+    );
   });
 
   it("leaves a failed contract read retryable", async () => {
@@ -59,7 +54,7 @@ describe("Base mirror desired state", () => {
       readContract: vi.fn().mockRejectedValue(new Error("RPC unavailable")),
     } as unknown as RegistrarClient;
     await expect(
-      compareMirrorState(client, REGISTRY, WALLET, BLOCK, null)
+      readMirrorState(client, REGISTRY, WALLET, BLOCK)
     ).rejects.toThrow("RPC unavailable");
   });
 });

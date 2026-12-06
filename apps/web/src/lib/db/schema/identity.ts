@@ -660,6 +660,10 @@ export const blockchainAttestations = sqliteTable(
   },
   (table) => [
     check(
+      "attestation_status",
+      sql`${table.status} in ('pending', 'confirmed', 'expired', 'revoked', 'superseded')`
+    ),
+    check(
       "attestation_receipt_binding",
       sql`(${table.userId} is null or (${table.chainAttestationId} is null) = (${table.txHash} is null))
         and (${table.status} != 'confirmed' or (

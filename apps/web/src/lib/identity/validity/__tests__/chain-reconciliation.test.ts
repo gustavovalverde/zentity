@@ -17,10 +17,14 @@ import { privateKeyToAccount } from "viem/accounts";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { observeFinalizedHead } from "@/lib/blockchain/attestation/finalized-head";
+// biome-ignore lint/performance/noNamespaceImport: Vitest spies on live exports.
+import * as registrarModule from "@/lib/blockchain/attestation/registrar-transaction";
 import {
   reconcileRegistrarAccount,
   submitRegistrarCall,
 } from "@/lib/blockchain/attestation/registrar-transaction";
+// biome-ignore lint/performance/noNamespaceImport: Vitest spies on live exports.
+import * as networks from "@/lib/blockchain/networks";
 import { db } from "@/lib/db/connection";
 import {
   createMintReservation,
@@ -35,6 +39,7 @@ import {
 } from "@/lib/db/queries/identity";
 import {
   blockchainAttestations,
+  identityBundles,
   registrarMintReservations,
   registrarTransactions,
 } from "@/lib/db/schema/identity";
@@ -43,12 +48,19 @@ import { logger } from "@/lib/logging/logger";
 import { createTestUser, resetDatabase } from "@/test-utils/db-test-utils";
 
 import {
+  reconcileChainState,
   reconcileMirrorAccount,
   reconcileRegistryAccount,
 } from "../chain-reconciliation";
 import { recordValidityTransition } from "../transition";
 
 const registry = "0x0000000000000000000000000000000000000001" as const;
+const sourceHead = {
+  networkId: "confidential_sepolia",
+  registryAddress: registry,
+  chainId: 11_155_111,
+  height: 10n,
+};
 const wallet = "0x0000000000000000000000000000000000000003";
 const registrar = privateKeyToAccount(`0x${"1".repeat(64)}`);
 const commitment = `0x${"a".repeat(64)}` as const;
@@ -188,6 +200,101 @@ function registrarHarness(chainId: number) {
 describe("registrar state reconciliation", () => {
   beforeEach(resetDatabase);
 
+  it("refuses a positive mirror write when the verification deadline passes before signing", async () => {
+    const { userId, attestationId } = await seedConfirmedAttestation(true);
+    const rpc = registrarHarness(84_532);
+    rpc.readContract.mockResolvedValue(0n);
+    const prepare = rpc.client.prepareTransactionRequest;
+    rpc.client.prepareTransactionRequest = async (...args) => {
+      await db
+        .update(identityBundles)
+        .set({ verificationExpiresAt: "2000-01-01T00:00:00.000Z" })
+        .where(eq(identityBundles.userId, userId))
+        .run();
+      return prepare(...args);
+    };
+    await expect(
+      reconcileMirrorAccount(
+        rpc.client,
+        registry,
+        { hash, number: 15n },
+        wallet,
+        [{ id: attestationId, version: 0 }],
+        [sourceHead]
+      )
+    ).rejects.toThrow("Desired mirror state changed before reservation");
+    expect(rpc.signed).toHaveLength(0);
+    expect(rpc.send).not.toHaveBeenCalled();
+  });
+
+  it("makes no mirror write for an issuance on a disabled source", async () => {
+    await seedConfirmedAttestation(true);
+    const rpc = registrarHarness(84_532);
+    rpc.readContract.mockResolvedValue(7n);
+    const mirror = vi
+      .spyOn(networks, "getBaseSepoliaMirrorConfig")
+      .mockReturnValue({
+        rpcUrl: "http://localhost",
+        registrarPrivateKey: registrar.address,
+        contracts: { identityRegistryMirror: registry },
+      } as NonNullable<ReturnType<typeof networks.getBaseSepoliaMirrorConfig>>);
+    const enabled = vi
+      .spyOn(networks, "getEnabledNetworks")
+      .mockReturnValue([]);
+    const client = vi
+      .spyOn(registrarModule, "createRegistrarClient")
+      .mockReturnValue(rpc.client);
+    try {
+      await reconcileChainState();
+      expect(rpc.signed).toHaveLength(0);
+      expect(rpc.send).not.toHaveBeenCalled();
+    } finally {
+      client.mockRestore();
+      enabled.mockRestore();
+      mirror.mockRestore();
+    }
+  });
+
+  it("fails and releases a mint when the signer rejects the first variant", async () => {
+    const input = {
+      userId: await createTestUser(),
+      chainId: 11_155_111,
+      networkId: "confidential_sepolia",
+      walletAddress: wallet,
+      tokenAddress: registry,
+      amount: "10",
+    };
+    const mint = await createMintReservation(input);
+    if (!mint) {
+      throw new Error("Missing test mint reservation");
+    }
+    const rpc = registrarHarness(input.chainId);
+    vi.mocked(rpc.client.account.signTransaction).mockRejectedValue(
+      new Error("Signing failed")
+    );
+    await expect(
+      submitRegistrarCall(rpc.client, wallet, 10n, {
+        to: registry,
+        data: "0x",
+        mintReservationId: mint.id,
+      })
+    ).rejects.toThrow("Signing failed");
+    expect(await db.select().from(registrarTransactions).all()).toHaveLength(0);
+    expect(
+      await db.select().from(registrarMintReservations).get()
+    ).toMatchObject({
+      id: mint.id,
+      status: "failed",
+      failureReason: "Signing failed",
+    });
+    expect(
+      await createMintReservation({ ...input, amount: "1" })
+    ).toMatchObject({
+      amount: "1",
+      status: "pending",
+    });
+  });
+
   it("waits for in-flight compliance before reconciling revocation from the resulting mirror state", async () => {
     const { userId, attestationId } = await seedConfirmedAttestation(true);
     const rpc = registrarHarness(84_532);
@@ -214,7 +321,7 @@ describe("registrar state reconciliation", () => {
               },
             ]
           : [],
-        [{ chainId: 11_155_111, height: 10n }]
+        [sourceHead]
       );
     await pass();
     expect(rpc.signed).toHaveLength(1);
@@ -286,7 +393,7 @@ describe("registrar state reconciliation", () => {
         { number: 10n, hash },
         wallet,
         [{ id: attestationId, version: 0 }],
-        [{ chainId: 11_155_111, height: 10n }]
+        [sourceHead]
       );
     await pass();
     expect(rpc.send).not.toHaveBeenCalled();
@@ -413,7 +520,7 @@ describe("registrar state reconciliation", () => {
       { number: 10n, hash },
       wallet,
       [{ id: attestationId, version: 0 }],
-      [{ chainId: 11_155_111, height: 10n }]
+      [sourceHead]
     );
     expect(
       decodeFunctionData({
@@ -622,7 +729,7 @@ describe("registrar state reconciliation", () => {
         { number: 10n, hash },
         wallet,
         [],
-        [{ chainId: 11_155_111, height: 10n }]
+        [sourceHead]
       );
     await reconcileRegistry();
     await reconcileMirror();
@@ -707,7 +814,7 @@ describe("registrar state reconciliation", () => {
                   version: 0,
                 },
               ],
-          [{ chainId: 11_155_111, height: 10n }]
+          [sourceHead]
         )
       ).rejects.toThrow();
       expect(rpc.signed).toHaveLength(0);

@@ -6,14 +6,12 @@ import type { RegistrarCall, RegistrarClient } from "./registrar-transaction";
 import { identityRegistryMirrorAbi } from "@zentity/contracts";
 import { encodeFunctionData } from "viem";
 
-export async function compareMirrorState(
+export async function readMirrorState(
   client: RegistrarClient,
   registry: Address,
   wallet: Address,
-  blockHash: `0x${string}`,
-  desiredLevel: number | null,
-  recordedGeneration?: string | null
-): Promise<RegistrarCall | null> {
+  blockHash: `0x${string}`
+) {
   const read = {
     address: registry,
     abi: identityRegistryMirrorAbi,
@@ -21,39 +19,52 @@ export async function compareMirrorState(
     blockHash,
     requireCanonical: true,
   };
+  const generation = await client.readContract({
+    ...read,
+    functionName: "currentComplianceGeneration",
+  });
+  const level =
+    generation === 0n
+      ? null
+      : await client.readContract({
+          ...read,
+          functionName: "currentLevel",
+        });
+  return { generation, level };
+}
+
+export function compareMirrorState(
+  registry: Address,
+  wallet: Address,
+  actual: Awaited<ReturnType<typeof readMirrorState>>,
+  desiredLevel: number | null,
+  recordedGeneration?: string | null
+): RegistrarCall | null {
+  const { generation, level } = actual;
   if (desiredLevel !== null && desiredLevel > 0) {
-    const generation = await client.readContract({
-      ...read,
-      functionName: "currentComplianceGeneration",
-    });
     if (
       generation !== 0n &&
       String(generation) === recordedGeneration &&
-      (await client.readContract({ ...read, functionName: "currentLevel" })) ===
-        desiredLevel
+      level === desiredLevel
     ) {
       return null;
     }
     return {
       to: registry,
       data: encodeFunctionData({
-        abi: read.abi,
+        abi: identityRegistryMirrorAbi,
         functionName: "recordCompliance",
         args: [wallet, desiredLevel],
       }),
     };
   }
 
-  const generation = await client.readContract({
-    ...read,
-    functionName: "currentComplianceGeneration",
-  });
   return generation === 0n
     ? null
     : {
         to: registry,
         data: encodeFunctionData({
-          abi: read.abi,
+          abi: identityRegistryMirrorAbi,
           functionName: "revokeAttestationForGeneration",
           args: [wallet, generation],
         }),

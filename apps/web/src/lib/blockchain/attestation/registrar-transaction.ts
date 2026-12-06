@@ -367,7 +367,18 @@ export function submitRegistrarCall(
 ) {
   return reconcileRegistrarAccount(client, wallet, height, () =>
     Promise.resolve(call)
-  );
+  ).catch(async (error: unknown) => {
+    if (call.mintReservationId) {
+      const fallback =
+        error instanceof Error ? error.message : "Mint preparation failed";
+      const message =
+        error instanceof BaseError ? error.shortMessage : fallback;
+      const reason =
+        message.split("\n")[0]?.slice(0, 300) || "Mint preparation failed";
+      await failUnsignedMint(call.mintReservationId, reason);
+    }
+    throw error;
+  });
 }
 
 async function prepareRegistrarCall(
@@ -386,14 +397,8 @@ async function prepareRegistrarCall(
   return request;
 }
 
-async function failUnsignedMint(
-  mintReservationId: string,
-  reason: string,
-  chainId: number,
-  height: bigint
-) {
+async function failUnsignedMint(mintReservationId: string, reason: string) {
   await db.transaction(async (tx) => {
-    await assertFinalizedHead(chainId, height, tx);
     const signed = await tx
       .select({ id: registrarTransactions.id })
       .from(registrarTransactions)
@@ -453,28 +458,9 @@ export async function reconcileRegistrarAccount(
   if (!call) {
     return null;
   }
-  const request = await prepareRegistrarCall(client, call).catch(
-    async (error: unknown) => {
-      if (call.mintReservationId) {
-        const fallback =
-          error instanceof Error ? error.message : "Mint preparation failed";
-        const message =
-          error instanceof BaseError ? error.shortMessage : fallback;
-        const reason =
-          message.split("\n")[0]?.slice(0, 300) || "Mint preparation failed";
-        await failUnsignedMint(
-          call.mintReservationId,
-          reason,
-          client.chain.id,
-          height
-        );
-      }
-      throw error;
-    }
-  );
+  const request = await prepareRegistrarCall(client, call);
   const reserved = await db.transaction(async (tx) => {
     await assertFinalizedHead(client.chain.id, height, tx);
-    await call.validateReservation?.(tx);
     if (await tx.select().from(registrarTransactions).where(target).get()) {
       return null;
     }
@@ -499,6 +485,7 @@ export async function reconcileRegistrarAccount(
       .where(signer)
       .get();
     const nonce = Math.max(request.nonce, (last?.nonce ?? -1) + 1);
+    await call.validateReservation?.(tx);
     const variant = await signVariant(
       client,
       { ...request, ...call },
