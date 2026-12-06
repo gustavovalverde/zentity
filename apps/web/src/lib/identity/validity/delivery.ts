@@ -525,20 +525,9 @@ async function deliverBlockchainAttestationRevocation(
   }
 
   const provider = createProvider(attestation.networkId);
-  const active = await provider.getAttestationStatus(attestation.walletAddress);
-  const registry = {
-    networkId: attestation.networkId,
-    chainId: attestation.chainId,
-    registryAddress: attestation.registryAddress,
-    walletAddress: attestation.walletAddress,
-    commitment: active.proofSetHash,
-    chainAttestationId: String(active.attestationId),
-  };
-  const lookupTxHash =
-    !(attestation.issuedCommitment || attestation.confirmedAt) &&
-    active.isAttested
-      ? attestation.txHash
-      : null;
+  const lookupTxHash = attestation.chainAttestationId
+    ? null
+    : attestation.txHash;
   const receipt = lookupTxHash
     ? await provider.checkTransaction(lookupTxHash)
     : null;
@@ -550,6 +539,16 @@ async function deliverBlockchainAttestationRevocation(
         })
       : null;
 
+  const active = await provider.getAttestationStatus(attestation.walletAddress);
+  const registry = {
+    networkId: attestation.networkId,
+    chainId: attestation.chainId,
+    registryAddress: attestation.registryAddress,
+    walletAddress: attestation.walletAddress,
+    commitment: active.proofSetHash,
+    chainAttestationId: String(active.attestationId),
+  };
+
   // Serialize the last delivery and binding check with operator reconciliation
   // through submission. The receipt may take longer than a database transaction.
   const result = await db.transaction(async (tx) => {
@@ -557,45 +556,52 @@ async function deliverBlockchainAttestationRevocation(
     if (!issuance) {
       return;
     }
-    if (!issuance.issuedCommitment) {
-      if (issuance.txHash === lookupTxHash && lookupTxHash) {
-        const pinned =
-          validation?.verdict === "valid" &&
-          validation.commitment === active.proofSetHash &&
-          (issuance.permitDeadline === null ||
-            validation.deadline === issuance.permitDeadline)
-            ? await confirmLegacyAttestationFromReceipt(
-                issuance,
-                {
-                  txHash: lookupTxHash,
-                  commitment: validation.commitment,
-                  chainAttestationId: registry.chainAttestationId,
-                  blockNumber: receipt?.blockNumber ?? null,
-                },
-                tx
-              )
-            : null;
-        if (!pinned) {
-          await holdRegistryIssuance(issuance.id, "legacy_unmatched", tx);
-          return { deferred: "reconciliation" } as const;
-        }
+    if (
+      !issuance.chainAttestationId &&
+      lookupTxHash &&
+      issuance.txHash === lookupTxHash
+    ) {
+      const pinned =
+        validation?.verdict === "valid" &&
+        receipt?.attestationId !== undefined &&
+        (issuance.permitDeadline === null ||
+          validation.deadline === issuance.permitDeadline)
+          ? await confirmLegacyAttestationFromReceipt(
+              issuance,
+              {
+                txHash: lookupTxHash,
+                commitment: validation.commitment,
+                chainAttestationId: String(receipt.attestationId),
+                blockNumber: receipt.blockNumber ?? null,
+              },
+              tx
+            )
+          : null;
+      if (pinned) {
         issuance = pinned;
-      } else {
-        if (issuance.issuedVerificationId) {
-          await holdRegistryIssuance(issuance.id, "legacy_unmatched", tx);
-          return { deferred: "reconciliation" } as const;
-        }
-        const match = await reconcileRegistryIssuance(
-          registry,
-          active.isAttested ? registry : null,
-          attestation.id,
-          tx
-        );
-        if (match.status !== "matched") {
-          return { deferred: "reconciliation" } as const;
-        }
-        issuance = match.attestation;
+      } else if (
+        !issuance.issuedCommitment ||
+        (active.isAttested && issuance.issuedCommitment === registry.commitment)
+      ) {
+        await holdRegistryIssuance(issuance.id, "legacy_unmatched", tx);
+        return { deferred: "reconciliation" } as const;
       }
+    }
+    if (!issuance.issuedCommitment) {
+      if (issuance.issuedVerificationId) {
+        await holdRegistryIssuance(issuance.id, "legacy_unmatched", tx);
+        return { deferred: "reconciliation" } as const;
+      }
+      const match = await reconcileRegistryIssuance(
+        registry,
+        active.isAttested ? registry : null,
+        attestation.id,
+        tx
+      );
+      if (match.status !== "matched") {
+        return { deferred: "reconciliation" } as const;
+      }
+      issuance = match.attestation;
     }
 
     const event = await getIdentityValidityEventById(delivery.eventId, tx);
@@ -642,6 +648,9 @@ async function deliverBlockchainAttestationRevocation(
         issuance.chainAttestationId === registry.chainAttestationId)
     ) {
       if (!issuance.chainAttestationId) {
+        if (issuance.txHash) {
+          return { deferred: "awaiting_permit" } as const;
+        }
         await tx
           .update(blockchainAttestations)
           .set({

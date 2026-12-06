@@ -149,12 +149,15 @@ async function refreshSubmittedAttestation(attestation: BlockchainAttestation) {
       const chainStatus = await provider.getAttestationStatus(
         attestation.walletAddress
       );
+      const chainAttestationId =
+        txStatus.attestationId?.toString() ?? resolution?.chainAttestationId;
       if (
         chainStatus.isAttested &&
+        chainAttestationId === String(chainStatus.attestationId) &&
         validation.commitment &&
         validation.commitment === chainStatus.proofSetHash &&
         (resolution
-          ? resolution.chainAttestationId === String(chainStatus.attestationId)
+          ? resolution.chainAttestationId === chainAttestationId
           : "deadline" in validation &&
             (attestation.permitDeadline === null ||
               validation.deadline === attestation.permitDeadline))
@@ -162,7 +165,7 @@ async function refreshSubmittedAttestation(attestation: BlockchainAttestation) {
         const confirmed = await recordChainAttestationConfirmed({
           attestation,
           commitment: validation.commitment,
-          chainAttestationId: String(chainStatus.attestationId),
+          chainAttestationId,
           blockNumber: txStatus.blockNumber ?? null,
           txHash: attestation.txHash,
           consent: "consent" in validation ? validation.consent : null,

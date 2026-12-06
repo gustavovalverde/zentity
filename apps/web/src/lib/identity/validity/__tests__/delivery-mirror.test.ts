@@ -18,6 +18,7 @@ const registryAddress = "0x0000000000000000000000000000000000000001";
 const walletAddress = "0x0000000000000000000000000000000000000003";
 const commitment = `0x${"a".repeat(64)}`;
 const txHash = `0x${"b".repeat(64)}`;
+const revocationTxHash = `0x${"d".repeat(64)}`;
 const mockNetwork = {
   chainId: 11_155_111,
   contracts: { identityRegistry: registryAddress },
@@ -85,7 +86,12 @@ describe("identity validity mirror deliveries", () => {
     vi.clearAllMocks();
     mockNetwork.contracts.identityRegistry = registryAddress;
     await resetDatabase();
-    mockRevokeAttestation.mockResolvedValue(txHash);
+    mockCheckTransaction.mockReset().mockResolvedValue({
+      confirmed: false,
+      failed: false,
+    });
+    mockValidateAttestationTransaction.mockReset();
+    mockRevokeAttestation.mockResolvedValue(revocationTxHash);
     mockConfirmRevocation.mockResolvedValue(undefined);
     mockWriteMirrorCompliance.mockResolvedValue({ status: "submitted" });
     mockWriteMirrorRevocation.mockResolvedValue({ status: "submitted" });
@@ -148,7 +154,7 @@ describe("identity validity mirror deliveries", () => {
       .all();
   }
 
-  it.each(["receipt", "operator"] as const)(
+  it.each(["receipt", "superseded receipt", "operator"] as const)(
     "adds registry evidence from a later %s without changing the binding audit",
     async (source) => {
       const { userId, verificationId, attestationId } =
@@ -206,7 +212,7 @@ describe("identity validity mirror deliveries", () => {
 
       mockRegistryStatus.mockResolvedValue({
         isAttested: true,
-        attestationId: 7n,
+        attestationId: source === "superseded receipt" ? 8n : 7n,
         proofSetHash: commitment,
       });
       if (source === "operator") {
@@ -224,6 +230,7 @@ describe("identity validity mirror deliveries", () => {
       } else {
         mockCheckTransaction.mockResolvedValue({
           confirmed: true,
+          attestationId: 7n,
           blockNumber: 54,
         });
         mockValidateAttestationTransaction.mockResolvedValue({
@@ -232,17 +239,25 @@ describe("identity validity mirror deliveries", () => {
         });
       }
       await expect(run()).resolves.toMatchObject({ delivered: 1 });
-      expect(mockRevokeAttestation).toHaveBeenCalledExactlyOnceWith(
-        walletAddress,
-        7n
-      );
+      if (source === "superseded receipt") {
+        expect(mockRevokeAttestation).not.toHaveBeenCalled();
+        expect(mockConfirmRevocation).not.toHaveBeenCalled();
+      } else {
+        expect(mockRevokeAttestation).toHaveBeenCalledExactlyOnceWith(
+          walletAddress,
+          7n
+        );
+        expect(mockConfirmRevocation).toHaveBeenCalledExactlyOnceWith(
+          revocationTxHash
+        );
+      }
       await expect(loadResolutions(attestationId)).resolves.toEqual([
         expect.objectContaining({
           kind: "registry_evidence",
           evidenceSource:
-            source === "receipt" ? "transaction_receipt" : "registry",
-          actorId: source === "receipt" ? null : operatorId,
-          evidenceReference: source === "receipt" ? txHash : "case-registry",
+            source === "operator" ? "registry" : "transaction_receipt",
+          actorId: source === "operator" ? operatorId : null,
+          evidenceReference: source === "operator" ? "case-registry" : txHash,
           verificationId,
           commitment,
           chainAttestationId: "7",
@@ -257,6 +272,7 @@ describe("identity validity mirror deliveries", () => {
           .get()
       ).resolves.toMatchObject({
         status: "revoked",
+        chainAttestationId: "7",
         reconciliationReason: null,
         issuedVerificationId: verificationId,
       });
@@ -356,6 +372,7 @@ describe("identity validity mirror deliveries", () => {
   });
 
   it.each([
+    { mismatch: "unissued registry ID", expectedCode: "CONFLICT" },
     { mismatch: "wallet", expectedCode: "CONFLICT" },
     { mismatch: "commitment", expectedCode: "CONFLICT" },
     { mismatch: "other wallet's recorded ID", expectedCode: "CONFLICT" },
@@ -386,10 +403,13 @@ describe("identity validity mirror deliveries", () => {
           source: "admin",
         })
       );
+      const unissued = mismatch === "unissued registry ID";
+      const assertedId = unissued ? "8" : "7";
       const active = {
-        isAttested: true,
-        attestationId: 7n,
-        proofSetHash: commitment,
+        isAttested: !unissued,
+        attestationId: unissued ? 0n : 7n,
+        proofSetHash: unissued ? zeroHash : commitment,
+        latestAttestationId: 7n,
       };
       if (mismatch === "other wallet's recorded ID") {
         await db
@@ -422,11 +442,13 @@ describe("identity validity mirror deliveries", () => {
           registryEntry: {
             commitment,
             chainAttestationId:
-              mismatch === "uint256 overflow" ? String(maxUint256 + 1n) : "7",
+              mismatch === "uint256 overflow"
+                ? String(maxUint256 + 1n)
+                : assertedId,
           },
         })
       ).rejects.toMatchObject({ code: expectedCode });
-      if (mismatch === "wallet" || mismatch === "commitment") {
+      if (unissued || mismatch === "wallet" || mismatch === "commitment") {
         expect(mockRegistryStatus).toHaveBeenCalledExactlyOnceWith(
           walletAddress,
           54n
@@ -712,58 +734,82 @@ describe("identity validity mirror deliveries", () => {
     });
   });
 
-  it("revokes a mined legacy submission even if fanout runs before refresh", async () => {
-    const { userId, attestationId } = await seedConfirmedAttestation();
-    const txHash = `0x${"b".repeat(64)}`;
-    const commitment = `0x${"c".repeat(64)}`;
-    await db
-      .update(blockchainAttestations)
-      .set({
-        status: "submitted",
-        txHash,
-        submittedAt: "2020-01-01T00:00:00.000Z",
-        updatedAt: "2020-01-01T00:00:00.000Z",
-      })
-      .where(eq(blockchainAttestations.id, attestationId))
-      .run();
-    const { eventId } = await revokeIdentity(userId, "admin", "fraud", "admin");
-    mockRegistryStatus.mockResolvedValue({
-      isAttested: true,
-      attestationId: 7n,
-      proofSetHash: commitment,
-    });
-    mockCheckTransaction.mockResolvedValue({
-      confirmed: true,
-      blockNumber: 54,
-    });
-    mockValidateAttestationTransaction.mockResolvedValue({
-      verdict: "valid",
-      commitment,
-    });
-
-    await expect(
-      deliverPendingValidityDeliveries({
-        eventId: eventId ?? "",
-        targets: ["blockchain_attestation_revocation"],
-      })
-    ).resolves.toMatchObject({ delivered: 1 });
-    expect(mockCheckTransaction).toHaveBeenCalledExactlyOnceWith(txHash);
-    expect(mockRevokeAttestation).toHaveBeenCalledExactlyOnceWith(
-      "0x0000000000000000000000000000000000000003",
-      7n
-    );
-    await expect(
-      db
-        .select()
-        .from(blockchainAttestations)
+  it.each([
+    { issuance: "legacy", activeId: 7n },
+    { issuance: "modern with a same-commitment replacement", activeId: 8n },
+  ])(
+    "pins a mined $issuance submission before refresh",
+    async ({ issuance, activeId }) => {
+      const { userId, attestationId, verificationId } =
+        await seedConfirmedAttestation();
+      const commitment = `0x${"c".repeat(64)}`;
+      await db
+        .update(blockchainAttestations)
+        .set({
+          status: "submitted",
+          txHash,
+          ...(issuance !== "legacy" && {
+            issuedCommitment: commitment,
+            issuedVerificationId: verificationId,
+          }),
+          submittedAt: "2020-01-01T00:00:00.000Z",
+          updatedAt: "2020-01-01T00:00:00.000Z",
+        })
         .where(eq(blockchainAttestations.id, attestationId))
-        .get()
-    ).resolves.toMatchObject({
-      status: "revoked",
-      issuedCommitment: commitment,
-      chainAttestationId: "7",
-    });
-  });
+        .run();
+      const { eventId } = await revokeIdentity(
+        userId,
+        "admin",
+        "fraud",
+        "admin"
+      );
+      mockRegistryStatus.mockResolvedValue({
+        isAttested: true,
+        attestationId: activeId,
+        proofSetHash: commitment,
+      });
+      mockCheckTransaction.mockResolvedValue({
+        confirmed: true,
+        attestationId: 7n,
+        blockNumber: 54,
+      });
+      mockValidateAttestationTransaction.mockResolvedValue({
+        verdict: "valid",
+        commitment,
+      });
+
+      await expect(
+        deliverPendingValidityDeliveries({
+          eventId: eventId ?? "",
+          targets: ["blockchain_attestation_revocation"],
+        })
+      ).resolves.toMatchObject({ delivered: 1 });
+      expect(mockCheckTransaction).toHaveBeenCalledExactlyOnceWith(txHash);
+      if (activeId === 7n) {
+        expect(mockRevokeAttestation).toHaveBeenCalledExactlyOnceWith(
+          walletAddress,
+          7n
+        );
+        expect(mockConfirmRevocation).toHaveBeenCalledExactlyOnceWith(
+          revocationTxHash
+        );
+      } else {
+        expect(mockRevokeAttestation).not.toHaveBeenCalled();
+        expect(mockConfirmRevocation).not.toHaveBeenCalled();
+      }
+      await expect(
+        db
+          .select()
+          .from(blockchainAttestations)
+          .where(eq(blockchainAttestations.id, attestationId))
+          .get()
+      ).resolves.toMatchObject({
+        status: "revoked",
+        issuedCommitment: commitment,
+        chainAttestationId: "7",
+      });
+    }
+  );
 
   it("preserves the new owner in the registry and mirror", async () => {
     const { userId, verificationId, attestationId } =

@@ -8,6 +8,7 @@ import type { Session } from "@/lib/auth/auth-config";
 import { eq } from "drizzle-orm";
 import {
   encodeFunctionData,
+  type Log,
   pad,
   parseAbi,
   toEventSelector,
@@ -264,9 +265,12 @@ function createProviderMock(overrides: Record<string, unknown> = {}) {
       permit: createPermit(),
       encryptedAttributes,
     }),
-    checkTransaction: vi
-      .fn()
-      .mockResolvedValue({ confirmed: true, failed: false, blockNumber: 123 }),
+    checkTransaction: vi.fn().mockResolvedValue({
+      confirmed: true,
+      failed: false,
+      blockNumber: 123,
+      attestationId: 7n,
+    }),
     validateAttestationTransaction: vi
       .fn()
       .mockResolvedValue(createValidValidationResult()),
@@ -1092,6 +1096,15 @@ describe("attestation router", () => {
         from: WALLET_A,
         to: IDENTITY_REGISTRY,
       } as const;
+      const issuanceLog: Log<bigint, number, false> = {
+        ...block,
+        address: IDENTITY_REGISTRY,
+        topics: [toEventSelector("IdentityAttested(address)"), pad(WALLET_A)],
+        data: "0x",
+        removed: false,
+        logIndex: 0,
+        transactionHash: txHash,
+      };
       const receipt = vi
         .spyOn(client, "getTransactionReceipt")
         .mockResolvedValue({
@@ -1104,21 +1117,16 @@ describe("attestation router", () => {
           cumulativeGasUsed: 200_000n,
           transactionHash: txHash,
           logsBloom: "0x",
-          logs: [
-            {
-              ...block,
-              address: IDENTITY_REGISTRY,
-              topics: [
-                toEventSelector("IdentityAttested(address)"),
-                pad(WALLET_A),
-              ],
-              data: "0x",
-              removed: false,
-              logIndex: 0,
-              transactionHash: txHash,
-            },
-          ],
+          logs: [issuanceLog],
         });
+      vi.spyOn(client, "readContract").mockResolvedValue(chainAttestationId);
+      vi.spyOn(client, "getContractEvents").mockResolvedValue([
+        {
+          ...issuanceLog,
+          args: { user: WALLET_A },
+          eventName: "IdentityAttested",
+        },
+      ]);
       const getTransaction = vi
         .spyOn(client, "getTransaction")
         .mockResolvedValue({
@@ -1349,40 +1357,47 @@ describe("attestation router", () => {
     expect(mockUpdateBlockchainAttestationFailed).toHaveBeenCalledTimes(2);
   });
 
-  it("rejects a receipt for a different on-chain issuance", async () => {
-    mockCreateProvider.mockReturnValue(
-      createProviderMock({
-        getAttestationStatus: vi.fn().mockResolvedValue({
-          isAttested: true,
-          proofSetHash: `0x${"b".repeat(64)}`,
-        }),
-      })
-    );
-    mockListSubmittedBlockchainAttestations.mockImplementation(
-      async (_userId, _networkId, afterId) =>
-        afterId
-          ? []
-          : [
-              {
-                id: "att-1",
-                registryAddress: IDENTITY_REGISTRY.toLowerCase(),
-                networkId: "confidential_sepolia",
-                chainId: 11_155_111,
-                userId: "test-user",
-                walletAddress: WALLET_A,
-                status: "submitted",
-                txHash: TX_HASH,
-                issuedCommitment: PROOF_SET_HASH,
-                permitDeadline: 1_700_000_000,
-              },
-            ]
-    );
-    const caller = await createCaller(authedSession);
-    await expect(
-      caller.refresh({ networkId: "confidential_sepolia" })
-    ).resolves.toMatchObject({ status: "failed" });
-    expect(mockRecordChainAttestationConfirmed).not.toHaveBeenCalled();
-  });
+  it.each([
+    { commitment: `0x${"b".repeat(64)}`, attestationId: 7n },
+    { commitment: PROOF_SET_HASH, attestationId: 8n },
+  ])(
+    "rejects a receipt for a different on-chain issuance (ID $attestationId)",
+    async ({ commitment, attestationId }) => {
+      mockCreateProvider.mockReturnValue(
+        createProviderMock({
+          getAttestationStatus: vi.fn().mockResolvedValue({
+            isAttested: true,
+            proofSetHash: commitment,
+            attestationId,
+          }),
+        })
+      );
+      mockListSubmittedBlockchainAttestations.mockImplementation(
+        async (_userId, _networkId, afterId) =>
+          afterId
+            ? []
+            : [
+                {
+                  id: "att-1",
+                  registryAddress: IDENTITY_REGISTRY.toLowerCase(),
+                  networkId: "confidential_sepolia",
+                  chainId: 11_155_111,
+                  userId: "test-user",
+                  walletAddress: WALLET_A,
+                  status: "submitted",
+                  txHash: TX_HASH,
+                  issuedCommitment: PROOF_SET_HASH,
+                  permitDeadline: 1_700_000_000,
+                },
+              ]
+      );
+      const caller = await createCaller(authedSession);
+      await expect(
+        caller.refresh({ networkId: "confidential_sepolia" })
+      ).resolves.toMatchObject({ status: "failed" });
+      expect(mockRecordChainAttestationConfirmed).not.toHaveBeenCalled();
+    }
+  );
 
   it("keeps a mined transaction submitted when the registry read fails", async () => {
     mockCreateProvider.mockReturnValue(

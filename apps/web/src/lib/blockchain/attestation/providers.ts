@@ -30,6 +30,7 @@ import {
   decodeFunctionData,
   http,
   parseAbi,
+  parseEventLogs,
   publicActions,
   serializeSignature,
   TransactionNotFoundError,
@@ -83,11 +84,13 @@ export interface AttestationStatus {
   blockNumber: number;
   blockTimestamp: bigint;
   isAttested: boolean;
+  latestAttestationId: bigint;
   nonce: bigint;
   proofSetHash: `0x${string}`;
 }
 
 export interface TransactionStatus {
+  attestationId?: bigint;
   blockNumber?: number;
   confirmed: boolean;
   error?: string;
@@ -365,10 +368,63 @@ export class AttestationProvider implements IAttestationProvider {
       }
 
       if (receipt.status === "success") {
+        const address = this.getContractAddress();
+        const [event, ...otherEvents] = parseEventLogs({
+          abi: identityRegistryAbi,
+          eventName: "IdentityAttested",
+          logs: receipt.logs.filter(
+            (log) => log.address.toLowerCase() === address.toLowerCase()
+          ),
+        });
+        let attestationId: bigint | undefined;
+        if (
+          event &&
+          otherEvents.length === 0 &&
+          event.args.user.toLowerCase() === receipt.from.toLowerCase()
+        ) {
+          const registry = {
+            address,
+            abi: identityRegistryAbi,
+            blockHash: receipt.blockHash,
+          };
+          const [latestAttestationId, events] = await Promise.all([
+            client.readContract({
+              ...registry,
+              functionName: "latestAttestationId",
+              requireCanonical: true,
+            }),
+            client.getContractEvents({
+              ...registry,
+              eventName: "IdentityAttested",
+              strict: true,
+            }),
+          ]);
+
+          // The registry increments the counter once before each issuance log.
+          const laterIssuances = BigInt(
+            events.filter(
+              (log) => log.logIndex !== null && log.logIndex > event.logIndex
+            ).length
+          );
+          if (
+            latestAttestationId <= laterIssuances ||
+            !events.some(
+              (log) =>
+                log.logIndex === event.logIndex &&
+                log.transactionHash === receipt.transactionHash
+            )
+          ) {
+            throw new Error(
+              "Inconsistent registry issuance logs for the receipt block"
+            );
+          }
+          attestationId = latestAttestationId - laterIssuances;
+        }
         return {
           confirmed: true,
           failed: false,
           blockNumber: Number(receipt.blockNumber),
+          ...(attestationId === undefined ? {} : { attestationId }),
         };
       }
 
@@ -428,20 +484,26 @@ export class AttestationProvider implements IAttestationProvider {
     const block = await client.getBlock(
       blockNumber === undefined ? { blockTag: "latest" } : { blockNumber }
     );
-    const read = {
+    const registry = {
       address: this.getContractAddress(),
       abi: identityRegistryAbi,
-      args: [userAddress as `0x${string}`] as const,
       blockNumber: block.number,
     };
-    const [attestationId, proofSetHash, nonce] = await Promise.all([
-      client.readContract({ ...read, functionName: "currentAttestationId" }),
-      client.readContract({ ...read, functionName: "proofSetHashes" }),
-      client.readContract({ ...read, functionName: "nonces" }),
-    ]);
+    const read = { ...registry, args: [userAddress as `0x${string}`] as const };
+    const [attestationId, proofSetHash, nonce, latestAttestationId] =
+      await Promise.all([
+        client.readContract({ ...read, functionName: "currentAttestationId" }),
+        client.readContract({ ...read, functionName: "proofSetHashes" }),
+        client.readContract({ ...read, functionName: "nonces" }),
+        client.readContract({
+          ...registry,
+          functionName: "latestAttestationId",
+        }),
+      ]);
     return {
       attestationId,
       isAttested: attestationId !== 0n,
+      latestAttestationId,
       proofSetHash,
       nonce,
       blockNumber: Number(block.number),

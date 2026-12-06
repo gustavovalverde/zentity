@@ -1050,6 +1050,11 @@ async function checkResolutionRegistry(
       if (commitment && chainAttestationId) {
         return "registry";
       }
+    } else if (
+      chainAttestationId &&
+      BigInt(chainAttestationId) > active.latestAttestationId
+    ) {
+      return "conflict";
     }
   } catch (error) {
     logger.warn(
