@@ -30,13 +30,10 @@ import {
   resolveHardhatFhevmChain,
 } from "./client-networks";
 import {
-  buildEncryptedIdentityAttributes,
   buildIdentityAttributeDecryptHandles,
   type DecryptedIdentityAttributes,
   deriveDecryptedIdentityAttributes,
-  type EncryptedIdentityAttributes,
   type IdentityAttributeHandles,
-  type IdentityAttributesForAttestation,
 } from "./identity-attributes";
 import {
   buildEncryptedTokenAmount,
@@ -63,11 +60,6 @@ interface ConfidentialChainContextValue {
     attributeHandles: IdentityAttributeHandles;
     registryAddress: `0x${string}`;
   }) => Promise<DecryptedIdentityAttributes>;
-  encryptIdentityAttributesForAttestation: (input: {
-    attributes: IdentityAttributesForAttestation;
-    registryAddress: `0x${string}`;
-    userAddress: `0x${string}`;
-  }) => Promise<EncryptedIdentityAttributes>;
   encryptTokenAmount: (input: {
     amount: bigint;
     contractAddress: `0x${string}`;
@@ -273,29 +265,6 @@ export function ConfidentialChainProvider({
     setRefreshKey((value) => value + 1);
   }, []);
 
-  const encryptIdentityAttributesForAttestation = useCallback<
-    ConfidentialChainContextValue["encryptIdentityAttributesForAttestation"]
-  >(
-    async ({ attributes, registryAddress, userAddress }) => {
-      assertConfidentialSdk(sdk, error);
-      return await runMeasuredEncrypt(
-        () =>
-          sdk.encrypt({
-            contractAddress: registryAddress,
-            userAddress,
-            values: [
-              { type: "euint8", value: BigInt(attributes.birthYearOffset) },
-              { type: "euint16", value: BigInt(attributes.countryCode) },
-              { type: "euint8", value: BigInt(attributes.complianceLevel) },
-              { type: "ebool", value: attributes.isBlacklisted },
-            ],
-          }),
-        buildEncryptedIdentityAttributes
-      );
-    },
-    [error, sdk]
-  );
-
   const encryptTokenAmount = useCallback<
     ConfidentialChainContextValue["encryptTokenAmount"]
   >(
@@ -336,7 +305,6 @@ export function ConfidentialChainProvider({
   const value = useMemo<ConfidentialChainContextValue>(
     () => ({
       decryptIdentityAttributes,
-      encryptIdentityAttributesForAttestation,
       encryptTokenAmount,
       error,
       isReady:
@@ -348,7 +316,6 @@ export function ConfidentialChainProvider({
     }),
     [
       decryptIdentityAttributes,
-      encryptIdentityAttributesForAttestation,
       encryptTokenAmount,
       error,
       isConnected,

@@ -141,7 +141,7 @@ function isValidAlpha3(code: string): boolean {
 
 function toAlpha3(code: string | number): string | undefined {
   if (typeof code === "number") {
-    // Try ISO 3166-1 numeric first (used by on-chain attestation)
+    // Try ISO 3166-1 numeric first
     const fromIso = countries.numericToAlpha3(code);
     if (fromIso) {
       return fromIso;
@@ -183,14 +183,6 @@ export function toNumericCode(code: string | number): number | undefined {
         alpha3 as Parameters<typeof getCountryWeightedSum>[0]
       )
     : undefined;
-}
-
-export function getCountryName(code: string | number): string | undefined {
-  const alpha3 = toAlpha3(code);
-  if (!alpha3) {
-    return undefined;
-  }
-  return countries.getName(alpha3, "en") || undefined;
 }
 
 // ============================================================================

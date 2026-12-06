@@ -102,7 +102,7 @@ function toOverrides(values: Record<ContractName, string | undefined>) {
 
 function resolveNetworkContracts(
   chainId: number,
-  prefer: "hardhat" | "localhost" | "sepolia",
+  prefer: "hardhat" | "localhost",
   overrides?: Partial<Record<ContractName, string>>
 ) {
   const contracts = overrides
@@ -136,18 +136,6 @@ const HARDHAT_ENABLED =
   process.env.NODE_ENV === "development" && env.NEXT_PUBLIC_ENABLE_HARDHAT;
 const BASE_SEPOLIA_ENABLED = env.NEXT_PUBLIC_ENABLE_BASE_SEPOLIA;
 
-const CONFIDENTIAL_CHAIN_CONTRACTS = CONFIDENTIAL_CHAIN_ENABLED
-  ? resolveNetworkContracts(
-      SEPOLIA_CONFIDENTIAL_CHAIN_ID,
-      "sepolia",
-      toOverrides({
-        IdentityRegistry: env.CONFIDENTIAL_CHAIN_IDENTITY_REGISTRY,
-        ComplianceRules: env.CONFIDENTIAL_CHAIN_COMPLIANCE_RULES,
-        CompliantERC20: env.CONFIDENTIAL_CHAIN_COMPLIANT_ERC20,
-      })
-    )
-  : null;
-
 const LOCAL_CONTRACTS = HARDHAT_ENABLED
   ? resolveNetworkContracts(
       31_337,
@@ -174,9 +162,11 @@ const NETWORKS: Record<string, NetworkConfig> = {
     type: "confidential",
     features: ["encrypted"],
     contracts: {
-      identityRegistry: CONFIDENTIAL_CHAIN_CONTRACTS?.identityRegistry || "",
-      complianceRules: CONFIDENTIAL_CHAIN_CONTRACTS?.complianceRules,
-      compliantERC20: CONFIDENTIAL_CHAIN_CONTRACTS?.compliantERC20,
+      identityRegistry: env.CONFIDENTIAL_CHAIN_IDENTITY_REGISTRY?.trim() || "",
+      complianceRules:
+        env.CONFIDENTIAL_CHAIN_COMPLIANCE_RULES?.trim() || undefined,
+      compliantERC20:
+        env.CONFIDENTIAL_CHAIN_COMPLIANT_ERC20?.trim() || undefined,
     },
     explorer: CONFIDENTIAL_CHAIN_EXPLORER_URL,
     enabled: CONFIDENTIAL_CHAIN_ENABLED,

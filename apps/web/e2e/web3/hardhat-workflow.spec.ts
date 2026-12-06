@@ -10,6 +10,9 @@
  * E2E_RUN_WEB3=true pnpm test:e2e --project=web3-hardhat
  */
 import { expect, type Page, test } from "@playwright/test";
+import { identityRegistryAbi } from "@zentity/contracts";
+import { createPublicClient, decodeFunctionData, http } from "viem";
+import { hardhat } from "viem/chains";
 
 import {
   connectHardhatWallet,
@@ -62,7 +65,107 @@ const recipientAddress =
   process.env.E2E_RECIPIENT_ADDRESS ??
   "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
 const hardhatChainId = 31_337;
+const BYTES_PATTERN = /^0x(?:[a-f0-9]{2})+$/i;
+const BYTES32_PATTERN = /^0x[a-f0-9]{64}$/i;
 const hardhatRpcUrl = `http://127.0.0.1:${process.env.E2E_HARDHAT_PORT ?? 8545}`;
+
+async function expectEncryptedAttestation(
+  page: Page,
+  submit: () => Promise<void>
+) {
+  const [permitResponse, submissionResponse] = await Promise.all([
+    page.waitForResponse((response) =>
+      response.url().includes("/api/trpc/attestation.createPermit")
+    ),
+    page.waitForResponse((response) =>
+      response.url().includes("/api/trpc/attestation.recordSubmission")
+    ),
+    submit(),
+  ]);
+  expect(permitResponse.ok()).toBe(true);
+  expect(submissionResponse.ok()).toBe(true);
+  const [
+    {
+      result: { data },
+    },
+  ] = await permitResponse.json();
+  expect(data).toEqual({
+    permit: {
+      proofSetHash: expect.stringMatching(BYTES32_PATTERN),
+      policyVersion: 1,
+      deadline: expect.any(Number),
+      v: expect.any(Number),
+      r: expect.stringMatching(BYTES32_PATTERN),
+      s: expect.stringMatching(BYTES32_PATTERN),
+    },
+    encryptedAttributes: {
+      complianceLevel: expect.stringMatching(BYTES32_PATTERN),
+      isBlacklisted: expect.stringMatching(BYTES32_PATTERN),
+      inputProof: expect.stringMatching(BYTES_PATTERN),
+    },
+    networkConfig: {
+      chainId: hardhatChainId,
+      registryAddress: expect.any(String),
+    },
+  });
+
+  const [
+    {
+      result: {
+        data: { txHash },
+      },
+    },
+  ] = await submissionResponse.json();
+  const client = createPublicClient({
+    chain: hardhat,
+    transport: http(hardhatRpcUrl),
+  });
+  const transaction = await client.getTransaction({ hash: txHash });
+  const decoded = decodeFunctionData({
+    abi: identityRegistryAbi,
+    data: transaction.input,
+  });
+  expect(decoded.functionName).toBe("attestWithPermit");
+  if (decoded.functionName !== "attestWithPermit") {
+    throw new Error("Expected the submitted attestation transaction");
+  }
+  const [
+    permit,
+    consentV,
+    consentR,
+    consentS,
+    mask,
+    consentDeadline,
+    encryptedAttributes,
+  ] = decoded.args;
+  expect(permit).toEqual({
+    ...data.permit,
+    deadline: BigInt(data.permit.deadline),
+  });
+  expect(mask).toBe(0x0c);
+  expect(encryptedAttributes).toEqual(data.encryptedAttributes);
+
+  const receipt = await client.waitForTransactionReceipt({ hash: txHash });
+  expect(receipt.status).toBe("success");
+  await expect(
+    client.simulateContract({
+      abi: identityRegistryAbi,
+      address: data.networkConfig.registryAddress,
+      account: transaction.from,
+      blockNumber: receipt.blockNumber - 1n,
+      functionName: "attestWithPermit",
+      args: [
+        permit,
+        consentV,
+        consentR,
+        consentS,
+        mask,
+        consentDeadline,
+        { ...encryptedAttributes, inputProof: "0x" },
+      ],
+    })
+  ).rejects.toThrow("MissingInputProof");
+}
 
 /** Lists every browser storage key that holds SDK-persisted decryption state. */
 function findPersistedDecryptionKeys(page: Page): Promise<string[]> {
@@ -172,9 +275,11 @@ test.describe("Web3 workflow (Hardhat + mock relayer)", () => {
     ).toBeVisible({ timeout: 60_000 });
 
     if (await registerButton.isVisible()) {
-      await registerButton.click();
+      await expectEncryptedAttestation(page, () => registerButton.click());
     } else if (await updateAttestationButton.isVisible()) {
-      await updateAttestationButton.click();
+      await expectEncryptedAttestation(page, () =>
+        updateAttestationButton.click()
+      );
     }
 
     await expect(attestedText.or(pendingText)).toBeVisible({
@@ -220,8 +325,8 @@ test.describe("Web3 workflow (Hardhat + mock relayer)", () => {
     await expect(decryptButton).toBeEnabled({ timeout: 60_000 });
     await decryptButton.click();
 
-    await expect(page.getByText("1990")).toBeVisible({ timeout: 60_000 });
-    await expect(page.getByText("Level 2")).toBeVisible();
+    await expect(page.getByText("Level 2")).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByText("Clear", { exact: true })).toBeVisible();
     // Decrypted identity attributes must not persist in the browser.
     expect(await findPersistedDecryptionKeys(page)).toEqual([]);
 
@@ -271,8 +376,8 @@ test.describe("Web3 workflow (Hardhat + mock relayer)", () => {
     await expect(
       page.getByRole("button", { name: HIDE_DATA_BUTTON })
     ).toBeVisible({ timeout: 60_000 });
-    await expect(page.getByText("1990")).toBeVisible();
     await expect(page.getByText("Level 2")).toBeVisible();
+    await expect(page.getByText("Clear", { exact: true })).toBeVisible();
     expect(await findPersistedDecryptionKeys(page)).toEqual([]);
 
     const complianceGrantedText = page.getByText(COMPLIANCE_GRANTED_TEXT, {

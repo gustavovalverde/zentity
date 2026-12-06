@@ -221,13 +221,13 @@ See [ZK Architecture](<../(protocols)/zk-architecture.md>) for circuit flows and
 
 **On-chain FHE (Web3 / fhEVM)**
 
-- Attestations are encrypted server-side by the registrar and submitted on-chain.
+- The registrar encrypts the compliance level and blacklist flag and signs the ciphertext handles. The user submits the attestation from their wallet.
 - Wallet operations (encrypted transfers, decrypt requests) use the client SDK.
 - On-chain contracts operate only on ciphertext handles and input proofs.
 
 **Relationship to relayer / gateway**
 
-The registrar uses the relayer SDK to encrypt and submit attestation inputs. Decryption and access are mediated through the fhEVM gateway and ACL patterns (see [Web3 Architecture](<../(architecture)/web3-architecture.md>)).
+The registrar uses the Zama Node SDK to encrypt attestation inputs. The fhEVM gateway and access control list enforce the rules for decryption and access (see [Web3 Architecture](<../(architecture)/web3-architecture.md>)).
 
 The Base compliance mirror is deliberately outside the FHE pillar. It is a public-read derivative for payment-time predicates and carries only wallet address, active mirrored attestation state, and numeric compliance level. See [ADR-0005](../adr/fhe/0005-base-compliance-mirror-for-payment-reads.md).
 

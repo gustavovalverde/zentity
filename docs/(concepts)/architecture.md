@@ -307,7 +307,7 @@ For detailed liveness policy and integrity guarantees, see [Tamper Model](<../(a
 
 ## Web3 Layer
 
-Zentity can **attest verified identity on-chain** using fhEVM while keeping attributes encrypted. The server (registrar) encrypts identity attributes and submits attestation; users authorize access with explicit grants.
+Zentity can **attest verified identity on-chain** using fhEVM while keeping attributes encrypted. The registrar encrypts the compliance level and blacklist flag and signs the ciphertext handles. The user's wallet submits the attestation and authorizes access with explicit grants.
 
 For payment-time and resource-server checks, Zentity also writes a narrow public Base mirror that exposes only `isCompliant(address,uint8)`, active mirrored attestation state, and numeric compliance level. The mirror is a delivery surface of the identity validity pipeline, not a second identity authority.
 

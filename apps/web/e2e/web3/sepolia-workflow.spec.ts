@@ -227,8 +227,8 @@ test.describe("Web3 workflow (Sepolia)", () => {
     await decryptButton.click();
     await wallet.sign();
 
-    await expect(page.getByText("1990")).toBeVisible({ timeout: 60_000 });
-    await expect(page.getByText("Level 3")).toBeVisible();
+    await expect(page.getByText("Level 3")).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByText("Clear", { exact: true })).toBeVisible();
 
     const complianceGrantedText = page.getByText(COMPLIANCE_GRANTED_TEXT, {
       exact: false,

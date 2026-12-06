@@ -2,8 +2,8 @@
  * Attestation router
  *
  * Handles on-chain identity attestation with the EIP-712 permit model:
- * - Server signs permits (registrar authorization)
- * - Client encrypts via the confidential chain SDK and submits from their own wallet
+ * - Server encrypts compliance attributes and signs permits over their handles
+ * - Client submits the permit and encrypted attributes from their wallet
  * - Server records tx hashes and tracks confirmation
  */
 import "server-only";
@@ -11,7 +11,10 @@ import "server-only";
 import { TRPCError } from "@trpc/server";
 import z from "zod";
 
-import { POLICY_VERSION } from "@/lib/blockchain/attestation/policy";
+import {
+  ON_CHAIN_POLICY_VERSION,
+  POLICY_VERSION,
+} from "@/lib/blockchain/attestation/policy";
 import { POLICY_HASH } from "@/lib/blockchain/attestation/policy-hash";
 import { computeProofSetHash } from "@/lib/blockchain/attestation/proof-set-hash";
 import {
@@ -36,10 +39,7 @@ import {
 } from "@/lib/db/queries/attestation";
 import { getIdentityBundleByUserId } from "@/lib/db/queries/identity";
 import { recordChainAttestationConfirmed } from "@/lib/identity/validity/transition";
-import {
-  complianceOnchainTier,
-  countryCodeToNumeric,
-} from "@/lib/identity/verification/compliance";
+import { complianceOnchainTier } from "@/lib/identity/verification/compliance";
 import { getVerificationReadModel } from "@/lib/identity/verification/read-model";
 
 import { protectedProcedure, requireFeature, router } from "../server";
@@ -111,7 +111,7 @@ export const attestationRouter = router({
 
   /**
    * Sign an EIP-712 attestation permit.
-   * Returns the permit + identity data for client-side encryption.
+   * Returns the permit and encrypted attributes for wallet submission.
    */
   createPermit: protectedProcedure
     .use(requireFeature("attestation"))
@@ -221,27 +221,11 @@ export const attestationRouter = router({
         });
       }
 
-      // Validate identity data
-      if (model.compliance.policy.birthYearOffset === null) {
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message:
-            "Birth year offset not available. Please re-verify your identity.",
-        });
-      }
-
       // Derive blacklist status from PEP/sanctions screening
       const bundle = await getIdentityBundleByUserId(ctx.userId);
       const isBlacklisted =
         bundle?.pepScreeningResult === "match" ||
         bundle?.sanctionsScreeningResult === "match";
-
-      const identityData = {
-        birthYearOffset: model.compliance.policy.birthYearOffset,
-        countryCode: countryCodeToNumeric(model.issuerCountry || ""),
-        complianceLevel: complianceOnchainTier(model.compliance),
-        isBlacklisted,
-      };
 
       // Create or reset DB record
       const attestation =
@@ -276,7 +260,11 @@ export const attestationRouter = router({
       // Sign EIP-712 permit
       const permitResult = await provider.signPermit({
         userAddress: input.walletAddress,
-        identityData,
+        identityData: {
+          complianceLevel: complianceOnchainTier(model.compliance),
+          isBlacklisted,
+        },
+        policyVersion: ON_CHAIN_POLICY_VERSION,
         ...(proofSetHash ? { proofSetHash } : {}),
       });
 
@@ -290,7 +278,7 @@ export const attestationRouter = router({
 
       return {
         permit: permitResult.permit,
-        identityData: permitResult.identityData,
+        encryptedAttributes: permitResult.encryptedAttributes,
         networkConfig: {
           chainId: network.chainId,
           registryAddress: network.contracts.identityRegistry,
@@ -300,7 +288,7 @@ export const attestationRouter = router({
 
   /**
    * Record a client-submitted attestation transaction.
-   * Called after the client encrypts and submits attestWithPermit.
+   * Called after the wallet submits attestWithPermit.
    */
   recordSubmission: protectedProcedure
     .input(

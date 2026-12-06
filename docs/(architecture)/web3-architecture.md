@@ -9,7 +9,7 @@ The decision record for the public-read mirror is [ADR-0005: Base compliance mir
 
 ## System Context
 
-The backend signs attestation permits from verified identity state. The browser encrypts identity attributes with the Zama confidential SDK and submits the attestation from the user's wallet. Users authorize decryption and access via explicit grants. The following sections move from system context through the transition flow to Web3-specific mechanics.
+The registrar encrypts the compliance level and blacklist flag for the registry and the user's wallet. It signs an attestation permit over the two resulting ciphertext handles. The user's wallet submits the permit, consent signature, and encrypted attributes. Users authorize decryption and access via explicit grants. The following sections move from system context through the transition flow to Web3-specific mechanics.
 
 ### Key technologies
 
@@ -25,7 +25,7 @@ The backend signs attestation permits from verified identity state. The browser 
 ### Key ideas
 
 - **Encrypted on-chain state**: ciphertext handles only, no plaintext in contracts.
-- **Client-side attestation encryption**: the backend signs the permit; the user's browser encrypts and submits the transaction.
+- **Registrar attestation encryption** binds the permit to the submitted ciphertext handles.
 - **User-controlled access**: decryption and access are gated by user-authorized grants.
 - **FHE-based compliance**: contracts evaluate policies on encrypted data.
 - **Base mirror compliance**: contracts and resource servers can read `isCompliant(user,minLevel)` without learning underlying PII.
@@ -87,15 +87,16 @@ sequenceDiagram
 
   Note over UI,IR: Phase 2 - Web3 Attestation
   UI->>UI: Connect wallet (Reown)
-  Note over UI: User unlocks passkey to authorize attributes
   UI->>BE: Request on-chain attestation
-  BE->>Registrar: Encrypt identity attributes
-  Registrar->>IR: attestIdentity(user, handles, proof)
+  BE->>Registrar: Encrypt compliance level and blacklist flag
+  Registrar-->>BE: Signed permit, ciphertext handles, and input proof
+  BE-->>UI: Permit and encrypted attributes
+  UI->>IR: Submit attestWithPermit with wallet consent
   BE->>BE: Record chain-confirmed validity event
   BE->>Mirror: recordCompliance(user, numericLevel)
 
   Note over User,ERC: Phase 3 - Compliance-Gated Actions
-  User->>IR: grantAccessTo(ComplianceRules)
+  User->>IR: grantAttributeAccess(ComplianceRules, mask, purpose)
   User->>ERC: transfer(to, encAmount, proof)
   ERC->>CR: checkCompliance(user)
   CR->>IR: Read encrypted attributes (ACL-protected)
@@ -122,19 +123,19 @@ sequenceDiagram
 - **Encrypted compliance checks** (no plaintext)
 - **Optional encrypted asset transfers** (demo)
 - **Public Base compliance mirror** for `isCompliant(user,minLevel)` reads
-- **Typical encrypted fields**: date of birth (dobDays), country code, compliance tier, and sanctions status
+- **Confidential registry attributes** are limited to the compliance level and blacklist flag.
 
 ### Encryption boundaries
 
 - **Web2**: Attributes are encrypted off-chain and stored as ciphertexts; only the user can decrypt.
-- **Web3**: Attestations are encrypted client-side and stored on-chain as ciphertext handles.
+- **Web3**: The registrar encrypts both attributes before signing. The registry stores ciphertext handles.
 - **Access**: Users grant contracts explicit access via ACLs; decryption requires user authorization.
 
 ### Encryption points
 
-1. **Client-side encryption** for on-chain attestations and user-initiated encrypted transfers.
-2. **Server-side signing** for registrar permits that authorize the attestation.
-3. **Never encrypted**: wallet addresses, transaction hashes, event metadata, and Base mirror attested/level state.
+1. The registrar encrypts and authorizes attestations with the Zama Node SDK. Local Hardhat uses the SDK’s cleartext test transport.
+2. The browser encrypts user-initiated transfers with the Zama browser SDK.
+3. Wallet addresses, transaction hashes, event metadata, and Base mirror attestation and level are public.
 
 ### Computation under encryption
 
@@ -159,7 +160,7 @@ sequenceDiagram
   participant CR as ComplianceRules
 
   Note over User,ACL: Phase 1 - User grants access
-  User->>IR: grantAccessTo(ComplianceRules)
+  User->>IR: grantAttributeAccess(ComplianceRules, mask, purpose)
   IR->>ACL: Allow CR to read user ciphertexts
   ACL-->>IR: Updated
   IR-->>User: AccessGranted event
@@ -215,8 +216,7 @@ Configuration details (network endpoints, contract addresses, registrar keys) ar
 
 Encrypted:
 
-- Date of birth (dobDays) and nationality
-- Compliance level and sanctions status
+- Compliance level and blacklist flag
 - Compliance results and encrypted balances
 
 Public:
@@ -281,26 +281,25 @@ flowchart TD
   EncIn["Encrypted transfer inputs"]
 
   User -- "Encrypt transfer" --> EncIn
-  Registrar -- "Sign permit" --> User
-  User -- "Encrypt attestation" --> AttIn
-
-  AttIn --> IR["IdentityRegistry"]
+  Registrar -- "Encrypt attributes and sign permit" --> AttIn
+  AttIn --> User
+  User -- "Submit permit, consent, and encrypted inputs" --> IR["IdentityRegistry"]
   EncIn --> ERC["CompliantERC20"]
 
-  IR -- "Stores encrypted attrs" --> IRState["dobDays, country, compliance"]
+  IR -- "Stores encrypted attrs" --> IRState["Compliance level and blacklist flag"]
   IR -- "ACL grants" --> ACL
   ERC --> CR["ComplianceRules"]
   CR --> IR
   CR -- "Encrypted result" --> ERC
 
-  User -- "grantAccessTo" --> IR
+  User -- "grantAttributeAccess" --> IR
 ```
 
 **Key points**:
 
-- **Attestation encryption** happens client-side after the backend signs a registrar permit.
+- **Attestation permits** commit to both ciphertext handles. Each input proof is scoped to the registry and the user’s wallet.
 - **Wallet-initiated operations** use the client-side Zama SDK.
-- **Contracts operate on ciphertexts only**; no plaintext is revealed.
+- **Sepolia confidential contracts** operate on ciphertext handles.
 - **Access is explicit**: users grant contract-level access to their ciphertexts.
 
 ---
@@ -347,7 +346,7 @@ sequenceDiagram
   participant S as Smart Contract
 
   User->>C: Enter value
-  C->>H: encryptTokenAmount() / encryptIdentityAttributesForAttestation()
+  C->>H: encryptTokenAmount()
   H->>SDK: encrypt(contractAddress, userAddress, values)
   SDK-->>H: encryptedValues + inputProof
   H-->>C: encrypted inputs
@@ -392,13 +391,15 @@ sequenceDiagram
   User->>UI: Request on-chain attestation
   UI->>API: Request registrar permit
   API->>DB: Validate verified identity
-  API->>REG: Sign EIP-712 permit
-  REG-->>API: permit
-  API-->>UI: permit + attributes
-  UI->>UI: Encrypt attributes with Zama SDK
-  UI->>BC: attestWithPermit(permit, encryptedAttributes)
+  API->>REG: Encrypt for registry and wallet, then sign the handles
+  REG-->>API: Permit and encrypted attributes
+  API-->>UI: Permit and encrypted attributes
+  UI->>UI: Request user consent signature
+  UI->>BC: Submit attestWithPermit with permit, consent, and encrypted attributes
   BC-->>UI: txHash
 ```
+
+The permit and the consent receipt use EIP-712 domain version `3`. Consent covers both attributes with mask `0x0C`. Attribute grants support compliance checks (`0`), transfer gating (`1`), and audits (`2`). For Sepolia, deploy the version 3 registry and its matching compliance contracts. Set `CONFIDENTIAL_CHAIN_IDENTITY_REGISTRY`, `CONFIDENTIAL_CHAIN_COMPLIANCE_RULES`, and `CONFIDENTIAL_CHAIN_COMPLIANT_ERC20` to those addresses.
 
 ### Revocation Flow
 
@@ -468,10 +469,10 @@ The token's claims and lifetime are in [Proof of Human](<../(protocols)/oauth-in
 ## Data Privacy Model
 
 1. **Identity verification** happens off-chain (OCR, liveness, face match).
-2. **Identity attributes** are encrypted client-side by the user's browser for the target contract and wallet.
+2. **Attestation attributes** are encrypted by the registrar for the target registry and wallet. The registry requires a nonempty input proof.
 3. **Ciphertext handles** are stored on-chain (no plaintext).
 4. **Compliance checks** operate on ciphertexts (no decryption in contracts).
-5. **Attestation metadata** includes proof and policy hashes for auditability.
+5. **Attestation metadata** includes a proof set hash and numeric policy version. Zentity writes the policy hash to the attestation evidence at permit issuance.
 6. **User decryption** requires explicit authorization (signature-based). The Zama SDK keeps decrypted values, its transport key pair, and the decryption permit in memory only, so nothing decrypted reaches browser storage and a page reload asks for a new signature.
 
 ---

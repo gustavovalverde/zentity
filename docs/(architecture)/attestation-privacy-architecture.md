@@ -317,8 +317,9 @@ This supports upgrades and re-verification without overwriting previous evidence
 
 ## Web3 Attestation Schema
 
-Encrypted attributes are stored on-chain in the IdentityRegistry on the Zama confidential chain, including **birth year offset** (`birthYearOffset`, u8 0-255), **compliance level**, and optional flags.
-Public metadata includes **proofSetHash**, **policyHash**, **issuerId**, and timestamps for auditability.
+The IdentityRegistry on the Zama confidential chain stores handles for the encrypted **compliance level** (`euint8`) and **blacklist flag** (`ebool`). Birth year and country stay off-chain. The registrar signs the handles with the wallet address, proof set hash, numeric policy version, nonce, and deadline. The wallet submits the permit, consent signature, handles, and input proof.
+
+The proof set hash, numeric policy version, and attestation timestamp are public. Zentity writes the named policy version and policy hash to the attestation evidence when it issues the permit.
 
 The encrypted attributes allow compliance checks **under encryption**. The public metadata enables audits without revealing PII. See [Web3 Architecture](web3-architecture.md) for the implementation details.
 

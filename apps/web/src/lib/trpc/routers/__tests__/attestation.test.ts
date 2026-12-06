@@ -174,7 +174,7 @@ function createValidValidationResult(consent?: {
   return {
     verdict: "valid" as const,
     consent: {
-      attributeMask: consent?.attributeMask ?? 0x0f,
+      attributeMask: consent?.attributeMask ?? 0x0c,
       deadline: consent?.deadline ?? 1_700_000_000,
       signature: (consent?.signature ?? CONSENT_RECEIPT) as `0x${string}`,
     },
@@ -183,10 +183,6 @@ function createValidValidationResult(consent?: {
 
 function createPermit() {
   return {
-    birthYearOffset: 25,
-    countryCode: 840,
-    complianceLevel: 3,
-    isBlacklisted: false,
     proofSetHash: `0x${"0".repeat(64)}`,
     policyVersion: 1,
     deadline: 1_700_000_000,
@@ -196,14 +192,11 @@ function createPermit() {
   };
 }
 
-function createIdentityData() {
-  return {
-    birthYearOffset: 25,
-    countryCode: 840,
-    complianceLevel: 3,
-    isBlacklisted: false,
-  };
-}
+const encryptedAttributes = {
+  complianceLevel: `0x${"a".repeat(64)}`,
+  isBlacklisted: `0x${"b".repeat(64)}`,
+  inputProof: "0x1234",
+};
 
 function createProviderMock(overrides: Record<string, unknown> = {}) {
   return {
@@ -213,7 +206,7 @@ function createProviderMock(overrides: Record<string, unknown> = {}) {
       .mockResolvedValue({ status: "submitted", txHash: TX_HASH }),
     signPermit: vi.fn().mockResolvedValue({
       permit: createPermit(),
-      identityData: createIdentityData(),
+      encryptedAttributes,
     }),
     checkTransaction: vi
       .fn()
@@ -300,7 +293,7 @@ describe("attestation router", () => {
         humanity: { proven: false },
         policy: {
           version: "v1.0",
-          birthYearOffset: 25,
+          birthYearOffset: null,
           checks: {
             documentVerified: true,
             livenessVerified: true,
@@ -399,7 +392,7 @@ describe("attestation router", () => {
     ).rejects.toMatchObject({ code: "BAD_REQUEST" });
   });
 
-  it("passes stored proofSetHash into signed permits and preserves it in evidence", async () => {
+  it("returns encrypted attributes for a permit without a birth year and records the proof set", async () => {
     const provider = createProviderMock();
     const proofSetHash = `0x${"a".repeat(64)}`;
 
@@ -407,15 +400,25 @@ describe("attestation router", () => {
     mockComputeProofSetHash.mockResolvedValue(proofSetHash);
 
     const caller = await createCaller(authedSession);
-    await caller.createPermit({
+    const result = await caller.createPermit({
       networkId: "confidential_sepolia",
       walletAddress: WALLET_A,
     });
 
+    expect(result).toStrictEqual({
+      permit: createPermit(),
+      encryptedAttributes,
+      networkConfig: {
+        chainId: 11_155_111,
+        registryAddress: IDENTITY_REGISTRY,
+      },
+    });
     expect(provider.signPermit).toHaveBeenCalledWith(
       expect.objectContaining({
         userAddress: WALLET_A,
         proofSetHash,
+        policyVersion: 1,
+        identityData: { complianceLevel: 2, isBlacklisted: false },
       })
     );
     expect(mockUpsertAttestationEvidence).toHaveBeenCalledWith(
@@ -670,7 +673,7 @@ describe("attestation router", () => {
         userId: "test-user",
         verificationId: "v-1",
         consentReceipt: CONSENT_RECEIPT,
-        consentScope: "0x0f",
+        consentScope: "0x0c",
       })
     );
   });

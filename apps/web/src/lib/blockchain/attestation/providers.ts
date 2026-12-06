@@ -3,18 +3,23 @@
  *
  * One provider class + factory for all networks (Hardhat + Sepolia).
  * Server-side responsibilities:
- * - Sign EIP-712 permits (registrar authorization)
+ * - Encrypt attributes and sign EIP-712 permits over their handles
  * - Registrar-initiated revocation
  * - Read contract state
  *
- * Client-side (not in this module): confidential encryption, tx submission from user wallet.
+ * The user submits the permit and encrypted attributes from their wallet.
  */
 import "server-only";
 
+import { cleartext, createConfig, ZamaSDK } from "@zama-fhe/sdk";
+import { type FheChain, hardhat, sepolia } from "@zama-fhe/sdk/chains";
+import { node } from "@zama-fhe/sdk/node";
+import { ViemProvider } from "@zama-fhe/sdk/viem";
 import {
   ATTEST_PERMIT_TYPES,
   type AttestPermitData,
   getAttestPermitDomain,
+  getAttestPermitMessage,
   identityRegistryAbi,
 } from "@zentity/contracts";
 import {
@@ -30,7 +35,16 @@ import {
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 
+import { env } from "@/env";
+
+import { resolveHardhatFhevmChain } from "../confidential/client-networks";
 import {
+  buildEncryptedIdentityAttributes,
+  type EncryptedIdentityAttributes,
+  type IdentityAttributesForAttestation,
+} from "../confidential/identity-attributes";
+import {
+  createNetworkPublicClient,
   getNetworkById,
   getViemChain,
   isNetworkAvailable,
@@ -42,17 +56,15 @@ import { toContractSignature } from "./signature";
 // Types
 // ---------------------------------------------------------------------------
 
-/** Identity data values for attestation */
-export interface IdentityData {
-  birthYearOffset: number;
-  complianceLevel: number;
-  countryCode: number;
-  isBlacklisted: boolean;
+interface PermitInput {
+  identityData: IdentityAttributesForAttestation;
+  policyVersion: number;
+  proofSetHash?: string;
+  userAddress: string;
 }
 
-/** Result of signing an EIP-712 attestation permit */
 export interface PermitResult {
-  identityData: IdentityData;
+  encryptedAttributes: EncryptedIdentityAttributes;
   permit: AttestPermitData;
 }
 
@@ -107,12 +119,7 @@ export interface IAttestationProvider {
   readonly networkId: string;
   readonly networkName: string;
   revokeAttestation(userAddress: string): Promise<AttestationResult>;
-  signPermit(params: {
-    userAddress: string;
-    identityData: IdentityData;
-    proofSetHash?: string;
-    policyVersion?: number;
-  }): Promise<PermitResult>;
+  signPermit(params: PermitInput): Promise<PermitResult>;
   validateAttestationTransaction(params: {
     txHash: string;
     userAddress: string;
@@ -141,7 +148,7 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/** Build the consent receipt from the arguments of an `attestWithPermit` call. */
+/** Decode consent from the version 3 registry call, between the permit and encrypted attributes. */
 function toConsentReceipt(
   args: ContractFunctionArgs<
     typeof identityRegistryAbi,
@@ -206,76 +213,99 @@ export class AttestationProvider implements IAttestationProvider {
     return address as `0x${string}`;
   }
 
-  /** Sign an EIP-712 attestation permit with the registrar key */
-  async signPermit(params: {
-    userAddress: string;
-    identityData: IdentityData;
-    proofSetHash?: string;
-    policyVersion?: number;
-  }): Promise<PermitResult> {
+  private async encryptAttributes(
+    contractAddress: `0x${string}`,
+    userAddress: `0x${string}`,
+    identityData: IdentityAttributesForAttestation
+  ): Promise<EncryptedIdentityAttributes> {
+    const publicClient = createNetworkPublicClient(this.config);
+    const isHardhat = this.config.chainId === hardhat.id;
+    const relayerApiKey = env.CONFIDENTIAL_RELAYER_API_KEY;
+    const chain: FheChain = isHardhat
+      ? await resolveHardhatFhevmChain(
+          { ...hardhat, network: this.config.rpcUrl },
+          publicClient
+        )
+      : {
+          ...sepolia,
+          network: this.config.rpcUrl,
+          relayerUrl: env.CONFIDENTIAL_RELAYER_URL,
+          ...(relayerApiKey && {
+            auth: {
+              __type: "ApiKeyHeader",
+              header: "x-api-key",
+              value: relayerApiKey,
+            },
+          }),
+        };
+    const sdk = new ZamaSDK(
+      createConfig({
+        chains: [chain],
+        provider: new ViemProvider({ publicClient }),
+        relayers: { [chain.id]: isHardhat ? cleartext() : node() },
+      })
+    );
+    try {
+      return buildEncryptedIdentityAttributes(
+        await sdk.encrypt({
+          contractAddress,
+          userAddress,
+          values: [
+            { type: "euint8", value: BigInt(identityData.complianceLevel) },
+            { type: "ebool", value: identityData.isBlacklisted },
+          ],
+        })
+      );
+    } finally {
+      sdk.terminate();
+    }
+  }
+
+  async signPermit(params: PermitInput): Promise<PermitResult> {
     const client = this.getWalletClient();
     const contractAddress = this.getContractAddress();
-    const userAddr = params.userAddress as `0x${string}`;
+    const user = params.userAddress as `0x${string}`;
+    const encryptedAttributes = await this.encryptAttributes(
+      contractAddress,
+      user,
+      params.identityData
+    );
 
-    const nonce = await client.readContract({
-      address: contractAddress,
-      abi: identityRegistryAbi,
-      functionName: "nonces",
-      args: [userAddr],
-    });
-
-    const block = await client.getBlock({ blockTag: "latest" });
+    const [nonce, block] = await Promise.all([
+      client.readContract({
+        address: contractAddress,
+        abi: identityRegistryAbi,
+        functionName: "nonces",
+        args: [user],
+      }),
+      client.getBlock({ blockTag: "latest" }),
+    ]);
     const deadline = block.timestamp + 3600n;
-
-    const domain = getAttestPermitDomain(this.config.chainId, contractAddress);
-
-    const normalizedProofSetHash = params.proofSetHash
-      ? ((params.proofSetHash.startsWith("0x")
-          ? params.proofSetHash
-          : `0x${params.proofSetHash}`) as `0x${string}`)
-      : zeroHash;
-
-    const message = {
-      user: userAddr,
-      birthYearOffset: params.identityData.birthYearOffset,
-      countryCode: params.identityData.countryCode,
-      complianceLevel: params.identityData.complianceLevel,
-      isBlacklisted: params.identityData.isBlacklisted,
-      proofSetHash: normalizedProofSetHash,
-      policyVersion: params.policyVersion ?? 1,
+    const message = getAttestPermitMessage({
+      user,
+      encryptedAttributes,
+      proofSetHash: params.proofSetHash
+        ? toHexPrefixed(params.proofSetHash)
+        : zeroHash,
+      policyVersion: params.policyVersion,
       nonce,
       deadline,
-    };
-
+    });
     const signature = await client.account.signTypedData({
-      domain: {
-        ...domain,
-        chainId: BigInt(domain.chainId),
-        verifyingContract: domain.verifyingContract as `0x${string}`,
-      },
+      domain: getAttestPermitDomain(this.config.chainId, contractAddress),
       types: ATTEST_PERMIT_TYPES,
       primaryType: "AttestPermit",
       message,
     });
 
-    const { v, r, s } = toContractSignature(signature);
-
-    const permit: AttestPermitData = {
-      birthYearOffset: params.identityData.birthYearOffset,
-      countryCode: params.identityData.countryCode,
-      complianceLevel: params.identityData.complianceLevel,
-      isBlacklisted: params.identityData.isBlacklisted,
-      proofSetHash: message.proofSetHash,
-      policyVersion: message.policyVersion,
-      deadline: Number(deadline),
-      v,
-      r,
-      s,
-    };
-
     return {
-      permit,
-      identityData: params.identityData,
+      encryptedAttributes,
+      permit: {
+        proofSetHash: message.proofSetHash,
+        policyVersion: message.policyVersion,
+        deadline: Number(deadline),
+        ...toContractSignature(signature),
+      },
     };
   }
 

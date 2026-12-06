@@ -72,7 +72,6 @@ import {
   resolveAttestationConsentRevision,
   resolveOnChainAttestationViewState,
 } from "@/lib/blockchain/attestation/view";
-import { useConfidentialChain } from "@/lib/blockchain/confidential/chain";
 import { getConfidentialGasOverride } from "@/lib/blockchain/confidential/gas-overrides";
 import { getUserFriendlyError } from "@/lib/blockchain/tx-errors";
 import { cn } from "@/lib/cn";
@@ -152,7 +151,6 @@ export function OnChainAttestation({
     | `0x${string}`
     | undefined;
 
-  const { encryptIdentityAttributesForAttestation } = useConfidentialChain();
   const { mutateAsync: writeContractAsync } = useWriteContract();
   const { data: currentRevision } = useReadContract({
     address: registryAddress,
@@ -290,22 +288,18 @@ export function OnChainAttestation({
     }
 
     try {
-      const attributeMask = ATTR.ALL; // 0x0F — all 4 attributes
+      const attributeMask = ATTR.ALL;
 
-      // 1. Server signs the EIP-712 permit
+      // 1. Request encrypted attributes and registrar permit
       const result = await createPermitMutation.mutateAsync({
         networkId: selectedNetwork,
         walletAddress: address,
       });
 
-      if ("status" in result && result.status === "confirmed") {
+      if (!("permit" in result)) {
         return;
       }
-
-      if (!("permit" in result && "identityData" in result)) {
-        return;
-      }
-      const { permit, identityData } = result;
+      const { permit, encryptedAttributes } = result;
 
       // 2. User signs consent receipt
       const targetRevision = resolveAttestationConsentRevision({
@@ -316,10 +310,10 @@ export function OnChainAttestation({
         status: selectedNetworkData.attestation?.status ?? null,
         needsReAttestation,
       });
-      const consentDomain = {
-        ...getAttestPermitDomain(selectedNetworkData.chainId, registryAddress),
-        verifyingContract: registryAddress,
-      };
+      const consentDomain = getAttestPermitDomain(
+        selectedNetworkData.chainId,
+        registryAddress
+      );
       const consentDeadline = Math.floor(Date.now() / 1000) + 3600;
 
       const consentSig = await signTypedDataAsync({
@@ -341,16 +335,7 @@ export function OnChainAttestation({
         v: consentV,
       } = toContractSignature(consentSig);
 
-      // 3. Client-side confidential encryption
-      const encryptedAttributes = await encryptIdentityAttributesForAttestation(
-        {
-          attributes: identityData,
-          registryAddress,
-          userAddress: address as `0x${string}`,
-        }
-      );
-
-      // 4. Submit attestWithPermit from user's wallet
+      // 3. Submit attestWithPermit from user's wallet
       const txHash = await writeContractAsync({
         chainId: selectedNetworkData.chainId,
         address: registryAddress,
@@ -358,10 +343,6 @@ export function OnChainAttestation({
         functionName: "attestWithPermit",
         args: [
           {
-            birthYearOffset: permit.birthYearOffset,
-            countryCode: permit.countryCode,
-            complianceLevel: permit.complianceLevel,
-            isBlacklisted: permit.isBlacklisted,
             proofSetHash: permit.proofSetHash as `0x${string}`,
             policyVersion: permit.policyVersion,
             deadline: BigInt(permit.deadline),
@@ -382,7 +363,7 @@ export function OnChainAttestation({
         ),
       });
 
-      // 5. Record tx on server
+      // 4. Record tx on server
       await recordSubmissionMutation.mutateAsync({
         consentReceipt: serializeSignature({
           r: consentR,
@@ -407,7 +388,6 @@ export function OnChainAttestation({
     needsReAttestation,
     createPermitMutation,
     signTypedDataAsync,
-    encryptIdentityAttributesForAttestation,
     writeContractAsync,
     recordSubmissionMutation,
   ]);
@@ -732,9 +712,8 @@ const AttestationContentBody = memo(function AttestationContentBody({
         <Alert variant="info">
           <Lock className="h-4 w-4" />
           <AlertDescription className="text-xs">
-            <strong>Encrypted Attestation.</strong> Your identity data is
-            encrypted before being stored on-chain. Only authorized smart
-            contracts can verify your claims; the data itself is never exposed.
+            Your on-chain attestation contains your encrypted compliance level
+            and blacklist status.
           </AlertDescription>
         </Alert>
       )}

@@ -1,5 +1,3 @@
-"use client";
-
 import { bytesToHex } from "viem";
 
 const HEX_STRING_PATTERN = /^0x[0-9a-fA-F]+$/;
@@ -20,7 +18,7 @@ function normalizeEncryptedHandle(
     return HEX_STRING_PATTERN.test(hex) ? (hex as EncryptedHandle) : undefined;
   }
 
-  if (encryptedHandle instanceof Uint8Array) {
+  if (encryptedHandle instanceof Uint8Array && encryptedHandle.length > 0) {
     return bytesToHex(encryptedHandle);
   }
 

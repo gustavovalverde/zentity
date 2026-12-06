@@ -35,8 +35,6 @@ import { useDevFaucet } from "@/lib/blockchain/wagmi";
 
 const PURPOSE_OPTIONS = [
   { value: Purpose.COMPLIANCE_CHECK, label: "Compliance check" },
-  { value: Purpose.AGE_VERIFICATION, label: "Age verification" },
-  { value: Purpose.NATIONALITY_CHECK, label: "Nationality check" },
   { value: Purpose.TRANSFER_GATING, label: "Transfer gating" },
   { value: Purpose.AUDIT, label: "Audit" },
 ] as const;
@@ -141,8 +139,7 @@ export function ComplianceAccessCard({
         return;
       }
 
-      // biome-ignore lint/suspicious/noBitwiseOperators: attribute bitmask is intentional
-      const attributeMask = ATTR.COMPLIANCE | ATTR.BLACKLIST;
+      const attributeMask = ATTR.ALL;
       await writeContractAsync({
         address: identityRegistry,
         abi: identityRegistryAbi,

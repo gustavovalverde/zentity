@@ -109,7 +109,7 @@ pnpm test:e2e:ui     # Run E2E with Playwright UI
 **Hardhat (default):**
 
 - `pnpm test:e2e` starts its own dev server + Hardhat node via `e2e/automation/start-web3-dev.ts`, and deploys with the contracts repo's `deploy:local` script.
-- Contracts repo path defaults to `../zama/zentity-fhevm-contracts` (override with `E2E_CONTRACTS_PATH`). It must be on Hardhat 3 with `@fhevm/hardhat-plugin-v3`, whose node runs Zama's cleartext host contracts so local values can be decrypted.
+- Contracts repo path defaults to `../zama/zentity-fhevm-contracts` (override with `E2E_CONTRACTS_PATH`). Use the contracts revision recorded in `apps/web/vendor/README.md`. It runs Hardhat 3 with `@fhevm/hardhat-plugin-v3`, whose test contracts use Zama's cleartext transport.
 - Uses the seeded E2E database configured by the E2E runner.
 - `e2e/web3/metamask-hardhat.spec.ts` drives a real MetaMask extension through `@tenkeylabs/dappwright`, so the Hardhat project also needs the full Chromium build (`pnpm exec playwright install chromium` once) and downloads MetaMask from GitHub on the first run (set `GITHUB_TOKEN` to avoid the unauthenticated rate limit). dappwright keeps one wallet profile per worker index in the system temp directory, so do not run two Playwright runs on one machine at once.
 
@@ -362,7 +362,7 @@ NFC chip path: `documentVerified` always true; `livenessVerified`/`ageVerified`/
 4. **Nullifier check** → `chipNullifier` (translated at the ZKPassport SDK boundary from the SDK-external `uniqueIdentifier`) prevents duplicate passport registrations across accounts
 5. **FHE Encryption** → Same as OCR path; synthetic liveness score (1.0) from physical chip possession
 
-**Blockchain (optional)** → After verification, users can attest on-chain via `trpc.attestation.*`
+**Blockchain (optional)** → After verification, the registrar encrypts the compliance level and blacklist flag for the registry and user wallet and signs the ciphertext handles through `trpc.attestation.createPermit`. The wallet submits the permit, consent, and encrypted attributes.
 
 All API calls from the client use tRPC (`trpc.zk.*`, `trpc.liveness.*`, `trpc.attestation.*`, etc.).
 

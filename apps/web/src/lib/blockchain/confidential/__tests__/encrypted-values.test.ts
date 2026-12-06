@@ -27,6 +27,9 @@ describe("buildEncryptedHandle / buildInputProof", () => {
       "missing country handle"
     );
     expect(() => buildInputProof(undefined)).toThrow("missing input proof");
+    expect(() => buildInputProof(new Uint8Array())).toThrow(
+      "missing input proof"
+    );
   });
 
   it("rejects non-hex and empty-body strings", () => {

@@ -10,8 +10,6 @@ import {
 } from "../identity-attributes";
 
 const HANDLES = {
-  birthYearOffset: "0x01",
-  countryCode: "0x02",
   complianceLevel: "0x03",
   isBlacklisted: "0x04",
 } as const;
@@ -19,13 +17,11 @@ const HANDLES = {
 describe("buildEncryptedIdentityAttributes", () => {
   it("maps encrypt handles to attributes in registry order", () => {
     const encryptResult: EncryptResult = {
-      encryptedValues: ["0x01", "0x02", "0x03", "0x04"],
+      encryptedValues: ["0x03", "0x04"],
       inputProof: "0xabcd",
     };
 
     expect(buildEncryptedIdentityAttributes(encryptResult)).toEqual({
-      birthYearOffset: "0x01",
-      countryCode: "0x02",
       complianceLevel: "0x03",
       isBlacklisted: "0x04",
       inputProof: "0xabcd",
@@ -34,13 +30,22 @@ describe("buildEncryptedIdentityAttributes", () => {
 
   it("throws naming the attribute whose handle is absent", () => {
     const encryptResult: EncryptResult = {
-      encryptedValues: ["0x01", "0x02"],
+      encryptedValues: ["0x03"],
       inputProof: "0x01",
     };
 
     expect(() => buildEncryptedIdentityAttributes(encryptResult)).toThrow(
-      "compliance level"
+      "blacklist status"
     );
+  });
+
+  it("rejects an empty input proof even with both encrypted handles", () => {
+    expect(() =>
+      buildEncryptedIdentityAttributes({
+        encryptedValues: [HANDLES.complianceLevel, HANDLES.isBlacklisted],
+        inputProof: "0x",
+      })
+    ).toThrow("missing input proof");
   });
 });
 
@@ -52,9 +57,7 @@ describe("resolveIdentityAttributeHandles", () => {
   it("returns null when any handle is missing", () => {
     expect(
       resolveIdentityAttributeHandles({
-        birthYearOffset: "0x01",
-        countryCode: undefined,
-        complianceLevel: "0x03",
+        complianceLevel: undefined,
         isBlacklisted: "0x04",
       })
     ).toBeNull();
@@ -71,8 +74,6 @@ describe("buildIdentityAttributeDecryptHandles", () => {
         registryAddress,
       })
     ).toEqual([
-      { encryptedValue: "0x01", contractAddress: registryAddress },
-      { encryptedValue: "0x02", contractAddress: registryAddress },
       { encryptedValue: "0x03", contractAddress: registryAddress },
       { encryptedValue: "0x04", contractAddress: registryAddress },
     ]);
@@ -84,11 +85,9 @@ describe("deriveDecryptedIdentityAttributes", () => {
     expect(
       deriveDecryptedIdentityAttributes({
         attributeHandles: HANDLES,
-        clearValues: { "0x01": 7n, "0x02": 840n, "0x03": 3n, "0x04": true },
+        clearValues: { "0x03": 3n, "0x04": true },
       })
     ).toEqual({
-      birthYearOffset: 7,
-      countryCode: 840,
       complianceLevel: 3,
       isBlacklisted: true,
     });
@@ -101,8 +100,6 @@ describe("deriveDecryptedIdentityAttributes", () => {
         clearValues: {},
       })
     ).toEqual({
-      birthYearOffset: 0,
-      countryCode: 0,
       complianceLevel: 0,
       isBlacklisted: false,
     });
