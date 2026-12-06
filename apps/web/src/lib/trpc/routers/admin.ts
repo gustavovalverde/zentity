@@ -1,47 +1,19 @@
 import "server-only";
 
-import { TRPCError } from "@trpc/server";
-import { maxUint256 } from "viem";
 import { z } from "zod";
 
 import {
   cleanupExpiredKeys,
   rotateSigningKey,
 } from "@/lib/auth/oidc/jwt-signer";
-import { listRegistryReconciliationHolds } from "@/lib/db/queries/attestation";
 import { listIdentityValiditySourceCursors } from "@/lib/db/queries/identity-validity";
-import {
-  ingestChainValidityEvents,
-  listHeldChainRevocations,
-} from "@/lib/identity/validity/chain-ingest";
+import { ingestChainValidityEvents } from "@/lib/identity/validity/chain-ingest";
 import { deliverPendingValidityDeliveries } from "@/lib/identity/validity/delivery";
 import { markDueIdentitiesStale } from "@/lib/identity/validity/freshness";
-import { resolveAttestationReconciliation } from "@/lib/identity/validity/transition";
 
 import { adminProcedure, router } from "../server";
 
 const algSchema = z.enum(["RS256", "EdDSA"]);
-const hashSchema = z
-  .string()
-  .regex(/^0x[0-9a-f]{64}$/i)
-  .transform((value) => value.toLowerCase());
-const registryEntrySchema = z.object({
-  chainAttestationId: z
-    .string()
-    .regex(/^[1-9][0-9]{0,77}$/)
-    .pipe(
-      z.string().refine((value) => BigInt(value) <= maxUint256, {
-        error: "Attestation ID must fit in uint256.",
-      })
-    ),
-  commitment: hashSchema,
-});
-const reconciliationEvidence = {
-  issuanceId: z.string().min(1),
-  verificationId: z.string().min(1),
-  evidenceReference: z.string().trim().min(1).max(200),
-};
-
 export const adminRouter = router({
   rotateSigningKey: adminProcedure
     .input(z.object({ alg: algSchema }))
@@ -55,75 +27,6 @@ export const adminRouter = router({
   getIdentityValiditySourceCursors: adminProcedure.query(() =>
     listIdentityValiditySourceCursors()
   ),
-
-  listAttestationReconciliationHolds: adminProcedure
-    .input(
-      z.object({
-        kind: z.enum(["issuances", "chain_revocations"]),
-        afterId: z.string().min(1).optional(),
-      })
-    )
-    .query(async ({ input }) =>
-      input.kind === "issuances"
-        ? {
-            kind: input.kind,
-            entries: await listRegistryReconciliationHolds(input.afterId),
-          }
-        : {
-            kind: input.kind,
-            entries: await listHeldChainRevocations(input.afterId),
-          }
-    ),
-
-  resolveAttestationReconciliation: adminProcedure
-    .input(
-      z.object({
-        ...reconciliationEvidence,
-        kind: z.literal("receipt"),
-        registryEntry: registryEntrySchema,
-        txHash: hashSchema,
-      })
-    )
-    .mutation(async ({ ctx, input }) => {
-      const result = await resolveAttestationReconciliation({
-        ...input,
-        actorId: ctx.userId,
-      });
-      if (result.result === "not_found") {
-        throw new TRPCError({
-          code: "NOT_FOUND",
-          message: "Issuance not found.",
-        });
-      }
-      if (result.result === "verification_not_found") {
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message: "The verification must match the issuance.",
-        });
-      }
-      if (result.result === "registry_unavailable") {
-        throw new TRPCError({
-          code: "SERVICE_UNAVAILABLE",
-          message: "The issuing registry could not be read.",
-        });
-      }
-      if (result.result === "registry_evidence_required") {
-        throw new TRPCError({
-          code: "PRECONDITION_FAILED",
-          message:
-            "Provide the mined transaction and its registry attestation evidence.",
-        });
-      }
-      if (result.result === "conflict") {
-        throw new TRPCError({
-          code: "CONFLICT",
-          message: "The resolution conflicts with the issuance or its hold.",
-        });
-      }
-      return {
-        status: result.status,
-      };
-    }),
 
   retryPendingRevocations: adminProcedure.mutation(() =>
     deliverPendingValidityDeliveries({

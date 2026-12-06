@@ -95,6 +95,7 @@ describe("AttestationProvider permit deadlines", () => {
       currentAttestationId: 0n,
       proofSetHashes: COMMITMENT,
       nonces: 7n,
+      revisions: 3n,
       latestAttestationId: 31n,
     };
     readPublicContract.mockImplementation(
@@ -106,6 +107,7 @@ describe("AttestationProvider permit deadlines", () => {
       isAttested: false,
       blockNumber: 42,
       nonce: 7n,
+      revision: 3n,
       latestAttestationId: 31n,
     });
     expect(
@@ -118,6 +120,7 @@ describe("AttestationProvider permit deadlines", () => {
       ["currentAttestationId", BLOCK_HASH, true],
       ["proofSetHashes", BLOCK_HASH, true],
       ["nonces", BLOCK_HASH, true],
+      ["revisions", BLOCK_HASH, true],
       ["latestAttestationId", BLOCK_HASH, true],
     ]);
 

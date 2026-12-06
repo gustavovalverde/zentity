@@ -185,10 +185,21 @@ async function replacePendingAttestation(
     nonce: transaction.nonce,
     gasPrice: 3n * (transaction.gasPrice ?? transaction.maxFeePerGas ?? 1n),
   });
+  const duplicateHash = await wallet.sendTransaction({
+    to: transaction.to,
+    data: transaction.input,
+    value: transaction.value,
+    gas: transaction.gas,
+    nonce: transaction.nonce + 1,
+    gasPrice: 3n * (transaction.gasPrice ?? transaction.maxFeePerGas ?? 1n),
+  });
   expect(replacementHash).not.toBe(txHash);
   await mine({ blocks: 1 });
   const receipt = await client.getTransactionReceipt({ hash: replacementHash });
   expect(receipt.status).toBe("success");
+  expect(
+    (await client.getTransactionReceipt({ hash: duplicateHash })).status
+  ).toBe("reverted");
   await expect(
     client.getTransactionReceipt({ hash: txHash })
   ).rejects.toThrow();
@@ -205,11 +216,11 @@ async function replacePendingAttestation(
       .poll(
         async () => {
           const result = await db.execute({
-            sql: `select issuance.status, issuance.transaction_nonce, issuance.transaction_sender,
-            resolution.replaced_tx_hash, resolution.tx_hash
-          from blockchain_attestations issuance
-          join attestation_reconciliation_resolutions resolution on resolution.issuance_id = issuance.id
-          where issuance.id = ? and resolution.kind = 'transaction_replacement'`,
+            sql: `select issuance.status, issuance.submission_hash, issuance.tx_hash,
+              issuance.confirming_block_hash, evidence.consent_receipt
+              from blockchain_attestations issuance
+              join attestation_evidence evidence on evidence.consent_issuance_id = issuance.id
+              where issuance.id = ?`,
             args: [data.issuanceId],
           });
           return result.rows[0];
@@ -218,10 +229,10 @@ async function replacePendingAttestation(
       )
       .toMatchObject({
         status: "confirmed",
-        transaction_nonce: transaction.nonce,
-        transaction_sender: transaction.from.toLowerCase(),
-        replaced_tx_hash: txHash,
+        submission_hash: txHash,
         tx_hash: replacementHash,
+        confirming_block_hash: receipt.blockHash,
+        consent_receipt: expect.stringMatching(BYTES_PATTERN),
       });
   } finally {
     db.close();

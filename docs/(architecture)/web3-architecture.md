@@ -425,17 +425,15 @@ When a chain revocation belongs to a historical verification, Zentity queues rev
 
 On legacy issuing registries and Base mirrors, the worker logs that an address-only revoke can clear a replacement mined between the final read and transaction execution.
 
-### Reconcile attestation receipts
+### Confirm a permit on the issuing registry
 
-The app records the permit and its commitment before the wallet submits it. The wallet returns the transaction hash after broadcast. The app reserves that hash and, when the transaction is visible on the RPC, records its sender and nonce. Chain ingestion can recover a mined permit even if the app missed the wallet's response.
+The wallet signs consent before the server issues the permit. The server verifies the consent against the wallet's registry revision and records a digest of the complete call, including the signed permit, encrypted attributes, and consent. An account can have one open permit.
 
-The app derives the issuance ID from the receipt log and the registry counter in the same canonical block. A mined wallet speed-up takes over the saved hash only when its sender, nonce, and permit commitment match. The audit records both hashes.
+The browser can report a broadcast hash to prompt an earlier scan. Chain ingestion confirms only a successful registry call that matches the saved permit and calldata digest. The canonical receipt supplies the issuance ID and transaction hash. A fee replacement or a lost browser response follows the same path. A cancelled or reverted transaction leaves the permit open until the ingested chain timestamp passes its deadline.
 
-Use `admin.listAttestationReconciliationHolds` with `kind: "issuances"` or `kind: "chain_revocations"` to list outstanding work. Use the last returned ID as `afterId` to continue a listing.
+The chain cursor records its block height and hash. If the hash changes, ingestion clears confirmations from orphaned blocks and scans the canonical range again. The validity pipeline records consent and queues mirror work after a canonical confirmation. It withdraws the mirror entry when a confirmation is orphaned and the issuing registry has no replacement. An account revocation and its credential effects stay in force after a reorg.
 
-To resolve a `receipt_unmatched` hold, use `admin.resolveAttestationReconciliation` with `kind: "receipt"`, the issuance and verification IDs, the mined transaction hash, the registry commitment and decimal ID in `registryEntry`, and an `evidenceReference` such as an internal case ID. The app verifies the receipt against the issuing registry and runs the normal confirmation transition. For an unavailable registry, restore access and run `admin.retryPendingRevocations` after the hold retry interval.
-
-The next chain ingestion pass applies a held revocation once its receipt is bound. The mirror revocation waits for the issuing registry delivery. A revocation observed directly on the issuing registry also queues mirror work for that issuance.
+For an unavailable issuing registry, restore access and run `admin.retryPendingRevocations` after the hold retry interval. Use `admin.ingestChainRevocations` to replay a registry range.
 
 ### Base Mirror Flow
 

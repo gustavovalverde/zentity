@@ -13,6 +13,7 @@ import {
   ATTR,
   CONSENT_TYPES,
   getAttestPermitDomain,
+  getConsentRevision,
   identityRegistryAbi,
 } from "@zentity/contracts";
 import {
@@ -26,10 +27,9 @@ import {
   Wallet,
 } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
-import { serializeSignature } from "viem";
 import {
   useChainId,
-  useReadContract,
+  usePublicClient,
   useSignMessage,
   useSignTypedData,
   useSwitchChain,
@@ -71,10 +71,7 @@ import { asyncHandler, reportRejection } from "@/lib/async-handler";
 import { authClient } from "@/lib/auth/auth-client";
 import { withPasskeyConfirmation } from "@/lib/auth/passkey/client";
 import { toContractSignature } from "@/lib/blockchain/attestation/signature";
-import {
-  resolveAttestationConsentRevision,
-  resolveOnChainAttestationViewState,
-} from "@/lib/blockchain/attestation/view";
+import { resolveOnChainAttestationViewState } from "@/lib/blockchain/attestation/view";
 import { getConfidentialGasOverride } from "@/lib/blockchain/confidential/gas-overrides";
 import { getUserFriendlyError } from "@/lib/blockchain/tx-errors";
 import { cn } from "@/lib/cn";
@@ -134,12 +131,8 @@ export function OnChainAttestation({
     | undefined;
 
   const { mutateAsync: writeContractAsync } = useWriteContract();
-  const { data: currentRevision } = useReadContract({
-    address: registryAddress,
-    abi: identityRegistryAbi,
-    functionName: "revisions",
-    args: address ? [address as `0x${string}`] : undefined,
-    query: { enabled: Boolean(registryAddress && address) },
+  const publicClient = usePublicClient({
+    chainId: selectedNetworkData?.chainId,
   });
   const { mutateAsync: signTypedDataAsync } = useSignTypedData();
 
@@ -183,8 +176,7 @@ export function OnChainAttestation({
     }
   }, [address, activeChainId, linked, signMessageAsync, refetchWalletStatus]);
 
-  const isSubmitting =
-    createPermitMutation.isPending || recordSubmissionMutation.isPending;
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
   // Refresh attestation status mutation
   const {
@@ -295,7 +287,13 @@ export function OnChainAttestation({
 
   const handleSubmit = useCallback(async () => {
     if (
-      !(selectedNetwork && address && registryAddress && selectedNetworkData)
+      !(
+        selectedNetwork &&
+        address &&
+        registryAddress &&
+        selectedNetworkData &&
+        publicClient
+      )
     ) {
       return;
     }
@@ -309,29 +307,28 @@ export function OnChainAttestation({
       return;
     }
 
+    setIsSubmitting(true);
     try {
       const attributeMask = ATTR.ALL;
 
-      // 1. Request encrypted attributes and registrar permit
-      const result = await createPermitMutation.mutateAsync({
-        networkId: selectedNetwork,
-        walletAddress: address,
-      });
-
-      if (!("permit" in result)) {
-        return;
-      }
-      const { permit, encryptedAttributes } = result;
-
-      // 2. User signs consent receipt
-      const targetRevision = resolveAttestationConsentRevision({
-        walletAddress: address,
-        attestedWalletAddress:
-          selectedNetworkData.attestation?.walletAddress ?? null,
-        currentRevision: currentRevision ?? 0n,
-        status: selectedNetworkData.attestation?.status ?? null,
-        needsReAttestation,
-      });
+      const block = await publicClient.getBlock();
+      const contract = {
+        address: registryAddress,
+        abi: identityRegistryAbi,
+        args: [address as `0x${string}`] as const,
+        blockHash: block.hash,
+        requireCanonical: true,
+      };
+      const [revision, attestationId] = await Promise.all([
+        publicClient.readContract({ ...contract, functionName: "revisions" }),
+        publicClient.readContract({
+          ...contract,
+          functionName: "currentAttestationId",
+        }),
+      ]);
+      const targetRevision = BigInt(
+        getConsentRevision(revision, attestationId !== 0n)
+      );
       const consentDomain = getAttestPermitDomain(
         selectedNetworkData.chainId,
         registryAddress
@@ -351,13 +348,26 @@ export function OnChainAttestation({
         },
       });
 
+      const result = await createPermitMutation.mutateAsync({
+        networkId: selectedNetwork,
+        walletAddress: address,
+        consent: {
+          attributeMask,
+          deadline: consentDeadline,
+          signature: consentSig,
+        },
+      });
+      if (!("permit" in result)) {
+        return;
+      }
+      const { permit, encryptedAttributes } = result;
+
       const {
         r: consentR,
         s: consentS,
         v: consentV,
       } = toContractSignature(consentSig);
 
-      // 3. Submit attestWithPermit from user's wallet
       const txHash = await writeContractAsync({
         chainId: selectedNetworkData.chainId,
         address: registryAddress,
@@ -385,14 +395,8 @@ export function OnChainAttestation({
         ),
       });
 
-      // 4. Record tx on server
       await recordSubmissionMutation.mutateAsync({
         issuanceId: result.issuanceId,
-        consentReceipt: serializeSignature({
-          r: consentR,
-          s: consentS,
-          v: BigInt(consentV),
-        }),
         networkId: selectedNetwork,
         txHash,
       });
@@ -400,6 +404,8 @@ export function OnChainAttestation({
       const message =
         error instanceof Error ? error.message : "Attestation failed";
       setClientError(message);
+    } finally {
+      setIsSubmitting(false);
     }
   }, [
     selectedNetwork,
@@ -407,8 +413,7 @@ export function OnChainAttestation({
     activeChainId,
     registryAddress,
     selectedNetworkData,
-    currentRevision,
-    needsReAttestation,
+    publicClient,
     createPermitMutation,
     signTypedDataAsync,
     writeContractAsync,
@@ -581,7 +586,7 @@ interface ApiNetworkStatus {
       | "pending"
       | "submitted"
       | "confirmed"
-      | "failed"
+      | "expired"
       | "revoked"
       | "revocation_pending"
       | null;
@@ -797,7 +802,7 @@ function getStatusIcon(status: string | undefined) {
   if (status === "confirmed") {
     return <CheckCircle className="h-3 w-3" />;
   }
-  if (status === "failed") {
+  if (status === "expired") {
     return <AlertTriangle className="h-3 w-3" />;
   }
   if (status) {
@@ -1021,7 +1026,10 @@ const NetworkActions = memo(function NetworkActions({
   }
 
   // Submitted - waiting for confirmation
-  if (attestation?.status === "submitted") {
+  if (
+    attestation?.status === "submitted" ||
+    attestation?.status === "pending"
+  ) {
     return (
       <div className="space-y-3">
         <Alert variant="info">
@@ -1069,14 +1077,14 @@ const NetworkActions = memo(function NetworkActions({
   }
 
   // Failed - show error and retry option
-  if (attestation?.status === "failed") {
+  if (attestation?.status === "expired") {
     return (
       <div className="space-y-3">
         {chainMismatchNotice}
 
         <Alert variant="destructive">
           <AlertTriangle className="h-5 w-5" />
-          <AlertTitle>Attestation Failed</AlertTitle>
+          <AlertTitle>Attestation Permit Expired</AlertTitle>
           {attestation.errorMessage ? (
             <AlertDescription>
               {getUserFriendlyError(attestation.errorMessage)}

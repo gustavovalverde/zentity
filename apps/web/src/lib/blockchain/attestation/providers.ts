@@ -29,13 +29,12 @@ import {
   createWalletClient,
   decodeFunctionData,
   http,
-  parseAbi,
+  keccak256,
   parseEventLogs,
   publicActions,
   serializeSignature,
   TransactionNotFoundError,
   TransactionReceiptNotFoundError,
-  toFunctionSelector,
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 
@@ -87,6 +86,7 @@ export interface AttestationStatus {
   latestAttestationId: bigint;
   nonce: bigint;
   proofSetHash: `0x${string}`;
+  revision: bigint;
 }
 
 export interface TransactionStatus {
@@ -105,20 +105,11 @@ export interface OnChainConsentReceipt {
 }
 
 interface AttestationCall {
+  calldataDigest: `0x${string}`;
   commitment: `0x${string}`;
   consent: OnChainConsentReceipt | null;
   deadline: number;
 }
-
-// The published 0.9.0 registry encoded document attributes in both tuples.
-const legacyAttestWithPermitAbi = parseAbi([
-  "struct LegacyPermit { uint8 birthYearOffset; uint16 countryCode; uint8 complianceLevel; bool isBlacklisted; bytes32 proofSetHash; uint32 policyVersion; uint256 deadline; uint8 v; bytes32 r; bytes32 s; }",
-  "struct LegacyEncryptedAttributes { bytes32 birthYearOffset; bytes32 countryCode; bytes32 complianceLevel; bytes32 isBlacklisted; bytes inputProof; }",
-  "function attestWithPermit(LegacyPermit permit, uint8 consentV, bytes32 consentR, bytes32 consentS, uint8 consentAttributeMask, uint256 consentDeadline, LegacyEncryptedAttributes encryptedAttributes)",
-]);
-const legacyAttestWithPermitSelector = toFunctionSelector(
-  legacyAttestWithPermitAbi[0]
-);
 
 export function decodeAttestationCall(
   tx: { to: string | null; from: string; input: `0x${string}` },
@@ -132,10 +123,10 @@ export function decodeAttestationCall(
     return null;
   }
   try {
-    const decoded =
-      tx.input.slice(0, 10) === legacyAttestWithPermitSelector
-        ? decodeFunctionData({ abi: legacyAttestWithPermitAbi, data: tx.input })
-        : decodeFunctionData({ abi: identityRegistryAbi, data: tx.input });
+    const decoded = decodeFunctionData({
+      abi: identityRegistryAbi,
+      data: tx.input,
+    });
     if (decoded.functionName !== "attestWithPermit") {
       return null;
     }
@@ -148,6 +139,7 @@ export function decodeAttestationCall(
       consentDeadline,
     ] = decoded.args;
     return {
+      calldataDigest: keccak256(tx.input),
       commitment: permit.proofSetHash,
       deadline: Number(permit.deadline),
       consent:
@@ -168,14 +160,6 @@ export function decodeAttestationCall(
   }
 }
 
-export type AttestationTransactionValidation =
-  | ({
-      verdict: "valid";
-      transaction: { from: string; nonce: number };
-    } & AttestationCall)
-  | { verdict: "invalid" }
-  | { verdict: "pending_lookup" };
-
 export interface IAttestationProvider {
   checkTransaction(
     txHash: string,
@@ -195,10 +179,6 @@ export interface IAttestationProvider {
     expectedAttestationId: bigint
   ): Promise<`0x${string}`>;
   signPermit(params: PermitInput): Promise<PermitResult>;
-  validateAttestationTransaction(params: {
-    txHash: string;
-    userAddress: string;
-  }): Promise<AttestationTransactionValidation>;
 }
 
 // ---------------------------------------------------------------------------
@@ -209,18 +189,11 @@ export function toHexPrefixed(value: string): `0x${string}` {
   return (value.startsWith("0x") ? value : `0x${value}`) as `0x${string}`;
 }
 
-const TX_LOOKUP_MAX_ATTEMPTS = 20;
-const TX_LOOKUP_RETRY_MS = 1000;
-
 function isTransactionNotFoundError(error: unknown): boolean {
   return (
     error instanceof TransactionNotFoundError ||
     error instanceof TransactionReceiptNotFoundError
   );
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 export async function readAttestationReceipt(
@@ -479,51 +452,6 @@ export class AttestationProvider implements IAttestationProvider {
     );
   }
 
-  async validateAttestationTransaction(params: {
-    txHash: string;
-    userAddress: string;
-  }): Promise<AttestationTransactionValidation> {
-    const client = this.getWalletClient();
-    const contractAddress = this.getContractAddress();
-
-    for (let attempt = 0; attempt < TX_LOOKUP_MAX_ATTEMPTS; attempt++) {
-      try {
-        const tx = await client.getTransaction({
-          hash: params.txHash as `0x${string}`,
-        });
-
-        const call = decodeAttestationCall(
-          tx,
-          contractAddress,
-          params.userAddress
-        );
-        return call
-          ? {
-              verdict: "valid",
-              transaction: { from: tx.from.toLowerCase(), nonce: tx.nonce },
-              ...call,
-            }
-          : { verdict: "invalid" };
-      } catch (error) {
-        if (
-          isTransactionNotFoundError(error) &&
-          attempt < TX_LOOKUP_MAX_ATTEMPTS - 1
-        ) {
-          await sleep(TX_LOOKUP_RETRY_MS);
-          continue;
-        }
-
-        if (isTransactionNotFoundError(error)) {
-          return { verdict: "pending_lookup" };
-        }
-
-        return { verdict: "invalid" };
-      }
-    }
-
-    return { verdict: "pending_lookup" };
-  }
-
   async getAttestationStatus(
     userAddress: string,
     atBlock?: bigint | `0x${string}`
@@ -544,11 +472,12 @@ export class AttestationProvider implements IAttestationProvider {
       requireCanonical: true,
     };
     const read = { ...registry, args: [userAddress as `0x${string}`] as const };
-    const [attestationId, proofSetHash, nonce, latestAttestationId] =
+    const [attestationId, proofSetHash, nonce, revision, latestAttestationId] =
       await Promise.all([
         client.readContract({ ...read, functionName: "currentAttestationId" }),
         client.readContract({ ...read, functionName: "proofSetHashes" }),
         client.readContract({ ...read, functionName: "nonces" }),
+        client.readContract({ ...read, functionName: "revisions" }),
         client.readContract({
           ...registry,
           functionName: "latestAttestationId",
@@ -560,6 +489,7 @@ export class AttestationProvider implements IAttestationProvider {
       latestAttestationId,
       proofSetHash,
       nonce,
+      revision,
       blockNumber: Number(block.number),
       blockTimestamp: block.timestamp,
     };

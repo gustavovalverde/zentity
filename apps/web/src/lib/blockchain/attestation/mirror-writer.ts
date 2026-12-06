@@ -140,9 +140,13 @@ export async function writeMirrorCompliance(
 }
 
 export async function writeMirrorRevocation(
-  blockchainAttestationId: string
+  blockchainAttestationId: string,
+  orphaned = false
 ): Promise<MirrorWriteResult | { status: "deferred" }> {
-  const attestation = await getRevokedMirrorSource(blockchainAttestationId);
+  const attestation = await getRevokedMirrorSource(
+    blockchainAttestationId,
+    orphaned
+  );
   if (!attestation) {
     return {
       status: "skipped",
@@ -193,7 +197,7 @@ export async function writeMirrorRevocation(
   ).getAttestationStatus(userAddress);
   if (
     active.isAttested ||
-    !(await getRevokedMirrorSource(attestation.id)) ||
+    !(await getRevokedMirrorSource(attestation.id, orphaned)) ||
     (await readVersion()) !== version
   ) {
     return { status: "skipped", reason: "mirror_source_replaced" };

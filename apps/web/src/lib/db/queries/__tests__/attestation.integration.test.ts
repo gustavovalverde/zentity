@@ -5,14 +5,15 @@ import { computeProofSetHash } from "@/lib/blockchain/attestation/proof-set-hash
 import { db } from "@/lib/db/connection";
 import {
   deleteBlockchainAttestationsByUserId,
+  expireAttestationPermits,
   getAttestationEvidenceByUserAndVerification,
   getBlockchainAttestationByUserAndNetwork,
   getCurrentBlockchainAttestations,
-  getSubmittedBlockchainAttestation,
+  getOpenAttestationPermit,
   hasConfirmedBlockchainAttestation,
   recordAttestationIssuance,
-  updateBlockchainAttestationFailed,
-  updateBlockchainAttestationSubmitted,
+  recordAttestationSubmissionHint,
+  reopenOrphanedPermitExpirations,
   upsertAttestationEvidence,
 } from "@/lib/db/queries/attestation";
 import {
@@ -50,21 +51,14 @@ describe("attestation queries", () => {
 
     expect(attestation.status).toBe("pending");
 
-    await updateBlockchainAttestationSubmitted(attestation.id, "0xtx");
-    let row = await getBlockchainAttestationByUserAndNetwork(userId, "sepolia");
-    expect(row?.status).toBe("submitted");
-    expect(row?.txHash).toBe("0xtx");
-
-    await updateBlockchainAttestationFailed(attestation.id, "0xtx", "boom");
-    await updateBlockchainAttestationFailed(
-      attestation.id,
-      "0xtx",
-      "duplicate refresh"
-    );
-    row = await getBlockchainAttestationByUserAndNetwork(userId, "sepolia");
-    expect(row?.status).toBe("failed");
-    expect(row?.errorMessage).toBe("boom");
-    expect(row?.retryCount).toBe(1);
+    await recordAttestationSubmissionHint(attestation.id, "0xtx");
+    await expect(
+      getBlockchainAttestationByUserAndNetwork(userId, "sepolia")
+    ).resolves.toMatchObject({
+      status: "submitted",
+      submissionHash: "0xtx",
+      txHash: null,
+    });
 
     const replacement = await insertPendingPermit(userId, "0xdef");
     await db
@@ -95,43 +89,35 @@ describe("attestation queries", () => {
     ).resolves.toHaveLength(0);
   });
 
-  it("preserves the reserved hash and records the sender and nonce on retry", async () => {
+  it("expires an issued permit only after the canonical timestamp crosses its deadline", async () => {
     const userId = await createTestUser();
     const issuance = await insertPendingPermit(userId, "0xabc");
-    const firstHash = `0x${"a".repeat(64)}`;
-    const secondHash = `0x${"b".repeat(64)}`;
-    await expect(
-      db
-        .update(blockchainAttestations)
-        .set({ txHash: firstHash })
-        .where(eq(blockchainAttestations.id, issuance.id))
-        .run()
-    ).rejects.toThrow();
-    await expect(
-      updateBlockchainAttestationSubmitted(issuance.id, firstHash)
-    ).resolves.toBe(true);
-
-    await expect(
-      updateBlockchainAttestationSubmitted(issuance.id, secondHash)
-    ).resolves.toBe(false);
-    await expect(
-      updateBlockchainAttestationSubmitted(issuance.id, firstHash, db, {
-        from: "0xABC",
-        nonce: 0,
-      })
-    ).resolves.toBe(true);
+    const scope = {
+      chainId: 11_155_111,
+      networkId: "sepolia",
+      registryAddress: "0xregistry",
+    };
+    await db
+      .update(blockchainAttestations)
+      .set({ registryAddress: scope.registryAddress, permitDeadline: 12 })
+      .where(eq(blockchainAttestations.id, issuance.id))
+      .run();
+    await expireAttestationPermits(scope, 12n, db);
+    await expect(getOpenAttestationPermit(userId)).resolves.toMatchObject({
+      status: "pending",
+    });
+    await expireAttestationPermits(scope, 13n, db);
+    await expect(getOpenAttestationPermit(userId)).resolves.toBeNull();
     await expect(
       getBlockchainAttestationByUserAndNetwork(userId, "sepolia")
-    ).resolves.toMatchObject({
-      txHash: firstHash,
-      status: "submitted",
-      transactionSender: "0xabc",
-      transactionNonce: 0,
-      chainAttestationId: null,
+    ).resolves.toMatchObject({ status: "expired", txHash: null });
+    await reopenOrphanedPermitExpirations(scope, 12n, db);
+    await expect(getOpenAttestationPermit(userId)).resolves.toMatchObject({
+      status: "pending",
     });
   });
 
-  it("selects the confirmed issuance over newer permits for the same nonce", async () => {
+  it("selects the confirmed issuance over a newer open permit", async () => {
     const userId = await createTestUser();
     const sepolia = {
       userId,
@@ -149,9 +135,8 @@ describe("attestation queries", () => {
           chainAttestationId: "19",
           txHash: "0xconfirmed",
         },
-        { ...sepolia, status: "submitted", txHash: "0xtx" },
-        { ...sepolia, status: "pending" },
-        { ...sepolia, status: "failed" },
+        { ...sepolia, status: "submitted", submissionHash: "0xtx" },
+        { ...sepolia, status: "expired" },
         { ...sepolia, networkId: "hardhat", chainId: 31_337 },
       ])
       .returning();
@@ -160,7 +145,7 @@ describe("attestation queries", () => {
       getBlockchainAttestationByUserAndNetwork(userId, "sepolia")
     ).resolves.toMatchObject({ id: confirmed?.id });
     await expect(
-      getSubmittedBlockchainAttestation(userId, "sepolia")
+      getOpenAttestationPermit(userId, "sepolia")
     ).resolves.toMatchObject({ id: submitted?.id });
     await expect(hasConfirmedBlockchainAttestation(userId)).resolves.toBe(true);
     const current = await getCurrentBlockchainAttestations(userId);
@@ -267,20 +252,28 @@ describe("attestation queries", () => {
       .insert(walletAddresses)
       .values({ userId, address: walletAddress, chainId: 11_155_111 })
       .run();
-    expect(
-      await recordAttestationIssuance({
+    const permit = {
+      id: crypto.randomUUID(),
+      userId,
+      networkId: "sepolia",
+      walletAddress,
+      chainId: 11_155_111,
+      verificationId,
+      registryAddress: "0x0000000000000000000000000000000000000001",
+      commitment: "issued",
+      nonce: 0n,
+      deadline: 1_800_000_000,
+      calldataDigest: "calldata",
+    };
+    await expect(recordAttestationIssuance(permit)).resolves.toBe(true);
+    await expect(
+      recordAttestationIssuance({
+        ...permit,
         id: crypto.randomUUID(),
-        userId,
-        networkId: "sepolia",
-        walletAddress,
-        chainId: 11_155_111,
-        verificationId,
-        registryAddress: "0x0000000000000000000000000000000000000001",
-        commitment: "issued",
-        nonce: 0n,
-        deadline: 1_800_000_000,
+        networkId: "hardhat",
+        chainId: 31_337,
       })
-    ).toBe(true);
+    ).resolves.toBe(false);
     await upsertAttestationEvidence({
       userId,
       verificationId,
@@ -303,7 +296,7 @@ describe("attestation queries", () => {
       .where(eq(blockchainAttestations.id, attestation.id))
       .run();
 
-    await updateBlockchainAttestationSubmitted(attestation.id, "0xtx");
+    await recordAttestationSubmissionHint(attestation.id, "0xtx");
 
     const row = await getBlockchainAttestationByUserAndNetwork(
       userId,

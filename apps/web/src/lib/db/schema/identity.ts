@@ -310,6 +310,7 @@ export const identityValiditySourceCursors = sqliteTable(
     cursor: text("cursor"),
     lastSeenBlockNumber: integer("last_seen_block_number"),
     lastSeenBlockHash: text("last_seen_block_hash"),
+    firstScannedBlock: integer("first_scanned_block"),
     createdAt: text("created_at").notNull().default(isoTimestampNow),
     updatedAt: text("updated_at")
       .notNull()
@@ -595,6 +596,7 @@ export const attestationEvidence = sqliteTable(
     policyHash: text("policy_hash"),
     proofSetHash: text("proof_set_hash"),
     consentReceipt: text("consent_receipt"),
+    consentIssuanceId: text("consent_issuance_id"),
     consentScope: text("consent_scope"),
     consentedAt: text("consented_at"),
     consentRpId: text("consent_rp_id"),
@@ -618,7 +620,7 @@ export type AttestationStatus =
   | "pending"
   | "submitted"
   | "confirmed"
-  | "failed"
+  | "expired"
   | "revoked"
   | "revocation_pending";
 
@@ -647,14 +649,14 @@ export const blockchainAttestations = sqliteTable(
     chainId: integer("chain_id").notNull(),
     registryAddress: text("registry_address"),
     reconciliationReason: text("reconciliation_reason", {
-      enum: ["registry_unavailable", "receipt_unmatched"],
+      enum: ["registry_unavailable"],
     }),
     status: text("status", {
       enum: [
         "pending",
         "submitted",
         "confirmed",
-        "failed",
+        "expired",
         "revoked",
         "revocation_pending",
       ],
@@ -664,9 +666,9 @@ export const blockchainAttestations = sqliteTable(
     permitNonce: text("permit_nonce"),
     permitDeadline: integer("permit_deadline"),
     chainAttestationId: text("chain_attestation_id"),
-    submittedAt: text("submitted_at"),
-    transactionSender: text("transaction_sender"),
-    transactionNonce: integer("transaction_nonce"),
+    submissionHash: text("submission_hash"),
+    calldataDigest: text("calldata_digest"),
+    confirmingBlockHash: text("confirming_block_hash"),
     txHash: text("tx_hash"),
     blockNumber: integer("block_number"),
     createdAt: text("created_at").notNull().default(isoTimestampNow),
@@ -676,16 +678,12 @@ export const blockchainAttestations = sqliteTable(
       .$onUpdate(() => isoTimestampNow),
     confirmedAt: text("confirmed_at"),
     revokedAt: text("revoked_at"),
-    errorMessage: text("error_message"),
-    retryCount: integer("retry_count").notNull().default(0),
   },
   (table) => [
     check(
       "attestation_receipt_binding",
-      sql`(${table.chainAttestationId} is null or ${table.txHash} is not null)
-        and (${table.status} != 'confirmed' or ${table.chainAttestationId} is not null)
-        and (${table.status} != 'submitted' or ${table.txHash} is not null)
-        and (${table.status} != 'pending' or ${table.txHash} is null)`
+      sql`(${table.chainAttestationId} is null) = (${table.txHash} is null)
+        and (${table.status} != 'confirmed' or ${table.chainAttestationId} is not null)`
     ),
     index("idx_attestations_user_status").on(table.userId, table.status),
     index("idx_attestations_user_issuance").on(table.userId, table.id),
@@ -718,44 +716,6 @@ export const blockchainAttestations = sqliteTable(
     ),
   ]
 );
-
-export const attestationReconciliationResolutions = sqliteTable(
-  "attestation_reconciliation_resolutions",
-  {
-    issuanceId: text("issuance_id")
-      .notNull()
-      .references(() => blockchainAttestations.id, { onDelete: "cascade" }),
-    kind: text("kind", {
-      enum: ["receipt", "transaction_replacement"],
-    }).notNull(),
-    actorId: text("actor_id"),
-    evidenceReference: text("evidence_reference").notNull(),
-    verificationId: text("verification_id").notNull(),
-    txHash: text("tx_hash").notNull(),
-    replacedTxHash: text("replaced_tx_hash"),
-    commitment: text("commitment").notNull(),
-    chainAttestationId: text("chain_attestation_id").notNull(),
-    resolvedAt: text("resolved_at").notNull().default(isoTimestampNow),
-  },
-  (table) => [
-    uniqueIndex("idx_attestation_resolution_issuance_kind").on(
-      table.issuanceId,
-      table.kind
-    ),
-  ]
-);
-
-export const heldChainRevocations = sqliteTable("held_chain_revocations", {
-  id: text("id").primaryKey(),
-  networkId: text("network_id").notNull(),
-  chainId: integer("chain_id").notNull(),
-  registryAddress: text("registry_address").notNull(),
-  walletAddress: text("wallet_address").notNull(),
-  chainAttestationId: text("chain_attestation_id"),
-  commitment: text("commitment"),
-  blockNumber: integer("block_number"),
-  occurredAt: text("occurred_at").notNull(),
-});
 
 export type AttestationEvidenceRecord = typeof attestationEvidence.$inferSelect;
 export type NewAttestationEvidence = typeof attestationEvidence.$inferInsert;

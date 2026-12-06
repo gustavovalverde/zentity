@@ -123,7 +123,8 @@ export async function getIdentityValiditySourceCursor(
 export async function upsertIdentityValiditySourceCursor(
   args: {
     cursor?: string | null;
-    lastSeenBlockHash?: string | null;
+    firstScannedBlock?: number | null;
+    lastSeenBlockHash?: string | null | undefined;
     lastSeenBlockNumber?: number | null;
     network: string;
     source: ValidityTransitionSource;
@@ -132,6 +133,7 @@ export async function upsertIdentityValiditySourceCursor(
 ): Promise<void> {
   const fields = {
     cursor: args.cursor ?? null,
+    firstScannedBlock: args.firstScannedBlock ?? null,
     lastSeenBlockNumber: args.lastSeenBlockNumber ?? null,
     lastSeenBlockHash: args.lastSeenBlockHash ?? null,
   };

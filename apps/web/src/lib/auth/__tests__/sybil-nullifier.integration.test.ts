@@ -434,6 +434,7 @@ describe("sybil nullifier disclosure", () => {
     const blockHash = `0x${"b".repeat(64)}`;
     registry.getBlock.mockResolvedValue({
       hash: blockHash,
+      timestamp: 1_800_000_000n,
       parentHash: `0x${"e".repeat(64)}`,
     });
     registry.getLogs.mockResolvedValueOnce([]).mockResolvedValueOnce([
