@@ -187,6 +187,9 @@ const IDENTITY_REGISTRY = "0x00000000000000000000000000000000000000aa";
 const CONSENT_RECEIPT = `0x${"4".repeat(130)}`;
 const TX_HASH = `0x${"1".repeat(64)}`;
 const PROOF_SET_HASH = `0x${"a".repeat(64)}`;
+const VERIFICATION_EXPIRES_AT = new Date(
+  Date.now() + 30 * 60_000
+).toISOString();
 
 function createValidValidationResult(consent?: {
   attributeMask?: number;
@@ -348,6 +351,8 @@ describe("attestation router", () => {
         fheKeyId: "k-1",
         policyVersion: "v1",
         attestationExpiresAt: null,
+        verificationExpiresAt: VERIFICATION_EXPIRES_AT,
+        validityStatus: "verified",
         updatedAt: null,
       },
       humanityCredentials: [],
@@ -454,6 +459,7 @@ describe("attestation router", () => {
         userAddress: WALLET_A,
         proofSetHash,
         policyVersion: 1,
+        verificationExpiresAt: VERIFICATION_EXPIRES_AT,
         identityData: { complianceLevel: 2, isBlacklisted: false },
       })
     );
@@ -470,6 +476,78 @@ describe("attestation router", () => {
       policyVersion: expect.any(String),
       policyHash: expect.any(String),
     });
+  });
+
+  it.each([
+    ["expired", "verified", -1],
+    ["too close to expiry", "verified", 60_000],
+    ["marked stale", "stale", 30 * 60_000],
+  ])(
+    "rejects %s evidence before signing",
+    async (_label, validityStatus, expiryOffset) => {
+      const provider = createProviderMock();
+      mockCreateProvider.mockReturnValue(provider);
+      const model = await mockGetVerificationReadModel();
+      mockGetVerificationReadModel.mockResolvedValue({
+        ...model,
+        bundle: {
+          ...model.bundle,
+          validityStatus,
+          verificationExpiresAt: new Date(
+            Date.now() + expiryOffset
+          ).toISOString(),
+        },
+      });
+      const caller = await createCaller(authedSession);
+      await expect(
+        caller.createPermit({
+          networkId: "confidential_sepolia",
+          walletAddress: WALLET_A,
+        })
+      ).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
+      expect(provider.signPermit).not.toHaveBeenCalled();
+    }
+  );
+
+  it("derives the deadline from the verification date for legacy bundles", async () => {
+    const provider = createProviderMock();
+    mockCreateProvider.mockReturnValue(provider);
+    const model = await mockGetVerificationReadModel();
+    const verifiedAt = new Date(Date.now() - 60_000).toISOString();
+    mockGetVerificationReadModel.mockResolvedValue({
+      ...model,
+      verifiedAt,
+      bundle: { ...model.bundle, verificationExpiresAt: null },
+    });
+    const caller = await createCaller(authedSession);
+    await caller.createPermit({
+      networkId: "confidential_sepolia",
+      walletAddress: WALLET_A,
+    });
+    expect(provider.signPermit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        verificationExpiresAt: new Date(
+          Date.parse(verifiedAt) + 365 * 86_400_000
+        ).toISOString(),
+      })
+    );
+  });
+
+  it("preserves the evidence-expiry error if the window closes during issuance", async () => {
+    const provider = createProviderMock();
+    const { AttestationEvidenceExpiryError } = await import(
+      "@/lib/blockchain/attestation/permit-deadline"
+    );
+    provider.signPermit.mockRejectedValue(new AttestationEvidenceExpiryError());
+    mockCreateProvider.mockReturnValue(provider);
+    const caller = await createCaller(authedSession);
+    await expect(
+      caller.createPermit({
+        networkId: "confidential_sepolia",
+        walletAddress: WALLET_A,
+      })
+    ).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
+    expect(mockRecordAttestationIssuance).not.toHaveBeenCalled();
   });
 
   it.each([

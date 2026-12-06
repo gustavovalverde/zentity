@@ -49,6 +49,10 @@ import {
   isNetworkAvailable,
   type NetworkConfig,
 } from "../networks";
+import {
+  AttestationEvidenceExpiryError,
+  getAttestationPermitDeadline,
+} from "./permit-deadline";
 import { toContractSignature } from "./signature";
 
 // ---------------------------------------------------------------------------
@@ -60,6 +64,7 @@ interface PermitInput {
   policyVersion: number;
   proofSetHash: `0x${string}`;
   userAddress: string;
+  verificationExpiresAt: string;
 }
 
 export interface PermitResult {
@@ -262,6 +267,10 @@ export class AttestationProvider implements IAttestationProvider {
   }
 
   async signPermit(params: PermitInput): Promise<PermitResult> {
+    if (!getAttestationPermitDeadline(params.verificationExpiresAt)) {
+      throw new AttestationEvidenceExpiryError();
+    }
+
     const client = this.getWalletClient();
     const contractAddress = this.getContractAddress();
     const user = params.userAddress as `0x${string}`;
@@ -280,7 +289,13 @@ export class AttestationProvider implements IAttestationProvider {
       }),
       client.getBlock({ blockTag: "latest" }),
     ]);
-    const deadline = block.timestamp + 3600n;
+    const deadline = getAttestationPermitDeadline(
+      params.verificationExpiresAt,
+      block.timestamp
+    );
+    if (!deadline) {
+      throw new AttestationEvidenceExpiryError();
+    }
     const message = getAttestPermitMessage({
       user,
       encryptedAttributes,

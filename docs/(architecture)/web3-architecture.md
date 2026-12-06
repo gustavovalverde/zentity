@@ -403,6 +403,8 @@ The connected wallet must be linked to the account. Sign-In with Ethereum sign-u
 
 The registrar stores the account-scoped commitment on the issuance row. Confirmation, including recovery of a previously mined attestation and chain event ingestion, requires a current wallet link and the matching on-chain commitment. A submission with no receipt becomes retryable after 15 minutes. A registry read error leaves it pending for another check. Each account can start up to five registrar encryptions per minute per app instance.
 
+A permit expires at the earlier of the verification deadline and one hour after the latest block timestamp. The registrar requires at least five minutes to submit, so re-verify your identity if the evidence has expired or is about to expire.
+
 The permit and the consent receipt use EIP-712 domain version `3`. Consent covers both attributes with mask `0x0C`. Attribute grants support compliance checks (`0`), transfer gating (`1`), and audits (`2`). For Sepolia, deploy the version 3 registry and its matching compliance contracts. Set `CONFIDENTIAL_CHAIN_IDENTITY_REGISTRY`, `CONFIDENTIAL_CHAIN_COMPLIANCE_RULES`, and `CONFIDENTIAL_CHAIN_COMPLIANT_ERC20` to those addresses.
 
 ### Revocation Flow

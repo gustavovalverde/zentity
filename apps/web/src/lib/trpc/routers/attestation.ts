@@ -16,6 +16,10 @@ import {
   getSessionWalletAddress,
 } from "@/lib/auth/auth-context";
 import {
+  AttestationEvidenceExpiryError,
+  getAttestationPermitDeadline,
+} from "@/lib/blockchain/attestation/permit-deadline";
+import {
   ON_CHAIN_POLICY_VERSION,
   POLICY_VERSION,
 } from "@/lib/blockchain/attestation/policy";
@@ -43,6 +47,7 @@ import {
 import { isWalletLinkedToUser } from "@/lib/db/queries/auth";
 import { getIdentityBundleByUserId } from "@/lib/db/queries/identity";
 import { createRateLimiter } from "@/lib/http/rate-limit";
+import { computeFreshnessDeadline } from "@/lib/identity/validity/freshness";
 import { recordChainAttestationConfirmed } from "@/lib/identity/validity/transition";
 import { complianceOnchainTier } from "@/lib/identity/verification/compliance";
 import { getVerificationReadModel } from "@/lib/identity/verification/read-model";
@@ -54,6 +59,16 @@ const attestationEncryptionLimiter = createRateLimiter({
   windowMs: 60_000,
   max: 5,
 });
+
+function expiredEvidence(
+  cause = new AttestationEvidenceExpiryError()
+): TRPCError {
+  return new TRPCError({
+    code: "PRECONDITION_FAILED",
+    message: cause.message,
+    cause,
+  });
+}
 
 export const attestationRouter = router({
   walletStatus: protectedProcedure
@@ -244,6 +259,20 @@ export const attestationRouter = router({
         });
       }
 
+      const legacyVerifiedAt = model.verifiedAt;
+      const verificationExpiresAt =
+        model.bundle.verificationExpiresAt ??
+        (legacyVerifiedAt && Number.isFinite(Date.parse(legacyVerifiedAt))
+          ? computeFreshnessDeadline(legacyVerifiedAt)
+          : null);
+      if (
+        model.bundle.validityStatus !== "verified" ||
+        !verificationExpiresAt ||
+        !getAttestationPermitDeadline(verificationExpiresAt)
+      ) {
+        throw expiredEvidence();
+      }
+
       const { limited } = attestationEncryptionLimiter.check(ctx.userId);
       if (limited) {
         throw new TRPCError({
@@ -264,15 +293,23 @@ export const attestationRouter = router({
       );
 
       // Sign EIP-712 permit
-      const permitResult = await provider.signPermit({
-        userAddress: input.walletAddress,
-        identityData: {
-          complianceLevel: complianceOnchainTier(model.compliance),
-          isBlacklisted,
-        },
-        policyVersion: ON_CHAIN_POLICY_VERSION,
-        proofSetHash,
-      });
+      const permitResult = await provider
+        .signPermit({
+          userAddress: input.walletAddress,
+          identityData: {
+            complianceLevel: complianceOnchainTier(model.compliance),
+            isBlacklisted,
+          },
+          policyVersion: ON_CHAIN_POLICY_VERSION,
+          proofSetHash,
+          verificationExpiresAt,
+        })
+        .catch((error: unknown) => {
+          if (error instanceof AttestationEvidenceExpiryError) {
+            throw expiredEvidence(error);
+          }
+          throw error;
+        });
 
       const attestation =
         existing ??
