@@ -9,6 +9,11 @@ import { createAuthenticationContext } from "@/lib/auth/auth-context";
 import { parseStoredStringArray } from "@/lib/db/adapter-compat";
 import { db } from "@/lib/db/connection";
 import {
+  createVerification,
+  upsertIdentityBundle,
+} from "@/lib/db/queries/identity";
+import { insertSignedClaim } from "@/lib/db/queries/privacy";
+import {
   accounts,
   authenticationContexts,
   passkeys,
@@ -45,6 +50,7 @@ import {
   pairwiseSubjects,
 } from "@/lib/db/schema/oauth-provider";
 import {
+  oidc4vciDeferredLeases,
   oidc4vciIssuedCredentials,
   oidc4vciOffers,
 } from "@/lib/db/schema/oidc-credentials";
@@ -60,6 +66,42 @@ import {
   zkChallenges,
 } from "@/lib/db/schema/privacy";
 import { revokedTokens } from "@/lib/db/schema/revoked-tokens";
+import { materializeVerificationChecks } from "@/lib/identity/verification/materialize";
+
+export async function seedTestChipEvidence(
+  userId: string,
+  expiresAt = new Date(Date.now() + 2 * 24 * 60 * 60 * 1000).toISOString()
+) {
+  const verifiedAt = new Date().toISOString();
+  const verificationId = crypto.randomUUID();
+  await createVerification({
+    id: verificationId,
+    userId,
+    method: "nfc_chip",
+    status: "verified",
+    chipNullifier: "test-wallet-chip",
+    nationalityCommitment: "test-wallet-nationality",
+    verifiedAt,
+  });
+  await insertSignedClaim({
+    id: crypto.randomUUID(),
+    userId,
+    verificationId,
+    claimType: "chip_verification",
+    claimPayload: "{}",
+    signature: "test-signature",
+    issuedAt: verifiedAt,
+  });
+  await upsertIdentityBundle({
+    userId,
+    effectiveVerificationId: verificationId,
+    fheKeyId: "test-key",
+    validityStatus: "verified",
+    verificationExpiresAt: expiresAt,
+  });
+  await materializeVerificationChecks(userId, verificationId);
+  return { expiresAt, verificationId };
+}
 
 interface CreateUserInput {
   createdAt?: Date;
@@ -93,6 +135,7 @@ export async function resetDatabase(): Promise<void> {
     await tx.delete(identityValiditySourceCursors).run();
     await tx.delete(identityVerifications).run();
     await tx.delete(identityBundles).run();
+    await tx.delete(oidc4vciDeferredLeases).run();
     await tx.delete(oidc4vciIssuedCredentials).run();
     await tx.delete(oidc4vciOffers).run();
     await tx.delete(zkChallenges).run();

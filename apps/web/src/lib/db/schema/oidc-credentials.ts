@@ -38,6 +38,26 @@ export const oidc4vciOffers = sqliteTable(
   ]
 );
 
+export const oidc4vciDeferredLeases = sqliteTable(
+  "oidc4vci_deferred_lease",
+  {
+    id: text("id").primaryKey().default(defaultId),
+    verificationId: text("verification_id").notNull(),
+    owner: text("owner").notNull(),
+    takeoverAt: integer("takeover_at", { mode: "timestamp_ms" }).notNull(),
+    expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => [
+    uniqueIndex("oidc4vci_deferred_lease_verification_id_unique").on(
+      table.verificationId
+    ),
+    index("oidc4vci_deferred_lease_expires_at_idx").on(table.expiresAt),
+  ]
+);
+
+// The issuer reserves this status and promotes it to valid after signing.
+export const OIDC4VCI_PROVISIONAL_STATUS = -1;
+
 export const oidc4vciIssuedCredentials = sqliteTable(
   "oidc4vci_issued_credential",
   {

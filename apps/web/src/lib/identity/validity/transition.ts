@@ -7,7 +7,7 @@ import type {
   ValidityTransitionSource,
 } from "@/lib/db/schema/identity";
 
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 
 import { type DbExecutor, db } from "@/lib/db/connection";
 import { revokeUnsupportedHumanityCredentialStatuses } from "@/lib/db/queries/humanity";
@@ -16,7 +16,10 @@ import {
   getIdentityValiditySnapshot,
   upsertIdentityValiditySnapshot,
 } from "@/lib/db/queries/identity-validity";
-import { oidc4vciIssuedCredentials } from "@/lib/db/schema/oidc-credentials";
+import {
+  OIDC4VCI_PROVISIONAL_STATUS,
+  oidc4vciIssuedCredentials,
+} from "@/lib/db/schema/oidc-credentials";
 import { logError } from "@/lib/logging/error-logger";
 
 import {
@@ -138,14 +141,17 @@ async function writeValidityTransition(
   const invalidatesIssuedCredentials =
     args.eventKind === "superseded" ||
     (args.eventKind === "stale" && validityStatus === "stale");
-  if (event && invalidatesIssuedCredentials) {
+  if (event && (invalidatesIssuedCredentials || args.eventKind === "revoked")) {
+    const statuses = invalidatesIssuedCredentials
+      ? [OIDC4VCI_PROVISIONAL_STATUS, 0]
+      : [OIDC4VCI_PROVISIONAL_STATUS];
     await executor
       .update(oidc4vciIssuedCredentials)
       .set({ status: 1, revokedAt: new Date(event.createdAt) })
       .where(
         and(
           eq(oidc4vciIssuedCredentials.userId, args.userId),
-          eq(oidc4vciIssuedCredentials.status, 0)
+          inArray(oidc4vciIssuedCredentials.status, statuses)
         )
       )
       .run();

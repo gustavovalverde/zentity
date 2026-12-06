@@ -1,9 +1,6 @@
 import type { CibaNotification } from "@better-auth/ciba";
 import type { AuthContext, GenericEndpointContext } from "@better-auth/core";
-import type {
-  Oidc4vciOptions,
-  ResolveClaimsInput,
-} from "@better-auth/oidc4vci";
+import type { Oidc4vciOptions } from "@better-auth/oidc4vci";
 import type { LoginMethod } from "@zentity/sdk/protocol";
 
 import { CIBA_GRANT_TYPE, ciba } from "@better-auth/ciba";
@@ -29,8 +26,7 @@ import {
   type OAuthClaimExtensionInput,
   oauthProvider,
 } from "@better-auth/oauth-provider";
-// biome-ignore lint/performance/noNamespaceImport: The vendored release lacks the issuance context export.
-import * as oidc4vciPlugin from "@better-auth/oidc4vci";
+import { credentialIssuanceContext, oidc4vci } from "@better-auth/oidc4vci";
 import { oidc4vp } from "@better-auth/oidc4vp";
 import { passkey } from "@better-auth/passkey";
 import { setGlobalConfig as setOpenid4vcConfig } from "@openid4vc/utils";
@@ -97,12 +93,7 @@ import {
   setPendingCibaToken,
 } from "@/lib/auth/oidc/ciba";
 import { clientMetadataExtension } from "@/lib/auth/oidc/client-metadata";
-import {
-  checkCredentialResponse,
-  getCredentialExpiryCap,
-  readCredentialDatabaseClock,
-  recordCredentialExpiryCap,
-} from "@/lib/auth/oidc/credential-expiry";
+import { readCredentialDatabaseClock } from "@/lib/auth/oidc/credential-expiry";
 import {
   buildProofClaims,
   computeConsentHmac,
@@ -200,10 +191,6 @@ import {
 import { resolveSybilNullifier } from "@/lib/auth/oidc/sybil";
 import { tokenExchangePlugin } from "@/lib/auth/oidc/token-exchange";
 import { recordRevokedAccessToken } from "@/lib/auth/oidc/token-revocation";
-import {
-  bindVendoredCredentialStatus,
-  resolveVendoredCredentialClaims,
-} from "@/lib/auth/oidc/vendored-credential-issuance";
 import { BUILT_IN_WALLET_CLIENT_ID } from "@/lib/auth/oidc/wallet-dcr";
 import {
   discoveryMetadataExtension,
@@ -256,6 +243,7 @@ import {
   oauthResources,
 } from "@/lib/db/schema/oauth-provider";
 import {
+  oidc4vciDeferredLeases,
   oidc4vciIssuedCredentials,
   oidc4vciOffers,
 } from "@/lib/db/schema/oidc-credentials";
@@ -295,6 +283,7 @@ const betterAuthSchema = {
   invitation: invitations,
   jwks,
   oidc4vciOffer: oidc4vciOffers,
+  oidc4vciDeferredLease: oidc4vciDeferredLeases,
   oidc4vciIssuedCredential: oidc4vciIssuedCredentials,
   haipVpSession: haipVpSessions,
   cibaRequest: cibaRequests,
@@ -546,43 +535,6 @@ const oidc4vciCredentialConfigurations: Oidc4vciOptions["credentialConfiguration
         ]
       : []),
   ];
-
-// The symbol attests that the installed plugin strips the context before
-// signing and revalidates it after allocating a status entry.
-const credentialIssuanceContext: unknown = Reflect.get(
-  oidc4vciPlugin,
-  "credentialIssuanceContext"
-);
-const authAdapter = drizzleAdapter(db, {
-  provider: "sqlite",
-  schema: betterAuthSchema,
-});
-const oidc4vciEvidenceOptions =
-  typeof credentialIssuanceContext === "symbol"
-    ? {
-        resolveClaims: async ({
-          user,
-          requestedClaims,
-        }: ResolveClaimsInput) => {
-          const { claims, issuanceContext } =
-            await resolveCredentialClaimEvidence(user.id, requestedClaims);
-          return { ...claims, [credentialIssuanceContext]: issuanceContext };
-        },
-        resolveCredentialExpiry: async (
-          input: Parameters<typeof resolveCredentialExpiry>[0]
-        ) => {
-          const expiry = await resolveCredentialExpiry(input);
-          if (expiry.getTime() !== 0) {
-            await recordCredentialExpiryCap(expiry.getTime() / 1000, input);
-          }
-          return expiry;
-        },
-        resolvePublishedJwks: getPublishedJwks,
-      }
-    : {
-        resolveClaims: resolveVendoredCredentialClaims,
-        resolveCredentialExpiryCap: getCredentialExpiryCap,
-      };
 
 const oidc4vciDeferredIssuance = isOidcE2e
   ? {
@@ -2111,11 +2063,10 @@ const cibaAuthorizationDetailsTypes = Object.fromEntries(
 );
 
 export const auth = betterAuth({
-  database:
-    typeof credentialIssuanceContext === "symbol"
-      ? authAdapter
-      : (options: Parameters<typeof authAdapter>[0]) =>
-          bindVendoredCredentialStatus(authAdapter(options)),
+  database: drizzleAdapter(db, {
+    provider: "sqlite",
+    schema: betterAuthSchema,
+  }),
   secret: env.BETTER_AUTH_SECRET,
   baseURL: authIssuer,
   trustedOrigins: getTrustedOrigins(),
@@ -2440,15 +2391,6 @@ export const auth = betterAuth({
       }
       if (ctx.path === "/oauth2/create-client") {
         await afterCreateClientMakePairwise(ctx);
-      }
-      if (
-        ctx.path === "/oidc4vci/credential" ||
-        ctx.path === "/oidc4vci/credential/deferred"
-      ) {
-        await checkCredentialResponse(
-          ctx.context.returned,
-          ctx.context.adapter
-        );
       }
       return;
     }),
@@ -2790,7 +2732,7 @@ export const auth = betterAuth({
     cimd(cimdOptions),
     exactDisclosureClaimsPlugin(),
     verifiedClaimsPlugin(),
-    oidc4vciPlugin.oidc4vci({
+    oidc4vci({
       defaultWalletClientId: BUILT_IN_WALLET_CLIENT_ID,
       credentialIssuer: authIssuer,
       issuerBaseURL: authIssuer,
@@ -2813,7 +2755,13 @@ export const auth = betterAuth({
         : {}),
       statusList: { ttlSeconds: 300 },
       credentialClock: readCredentialDatabaseClock,
-      ...oidc4vciEvidenceOptions,
+      resolveClaims: async ({ user, requestedClaims }) => {
+        const { claims, issuanceContext } =
+          await resolveCredentialClaimEvidence(user.id, requestedClaims);
+        return { ...claims, [credentialIssuanceContext]: issuanceContext };
+      },
+      resolveCredentialExpiry,
+      resolvePublishedJwks: getPublishedJwks,
       ...(oidc4vciDeferredIssuance
         ? { deferredIssuance: oidc4vciDeferredIssuance }
         : {}),

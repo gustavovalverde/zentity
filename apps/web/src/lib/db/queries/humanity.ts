@@ -5,6 +5,7 @@ import {
   eq,
   exists,
   gt,
+  inArray,
   isNotNull,
   isNull,
   lte,
@@ -26,7 +27,10 @@ import {
   identityBundles,
   identityVerifications,
 } from "../schema/identity";
-import { oidc4vciIssuedCredentials } from "../schema/oidc-credentials";
+import {
+  OIDC4VCI_PROVISIONAL_STATUS,
+  oidc4vciIssuedCredentials,
+} from "../schema/oidc-credentials";
 import { identityVerificationExpiry } from "./identity-validity";
 
 // ─── Errors ──────────────────────────────────────────────────────────
@@ -294,7 +298,7 @@ export async function revokeUnsupportedHumanityCredentialStatuses(
     .set({ status: 1, revokedAt: new Date(now) })
     .where(
       and(
-        eq(credential.status, 0),
+        inArray(credential.status, [OIDC4VCI_PROVISIONAL_STATUS, 0]),
         userId === undefined ? undefined : eq(credential.userId, userId),
         or(
           and(
@@ -302,6 +306,7 @@ export async function revokeUnsupportedHumanityCredentialStatuses(
             or(notExists(activeEvidence), identityRevoked)
           ),
           and(
+            eq(credential.status, 0),
             isNull(credential.humanityEvidenceId),
             isNull(credential.humanityIndependent),
             exists(lostEvidence)
@@ -323,7 +328,7 @@ export interface CredentialDocumentEvidence {
 }
 
 export async function bindCredentialEvidence(args: {
-  documentEvidence: CredentialDocumentEvidence | null;
+  documentEvidence: CredentialDocumentEvidence;
   humanityEvidence: CredentialHumanityEvidence | null;
   statusListId: string;
   statusListIndex: number;
@@ -352,27 +357,25 @@ export async function bindCredentialEvidence(args: {
           activeHumanityCredentialsFilter(userId, isoTimestampNow)
         )
       );
-  const currentDocument =
-    documentEvidence &&
-    db
-      .select({ userId: identityBundles.userId })
-      .from(identityBundles)
-      .innerJoin(
-        identityVerifications,
-        eq(identityVerifications.id, identityBundles.effectiveVerificationId)
+  const currentDocument = db
+    .select({ userId: identityBundles.userId })
+    .from(identityBundles)
+    .innerJoin(
+      identityVerifications,
+      eq(identityVerifications.id, identityBundles.effectiveVerificationId)
+    )
+    .where(
+      and(
+        eq(identityBundles.userId, userId),
+        eq(
+          identityBundles.effectiveVerificationId,
+          documentEvidence.verificationId
+        ),
+        eq(identityBundles.validityStatus, "verified"),
+        eq(identityVerificationExpiry, documentEvidence.expiresAt),
+        gt(identityVerificationExpiry, isoTimestampNow)
       )
-      .where(
-        and(
-          eq(identityBundles.userId, userId),
-          eq(
-            identityBundles.effectiveVerificationId,
-            documentEvidence.verificationId
-          ),
-          eq(identityBundles.validityStatus, "verified"),
-          eq(identityVerificationExpiry, documentEvidence.expiresAt),
-          gt(identityVerificationExpiry, isoTimestampNow)
-        )
-      );
+    );
 
   // Recheck both evidence snapshots in the write so a concurrent transition
   // either denies issuance or revokes the already-bound entry.
@@ -387,9 +390,9 @@ export async function bindCredentialEvidence(args: {
         eq(credential.userId, userId),
         eq(credential.statusListId, statusListId),
         eq(credential.statusListIndex, statusListIndex),
-        eq(credential.status, 0),
+        eq(credential.status, OIDC4VCI_PROVISIONAL_STATUS),
         currentHumanity ? exists(currentHumanity) : undefined,
-        currentDocument ? exists(currentDocument) : undefined,
+        exists(currentDocument),
         notExists(revokedIdentity(userId, db))
       )
     )

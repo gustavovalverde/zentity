@@ -1,11 +1,10 @@
+import type { oidc4vci } from "@better-auth/oidc4vci";
 import type { Session } from "@/lib/auth/auth-config";
 
 import { inflateSync } from "node:zlib";
 
-// biome-ignore lint/performance/noNamespaceImport: The vendored release lacks the issuance context export.
-import * as oidc4vciPlugin from "@better-auth/oidc4vci";
 import { makeSignature } from "better-auth/crypto";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import {
   decodeJwt,
   decodeProtectedHeader,
@@ -19,6 +18,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { POST as detachHumanity } from "@/app/api/humanity/[provider]/detach/route";
 import { env } from "@/env";
 import { auth } from "@/lib/auth/auth-config";
+import { readCredentialDatabaseClock } from "@/lib/auth/oidc/credential-expiry";
 import {
   resolveCredentialClaimEvidence,
   resolveCredentialExpiry,
@@ -40,18 +40,20 @@ import {
   revokeIdentity,
   upsertIdentityBundle,
 } from "@/lib/db/queries/identity";
-import { insertSignedClaim } from "@/lib/db/queries/privacy";
 import {
   humanityCredentials,
   identityValidityEvents,
 } from "@/lib/db/schema/identity";
 import { oauthClients } from "@/lib/db/schema/oauth-provider";
-import { oidc4vciIssuedCredentials } from "@/lib/db/schema/oidc-credentials";
+import {
+  OIDC4VCI_PROVISIONAL_STATUS,
+  oidc4vciDeferredLeases,
+  oidc4vciIssuedCredentials,
+} from "@/lib/db/schema/oidc-credentials";
 import { verificationChecks } from "@/lib/db/schema/privacy";
 import { markDueIdentitiesStale } from "@/lib/identity/validity/freshness";
 import { recordValidityTransition } from "@/lib/identity/validity/transition";
 import { VERIFICATION_CHECK_TYPES } from "@/lib/identity/verification/compliance";
-import { materializeVerificationChecks } from "@/lib/identity/verification/materialize";
 // biome-ignore lint/performance/noNamespaceImport: Spy on the claims read before the issuer allocates status.
 import * as verificationReadModel from "@/lib/identity/verification/read-model";
 import { recordProofVerification } from "@/lib/privacy/zk/verification-evidence";
@@ -61,6 +63,7 @@ import {
   createTestSession,
   createTestUser,
   resetDatabase,
+  seedTestChipEvidence,
 } from "@/test-utils/db-test-utils";
 import {
   buildDpopProof,
@@ -99,8 +102,6 @@ const PRE_AUTHORIZED_GRANT_TYPE =
 const CREDENTIAL_CONFIGURATION_ID = "identity_verification";
 const DEFERRED_CONFIGURATION_ID = "identity_verification_deferred";
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
-const supportsIssuanceContext =
-  typeof Reflect.get(oidc4vciPlugin, "credentialIssuanceContext") === "symbol";
 
 describe("OIDC4VCI wallet subjects", () => {
   let userId: string;
@@ -288,38 +289,8 @@ describe("OIDC4VCI wallet subjects", () => {
     return await ensureWalletClientExists();
   }
 
-  async function seedChipEvidence(
-    expiresAt = new Date(Date.now() + 2 * MS_PER_DAY).toISOString()
-  ) {
-    const verifiedAt = new Date().toISOString();
-    const verificationId = crypto.randomUUID();
-    await createVerification({
-      id: verificationId,
-      userId,
-      method: "nfc_chip",
-      status: "verified",
-      chipNullifier: "test-wallet-chip",
-      nationalityCommitment: "test-wallet-nationality",
-      verifiedAt,
-    });
-    await insertSignedClaim({
-      id: crypto.randomUUID(),
-      userId,
-      verificationId,
-      claimType: "chip_verification",
-      claimPayload: "{}",
-      signature: "test-signature",
-      issuedAt: verifiedAt,
-    });
-    await upsertIdentityBundle({
-      userId,
-      effectiveVerificationId: verificationId,
-      fheKeyId: "test-key",
-      validityStatus: "verified",
-      verificationExpiresAt: expiresAt,
-    });
-    await materializeVerificationChecks(userId, verificationId);
-    return { expiresAt, verificationId };
+  function seedChipEvidence(expiresAt?: string) {
+    return seedTestChipEvidence(userId, expiresAt);
   }
 
   async function seedHumanity(expiresAt: string | null = null) {
@@ -407,7 +378,21 @@ describe("OIDC4VCI wallet subjects", () => {
       await resolveCredentialClaimEvidence(userId);
     expect(claims).toMatchObject({ chip_verified: true, verified: true });
     expect(issuanceContext).toMatchObject({ verificationId });
-    const status = await seedLegacyStatus();
+    const [status] = await db
+      .insert(oidc4vciIssuedCredentials)
+      .values({
+        userId,
+        credentialConfigurationId: CREDENTIAL_CONFIGURATION_ID,
+        format: "dc+sd-jwt",
+        statusListId: "provisional",
+        statusListIndex: 0,
+        status: OIDC4VCI_PROVISIONAL_STATUS,
+      })
+      .returning();
+    expect(status).toBeDefined();
+    if (!status) {
+      throw new Error("Missing provisional status");
+    }
     const check = () =>
       resolveCredentialExpiry({
         userId,
@@ -502,9 +487,7 @@ describe("OIDC4VCI wallet subjects", () => {
     expect(await publishedStatus(issued.credentialClaims)).toBe(0);
   });
 
-  it("denies issuance when humanity is detached before vendored status allocation", {
-    skip: supportsIssuanceContext,
-  }, async () => {
+  it("denies issuance when humanity is detached before status allocation", async () => {
     await seedChipEvidence();
     await seedHumanity();
     const keyPair = await createTestDpopKeyPair();
@@ -654,21 +637,20 @@ describe("OIDC4VCI wallet subjects", () => {
       transaction_id: string;
     };
 
-    const appNow = Date.now;
-    const appClock = vi.spyOn(Date, "now").mockImplementation(() => {
-      const stack = new Error("Locate the signer's clock read").stack;
-      return stack?.includes("at signCredential ") ||
-        stack?.includes("at readCredentialClock ")
-        ? cap + 60_000
-        : appNow();
-    });
-
-    const response = await pollDeferredCredential(
-      accessToken,
-      keyPair,
-      transactionId
-    );
-    appClock.mockRestore();
+    const earliestDatabaseTime = await readCredentialDatabaseClock();
+    const latestDatabaseTime = earliestDatabaseTime + 60_000;
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(latestDatabaseTime);
+    let response: Response;
+    try {
+      response = await pollDeferredCredential(
+        accessToken,
+        keyPair,
+        transactionId
+      );
+    } finally {
+      vi.useRealTimers();
+    }
     expect(response.status).toBe(200);
     const { credentials } = (await response.json()) as {
       credentials: { credential: string }[];
@@ -677,7 +659,8 @@ describe("OIDC4VCI wallet subjects", () => {
       credentials[0]?.credential.split("~")[0] ?? ""
     );
     expect(exp).toBe(cap / 1000);
-    expect(iat).toBeLessThan(cap / 1000);
+    expect(iat).toBeGreaterThanOrEqual(Math.floor(earliestDatabaseTime / 1000));
+    expect(iat).toBeLessThan(Math.floor(latestDatabaseTime / 1000));
     const retry = await pollDeferredCredential(
       accessToken,
       keyPair,
@@ -686,6 +669,107 @@ describe("OIDC4VCI wallet subjects", () => {
     expect(retry.status).toBe(400);
     expect(await retry.json()).toMatchObject({
       error: "invalid_transaction_id",
+    });
+    expect(
+      await db.select().from(oidc4vciIssuedCredentials).all()
+    ).toMatchObject([{ status: 0 }]);
+  });
+
+  it.each([
+    "deferred poll",
+    "immediate with deferral",
+    "immediate without deferral",
+  ])("retries an elapsed-only expiry crossing during %s", async (flow) => {
+    const cap = new Date().setUTCHours(48, 0, 0, 0);
+    await seedChipEvidence(new Date(cap + MS_PER_DAY / 2).toISOString());
+    const configurationId =
+      flow === "deferred poll"
+        ? DEFERRED_CONFIGURATION_ID
+        : CREDENTIAL_CONFIGURATION_ID;
+    const keyPair = await createTestDpopKeyPair();
+    const accessToken = await walletToken(
+      await builtInWallet(),
+      keyPair,
+      undefined,
+      configurationId
+    );
+    let transactionId: string | undefined;
+    if (flow === "deferred poll") {
+      const pending = await requestCredential(
+        accessToken,
+        keyPair,
+        configurationId
+      );
+      expect(pending.status).toBe(202);
+      ({ transaction_id: transactionId } = await pending.json());
+      expect(transactionId).toEqual(expect.any(String));
+    }
+
+    const monotonicNow = performance.now.bind(performance);
+    let elapsed = 0;
+    vi.spyOn(performance, "now").mockImplementation(
+      () => monotonicNow() + elapsed
+    );
+    const safeTime = { now: new Date(cap - 60_000).toISOString() };
+    const get = db.get.bind(db);
+    const databaseClock = vi
+      .spyOn(db, "get")
+      .mockResolvedValueOnce(safeTime)
+      .mockResolvedValueOnce(safeTime)
+      .mockImplementationOnce(() => {
+        elapsed = 1100;
+        return get(sql`select ${new Date(cap - 1000).toISOString()} as now`);
+      });
+
+    const issuer = auth.options.plugins.find(
+      (plugin): plugin is ReturnType<typeof oidc4vci> =>
+        plugin.id === "oidc4vci"
+    );
+    if (!issuer) {
+      throw new Error("Missing credential issuer");
+    }
+    const configuredDeferral = issuer.options.deferredIssuance;
+    let response: Response;
+    try {
+      if (flow === "immediate without deferral") {
+        issuer.options.deferredIssuance = undefined;
+      }
+      response = transactionId
+        ? await pollDeferredCredential(accessToken, keyPair, transactionId)
+        : await requestCredential(accessToken, keyPair, configurationId);
+    } finally {
+      issuer.options.deferredIssuance = configuredDeferral;
+    }
+    expect(databaseClock).toHaveBeenCalledTimes(3);
+    expect(await db.select().from(oidc4vciIssuedCredentials).all()).toEqual([]);
+    expect(await db.select().from(oidc4vciDeferredLeases).all()).toEqual([]);
+    if (flow === "immediate without deferral") {
+      expect(response.status).toBe(503);
+      expect(response.headers.get("retry-after")).toBe("1");
+      expect(await response.json()).toMatchObject({ error: "server_error" });
+    } else {
+      expect(response.status).toBe(202);
+      const body = await response.json();
+      expect(body).toMatchObject({
+        transaction_id: expect.any(String),
+        interval: 5,
+      });
+      if (transactionId) {
+        expect(body).toMatchObject({
+          error: "issuance_pending",
+          transaction_id: transactionId,
+        });
+      }
+      transactionId = body.transaction_id;
+    }
+
+    databaseClock.mockRestore();
+    const retry = transactionId
+      ? await pollDeferredCredential(accessToken, keyPair, transactionId)
+      : await requestCredential(accessToken, keyPair, configurationId);
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toMatchObject({
+      credentials: [{ credential: expect.any(String) }],
     });
     expect(
       await db.select().from(oidc4vciIssuedCredentials).all()
@@ -905,13 +989,7 @@ describe("OIDC4VCI wallet subjects", () => {
     }
   );
 
-  it("denies issuance when the humanity evidence is revised before the expiry hook", async ({
-    skip,
-  }) => {
-    if (!supportsIssuanceContext) {
-      skip();
-      return;
-    }
+  it("denies issuance when the humanity evidence is revised before the expiry hook", async () => {
     await seedChipEvidence();
     const evidence = await seedHumanity();
     const keyPair = await createTestDpopKeyPair();
@@ -940,16 +1018,11 @@ describe("OIDC4VCI wallet subjects", () => {
     expect(await db.select().from(oidc4vciIssuedCredentials).all()).toEqual([]);
   });
 
-  it("revokes a positive humanity claim when its evidence is detached after the expiry hook", async ({
-    skip,
-  }) => {
-    if (!supportsIssuanceContext) {
-      skip();
-      return;
-    }
+  it("blocks finalization when humanity is detached after evidence binding", async () => {
     await seedChipEvidence();
     await seedHumanity();
-    const wallet = await builtInWallet();
+    const keyPair = await createTestDpopKeyPair();
+    const accessToken = await walletToken(await builtInWallet(), keyPair);
     const expiryHook = vi.mocked(resolveCredentialExpiry);
     const resolveExpiry = expiryHook.getMockImplementation();
     if (!resolveExpiry) {
@@ -963,9 +1036,12 @@ describe("OIDC4VCI wallet subjects", () => {
       return expiry;
     });
 
-    const issued = await issueToWallet(wallet);
-    expect(disclosedClaims(issued.credential).humanity_proven).toBe(true);
-    expect(await publishedStatus(issued.credentialClaims)).toBe(1);
+    const response = await requestCredential(accessToken, keyPair);
+    expect(response.status).toBe(500);
+    expect(await response.json()).toMatchObject({ error: "server_error" });
+    expect(
+      await db.select().from(oidc4vciIssuedCredentials).all()
+    ).toMatchObject([{ status: 1, revokedAt: expect.any(Date) }]);
   });
 
   it("revokes the credential status when the validity sweep finds expired humanity evidence", async () => {
@@ -1017,13 +1093,7 @@ describe("OIDC4VCI wallet subjects", () => {
     ).toMatchObject({ status: 1 });
   });
 
-  it("preserves documentary strength and revokes a verification result that relied on humanity", async ({
-    skip,
-  }) => {
-    if (!supportsIssuanceContext) {
-      skip();
-      return;
-    }
+  it("preserves documentary strength and revokes a verification result that relied on humanity", async () => {
     const { id: humanityId } = await seedHumanity();
     const verificationId = crypto.randomUUID();
     await createVerification({
@@ -1072,13 +1142,7 @@ describe("OIDC4VCI wallet subjects", () => {
     expect(await publishedStatus(verification.credentialClaims)).toBe(1);
   });
 
-  it("revokes a humanity-backed credential as part of identity revocation", async ({
-    skip,
-  }) => {
-    if (!supportsIssuanceContext) {
-      skip();
-      return;
-    }
+  it("revokes a humanity-backed credential as part of identity revocation", async () => {
     await seedChipEvidence();
     await seedHumanity();
     const legacy = await seedLegacyStatus();

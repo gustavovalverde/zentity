@@ -26,7 +26,13 @@ import {
   SignJWT,
 } from "jose";
 
+import {
+  identityBundles,
+  identityVerifications,
+} from "../../src/lib/db/schema/identity";
 import { oidc4vciIssuedCredentials } from "../../src/lib/db/schema/oidc-credentials";
+import { verificationChecks } from "../../src/lib/db/schema/privacy";
+import { VERIFICATION_CHECK_TYPES } from "../../src/lib/identity/verification/compliance";
 
 type DpopKeyPair = Awaited<ReturnType<typeof generateKeyPair>>;
 
@@ -350,6 +356,7 @@ export async function createCredentialOffer(
     credentialConfigurationId: string;
   }
 ) {
+  await seedIssuerEvidence(input.userId);
   const res = await request.post(`${AUTH_BASE_URL}/oidc4vci/credential-offer`, {
     data: {
       client_id: input.clientId,
@@ -594,6 +601,58 @@ function openE2eDatabase() {
       ? {}
       : { authToken: process.env.TURSO_AUTH_TOKEN }),
   });
+}
+
+async function seedIssuerEvidence(userId: string) {
+  const client = openE2eDatabase();
+  const db = drizzle(client);
+  try {
+    await db.transaction(async (tx) => {
+      const existing = await tx
+        .select({ verificationId: identityBundles.effectiveVerificationId })
+        .from(identityBundles)
+        .where(eq(identityBundles.userId, userId))
+        .get();
+      if (existing?.verificationId) {
+        return;
+      }
+      const verificationId = crypto.randomUUID();
+      await tx.insert(identityVerifications).values({
+        id: verificationId,
+        userId,
+        method: "nfc_chip",
+        status: "verified",
+        chipNullifier: verificationId,
+        verifiedAt: new Date().toISOString(),
+      });
+      await tx.insert(verificationChecks).values(
+        VERIFICATION_CHECK_TYPES.map((checkType) => ({
+          userId,
+          verificationId,
+          checkType,
+          passed: true,
+          source: "document_signal",
+          evidenceRef: verificationId,
+        }))
+      );
+      const snapshot = {
+        effectiveVerificationId: verificationId,
+        validityStatus: "verified",
+        verificationExpiresAt: new Date(
+          new Date().setUTCHours(48, 0, 0, 0)
+        ).toISOString(),
+      } as const;
+      await tx
+        .insert(identityBundles)
+        .values({ userId, ...snapshot })
+        .onConflictDoUpdate({
+          target: identityBundles.userId,
+          set: snapshot,
+        });
+    });
+  } finally {
+    client.close();
+  }
 }
 
 /** The issued-credential row for the status list entry the credential names. */

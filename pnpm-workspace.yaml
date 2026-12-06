@@ -19,19 +19,19 @@ audit:
 
 # Exact releases admitted before the one-day minimumReleaseAge when refreshing the lockfile.
 minimumReleaseAgeExclude:
-  - '@better-auth/ciba@1.8.0-beta.11'
-  - '@better-auth/cimd@1.8.0-beta.11'
-  - '@better-auth/core@1.8.0-beta.11'
-  - '@better-auth/drizzle-adapter@1.8.0-beta.11'
-  - '@better-auth/kysely-adapter@1.8.0-beta.11'
-  - '@better-auth/mcp@1.8.0-beta.11'
-  - '@better-auth/memory-adapter@1.8.0-beta.11'
-  - '@better-auth/mongo-adapter@1.8.0-beta.11'
-  - '@better-auth/oauth-provider@1.8.0-beta.11'
-  - '@better-auth/passkey@1.8.0-beta.11'
-  - '@better-auth/prisma-adapter@1.8.0-beta.11'
-  - '@better-auth/telemetry@1.8.0-beta.11'
-  - 'better-auth@1.8.0-beta.11'
+  - '@better-auth/ciba@1.8.0-beta.12'
+  - '@better-auth/cimd@1.8.0-beta.12'
+  - '@better-auth/core@1.8.0-beta.12'
+  - '@better-auth/drizzle-adapter@1.8.0-beta.12'
+  - '@better-auth/kysely-adapter@1.8.0-beta.12'
+  - '@better-auth/mcp@1.8.0-beta.12'
+  - '@better-auth/memory-adapter@1.8.0-beta.12'
+  - '@better-auth/mongo-adapter@1.8.0-beta.12'
+  - '@better-auth/oauth-provider@1.8.0-beta.12'
+  - '@better-auth/passkey@1.8.0-beta.12'
+  - '@better-auth/prisma-adapter@1.8.0-beta.12'
+  - '@better-auth/telemetry@1.8.0-beta.12'
+  - 'better-auth@1.8.0-beta.12'
   - '@hono/node-server@2.1.9'
   - '@owf/cose@0.8.0'
   - '@owf/identity-common@0.8.0'
@@ -51,7 +51,7 @@ minimumReleaseAgeExclude:
   - '@zentity/contracts@0.9.0'
 
 overrides:
-  # Keep the fork plugins on the same core peer instance as Better Auth.
+  # The Better Auth UI still pulls in API Key with a better-call 1.4.5 peer.
   'better-call@1.4.5': 1.4.6
   # Both installer versions need the patches below to use tar 8's extraction API.
   '@tensorflow/tfjs-node@4.22.0>tar': 8.1.3
@@ -72,7 +72,5 @@ overrides:
   'uuid@<11.1.1': 11.1.1
 
 patchedDependencies:
-  # Use the database clock and evidence expiry cap in the vendored signer.
-  '@better-auth/oidc4vci': apps/web/vendor/patches/@better-auth__oidc4vci.patch
   '@mapbox/node-pre-gyp@1.0.9': apps/web/patches/@mapbox__node-pre-gyp@1.0.9.patch
   '@tensorflow/tfjs-node@4.22.0': apps/web/patches/@tensorflow__tfjs-node@4.22.0.patch

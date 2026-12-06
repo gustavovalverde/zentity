@@ -814,7 +814,7 @@ For immediate and deferred issuance, the issuer caps the normal one-year `exp` a
 
 Credentials issued before dependency tracking have an unknown humanity dependency. When the user's proof of humanity is detached or expires, the issuer revokes these status entries if they were allocated between attachment and loss of that proof, inclusive. Identity revocation also revokes unknown entries in the same transaction when it removes the user's humanity evidence. Wallets can request a new credential if the user still meets the issuance requirements.
 
-**Deferred issuance**: When verification is pending, the issuer answers 202 with a `transaction_id` and a polling `interval`. The wallet polls `POST /api/auth/oidc4vci/credential/deferred` until ready.
+**Deferred issuance**: When deferral is configured, the issuer can answer 202 with a `transaction_id` and a polling `interval`. The wallet polls `POST /api/auth/oidc4vci/credential/deferred` using that interval. If elapsed time makes the issuer unable to confirm freshness from its latest database clock reading, a deferred poll answers 202 `issuance_pending` with the same transaction ID. An immediate request can become deferred or, when deferral is unavailable, answer 503 with `Retry-After`.
 
 Credentials contain only derived claims (e.g., `verified`, `verification_level`, `age_verified`), never raw PII.
 

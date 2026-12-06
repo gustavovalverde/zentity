@@ -36,6 +36,7 @@ import {
   createTestSession,
   createTestUser,
   resetDatabase,
+  seedTestChipEvidence,
   TEST_CIBA_CLIENT_SECRET,
   testCibaClientCredentials,
 } from "@/test-utils/db-test-utils";
@@ -778,6 +779,7 @@ describe("server-provided DPoP nonces", () => {
     });
 
     it("asks for a nonce at the credential endpoint", async () => {
+      await seedTestChipEvidence(userId);
       const keyPair = await createTestDpopKeyPair();
       const tokenResponse = await tokenSender(
         keyPair,
