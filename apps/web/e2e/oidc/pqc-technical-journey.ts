@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { resolve } from "node:path";
 
 import { decodeStatusListJwt, zStatusClaim } from "@owf/token-status-list";
 import { type APIRequestContext, expect, test } from "@playwright/test";
@@ -14,6 +15,7 @@ import {
 import { calculateJwkThumbprint, decodeProtectedHeader } from "jose";
 import { createProxyServer } from "next/experimental/testmode/proxy.js";
 
+import { resolveJourneyEnvironment } from "../automation/journey-env";
 import { ensureOpaquePasswordRegistration } from "../helpers/opaque-account";
 import {
   createKbJwt,
@@ -272,14 +274,11 @@ test.use({
 });
 for (const config of journeyCases) {
   test(`${config.name} OAuth and credential journey`, async ({ request }) => {
-    if (
-      process.env.E2E_OIDC_ONLY !== "true" ||
-      process.env.E2E_EXTERNAL_WEB_SERVER === "true"
-    ) {
-      throw new Error("Run pnpm test:e2e:journey with the managed OIDC server");
-    }
+    resolveJourneyEnvironment(
+      process.env,
+      resolve(import.meta.dirname, "..", "..")
+    );
     test.setTimeout(180_000);
-    expect(process.env.E2E_TURSO_DATABASE_URL?.startsWith("file:")).toBe(true);
     let state: StoredFirstPartyAuthState | undefined;
     const client = createFirstPartyAuth({
       issuerUrl: oidcConfig.baseUrl,

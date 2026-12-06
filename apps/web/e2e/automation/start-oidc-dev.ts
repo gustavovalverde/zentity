@@ -3,12 +3,22 @@ import path from "node:path";
 import { urlToHttpOptions } from "node:url";
 
 import { bootstrapDevServer } from "./dev-server";
+import { resolveJourneyEnvironment } from "./journey-env";
 
 const webRoot = process.cwd();
 const journey = process.env.E2E_OIDC_JOURNEY === "true";
+const journeyEnv = journey
+  ? resolveJourneyEnvironment(process.env, webRoot)
+  : undefined;
+if (journeyEnv) {
+  process.env.E2E_DATABASE_PATH = journeyEnv.dbPath;
+  process.env.E2E_TURSO_DATABASE_URL = journeyEnv.dbUrl;
+  process.env.TURSO_DATABASE_URL = journeyEnv.dbUrl;
+}
 const shouldResetDb =
   process.env.E2E_RESET_DB === "true" || process.env.E2E_OIDC_ONLY === "true";
-const fallbackDbPath = path.join(webRoot, "e2e", ".data", "e2e.db");
+const fallbackDbPath =
+  journeyEnv?.dbPath ?? path.join(webRoot, "e2e", ".data", "e2e.db");
 
 function resetNextArtifacts() {
   const nextDir = path.join(webRoot, ".next");

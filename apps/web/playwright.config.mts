@@ -13,8 +13,11 @@ import { join } from "node:path";
 
 import { defineConfig, devices } from "@playwright/test";
 
+import { resolveJourneyEnvironment } from "./e2e/automation/journey-env";
+
 const authFile = join(import.meta.dirname, "e2e", ".auth", "user.json");
 const isOidcOnly = process.env.E2E_OIDC_ONLY === "true";
+const isJourney = process.env.E2E_OIDC_JOURNEY === "true";
 if (process.env.E2E_RUN_WEB3 === "true") {
   process.env.E2E_IDENTITY_SEED_VARIANT ??= "verified_with_profile";
 }
@@ -28,21 +31,37 @@ const baseUrl = new URL(baseURL);
 const webPort = baseUrl.port || (baseUrl.protocol === "https:" ? "443" : "80");
 process.env.PLAYWRIGHT_TEST_BASE_URL ??= baseURL;
 
-// When using an external web server, use the dev server's database (defaults to .data/dev.db)
-// When starting our own server, use the isolated E2E database (e2e/.data/e2e.db)
-const devDbPath = join(import.meta.dirname, ".data", "dev.db");
-const e2eDbPath =
-  process.env.E2E_DATABASE_PATH ??
-  (useExternalServer
-    ? devDbPath
-    : join(import.meta.dirname, "e2e", ".data", "e2e.db"));
-const e2eDbUrl =
-  process.env.E2E_TURSO_DATABASE_URL ??
-  (e2eDbPath.startsWith("file:") ? e2eDbPath : `file:${e2eDbPath}`);
+// When running the technical journey, validate and isolate its local SQLite DB
+// before server bootstrap or global setup can touch any external/app database.
+// When using an external web server, use the dev server's database (defaults to .data/dev.db).
+// Otherwise use the isolated E2E database (e2e/.data/e2e.db).
+let e2eDbPath: string;
+let e2eDbUrl: string;
+if (isJourney) {
+  const journeyEnv = resolveJourneyEnvironment(
+    process.env,
+    import.meta.dirname
+  );
+  e2eDbPath = journeyEnv.dbPath;
+  e2eDbUrl = journeyEnv.dbUrl;
+  process.env.E2E_DATABASE_PATH = e2eDbPath;
+  process.env.E2E_TURSO_DATABASE_URL = e2eDbUrl;
+  process.env.TURSO_DATABASE_URL = e2eDbUrl;
+} else {
+  const devDbPath = join(import.meta.dirname, ".data", "dev.db");
+  e2eDbPath =
+    process.env.E2E_DATABASE_PATH ??
+    (useExternalServer
+      ? devDbPath
+      : join(import.meta.dirname, "e2e", ".data", "e2e.db"));
+  e2eDbUrl =
+    process.env.E2E_TURSO_DATABASE_URL ??
+    (e2eDbPath.startsWith("file:") ? e2eDbPath : `file:${e2eDbPath}`);
 
-process.env.E2E_DATABASE_PATH ??= e2eDbPath;
-process.env.E2E_TURSO_DATABASE_URL ??= e2eDbUrl;
-process.env.TURSO_DATABASE_URL ??= e2eDbUrl;
+  process.env.E2E_DATABASE_PATH ??= e2eDbPath;
+  process.env.E2E_TURSO_DATABASE_URL ??= e2eDbUrl;
+  process.env.TURSO_DATABASE_URL ??= e2eDbUrl;
+}
 const webServerEnv = {
   TURSO_DATABASE_URL: e2eDbUrl,
   E2E_DATABASE_PATH: e2eDbPath,
@@ -76,6 +95,7 @@ const webServerEnv = {
   ...(process.env.E2E_OIDC_ONLY
     ? { E2E_OIDC_ONLY: process.env.E2E_OIDC_ONLY }
     : {}),
+  ...(isJourney ? { E2E_OIDC_JOURNEY: "true" } : {}),
 };
 
 const chromeOptions = { ...devices["Desktop Chrome"] };
@@ -136,10 +156,9 @@ export default defineConfig({
     // OIDC protocol tests
     {
       name: "oidc",
-      testMatch:
-        process.env.E2E_OIDC_JOURNEY === "true"
-          ? /e2e\/oidc\/pqc-technical-journey\.ts$/
-          : /e2e\/oidc\/.*\.spec\.ts/,
+      testMatch: isJourney
+        ? /e2e\/oidc\/pqc-technical-journey\.ts$/
+        : /e2e\/oidc\/.*\.spec\.ts/,
       use: chromeOptions,
     },
   ],
