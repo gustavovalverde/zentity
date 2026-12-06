@@ -1,0 +1,407 @@
+diff --git a/.changeset/jwt-ml-dsa-es384.md b/.changeset/jwt-ml-dsa-es384.md
+new file mode 100644
+index 00000000000..28ab42b0a48
+--- /dev/null
++++ b/.changeset/jwt-ml-dsa-es384.md
+@@ -0,0 +1,6 @@
++---
++"better-auth": patch
++"@better-auth/oauth-provider": patch
++---
++
++The JWT plugin can now sign with ML-DSA-44, ML-DSA-65, ML-DSA-87, and ES384, and OAuth provider resources accept them as `signingAlgorithm`.
+diff --git a/.cspell/auth-terms.txt b/.cspell/auth-terms.txt
+index 6e3014d1d92..7e85847a5b1 100644
+--- a/.cspell/auth-terms.txt
++++ b/.cspell/auth-terms.txt
+@@ -42,3 +42,4 @@ jkt
+ reissuance
+ TOCTOU
+ SSOOIDC
++cnsa
+diff --git a/docs/content/docs/plugins/jwt.mdx b/docs/content/docs/plugins/jwt.mdx
+index d4b1ec44db1..ee5a12a30eb 100644
+--- a/docs/content/docs/plugins/jwt.mdx
++++ b/docs/content/docs/plugins/jwt.mdx
+@@ -455,6 +455,8 @@ jwt({
+ })
+ ```
+ 
++With an ML-DSA key, each cookie cache value is larger than one 4 KB cookie, so Better Auth splits it across several `session_data` cookies. With `ML-DSA-87` the `Cookie` request header grows to about 7.4 KB, close to the 8 KB per-header limit some proxies apply by default. The `compact` and `jwe` cookie cache strategies keep the cookie small.
++
+ ### Algorithm of the Key Pair
+ 
+ The algorithm used for the generation of the key pair. The default is **EdDSA** with the **Ed25519** curve. Below are the available options:
+@@ -472,16 +474,26 @@ jwt({
+ 
+ #### EdDSA
+ 
+-* **Default Curve**: `Ed25519`
+ * **Optional Property**: `crv`
+-  * Available options: `Ed25519`, `Ed448`
++  * Available options: `Ed25519`
+   * Default: `Ed25519`
+ 
+ #### ES256
+ 
++* ECDSA with the P-256 curve
++* No additional properties
++
++#### ES384
++
++* ECDSA with the P-384 curve
++* No additional properties
++
++#### ES512
++
++* ECDSA with the P-521 curve
+ * No additional properties
+ 
+-#### RSA256
++#### RS256
+ 
+ * **Optional Property**: `modulusLength`
+   * Expects a number
+@@ -493,15 +505,44 @@ jwt({
+   * Expects a number
+   * Default: `2048`
+ 
+-#### ECDH-ES
++#### ML-DSA-44, ML-DSA-65, ML-DSA-87
+ 
+-* **Optional Property**: `crv`
+-  * Available options: `P-256`, `P-384`, `P-521`
+-  * Default: `P-256`
++* ML-DSA post-quantum signatures (FIPS 204), published in the JWKS as `AKP` keys (RFC 9964)
++* No additional properties
+ 
+-#### ES512
++```ts title="auth.ts"
++jwt({
++  jwks: {
++    keyPairConfig: {
++      alg: "ML-DSA-65"
++    }
++  }
++})
++```
+ 
+-* No additional properties
++The three parameter sets go from smallest to strongest. Deployments that follow NSA CNSA 2.0 or the Australian ISM should use `ML-DSA-87`.
++
++ML-DSA needs a runtime whose Web Crypto API supports it:
++
++* Node.js 24.7 or later, built with OpenSSL 3.5 or later. Node.js marks these Web Crypto algorithms as Stability 1.1 (Active development), and Node.js 24 prints an `ExperimentalWarning` when one is used.
++* Bun 1.4.0 or later
++* Deno 2.8.3 or later
++* Cloudflare Workers with the `webcrypto_modern_algorithms` compatibility flag
++
++On other runtimes, creating or loading an ML-DSA key fails with the runtime's `NotSupportedError`.
++
++ML-DSA keys and signatures are larger than classical ones:
++
++| `alg`       | Public key in the JWKS | Signature | JWT from `/token` |
++| ----------- | ---------------------- | --------- | ----------------- |
++| `EdDSA`     | 0.1 KB                 | 0.1 KB    | 0.6 KB            |
++| `ML-DSA-44` | 1.8 KB                 | 3.2 KB    | 3.8 KB            |
++| `ML-DSA-65` | 2.6 KB                 | 4.4 KB    | 4.9 KB            |
++| `ML-DSA-87` | 3.5 KB                 | 6.2 KB    | 6.7 KB            |
++
++<Callout>
++  Some JWKS libraries reject the whole key set when it contains a key type they don't recognize, which also stops them from verifying tokens signed by your other keys. Before you add an ML-DSA key, check that the services verifying your tokens accept `AKP` keys.
++</Callout>
+ 
+ ### Disable private key encryption
+ 
+diff --git a/packages/better-auth/src/plugins/jwt/index.ts b/packages/better-auth/src/plugins/jwt/index.ts
+index 9680210750d..83d2e3245d8 100644
+--- a/packages/better-auth/src/plugins/jwt/index.ts
++++ b/packages/better-auth/src/plugins/jwt/index.ts
+@@ -136,7 +136,7 @@ export const jwt = <O extends JwtOptions>(options?: O) => {
+ 																kty: {
+ 																	type: "string",
+ 																	description:
+-																		"Key type (e.g., 'RSA', 'EC', 'OKP')",
++																		"Key type (e.g., 'RSA', 'EC', 'OKP', 'AKP')",
+ 																},
+ 																alg: {
+ 																	type: "string",
+@@ -180,6 +180,12 @@ export const jwt = <O extends JwtOptions>(options?: O) => {
+ 																		"Y coordinate for elliptic curve keys (base64url-encoded)",
+ 																	nullable: true,
+ 																},
++																pub: {
++																	type: "string",
++																	description:
++																		"Public key for AKP keys such as ML-DSA (base64url-encoded)",
++																	nullable: true,
++																},
+ 															},
+ 															required: ["kid", "kty", "alg"],
+ 														},
+diff --git a/packages/better-auth/src/plugins/jwt/jwt.test.ts b/packages/better-auth/src/plugins/jwt/jwt.test.ts
+index faff286e78b..2c8adc222ff 100644
+--- a/packages/better-auth/src/plugins/jwt/jwt.test.ts
++++ b/packages/better-auth/src/plugins/jwt/jwt.test.ts
+@@ -31,6 +31,11 @@ import { signJWT } from "./sign";
+ import type { JWKOptions, Jwk, JwtOptions } from "./types";
+ import { generateExportedKeyPair, toExpJWT } from "./utils";
+ 
++const mlDsaSupported = await generateKeyPair("ML-DSA-44").then(
++	() => true,
++	() => false,
++);
++
+ describe("jwt", async () => {
+ 	// Testing the default behavior
+ 	const { auth, signInWithTestUser } = await getTestInstance({
+@@ -228,6 +233,7 @@ describe("jwt", async () => {
+ 
+ 	const algorithmsToTest: {
+ 		keyPairConfig: JWKOptions;
++		skip?: boolean;
+ 		expectedOutcome: {
+ 			ec: string;
+ 			length: number;
+@@ -258,6 +264,17 @@ describe("jwt", async () => {
+ 				alg: "ES256",
+ 			},
+ 		},
++		{
++			keyPairConfig: {
++				alg: "ES384",
++			},
++			expectedOutcome: {
++				ec: "EC",
++				length: 64,
++				crv: "P-384",
++				alg: "ES384",
++			},
++		},
+ 		{
+ 			keyPairConfig: {
+ 				alg: "ES512",
+@@ -289,10 +306,50 @@ describe("jwt", async () => {
+ 				alg: "RS256",
+ 			},
+ 		},
++		/**
++		 * `pub` lengths are the base64url form of the FIPS 204 public key sizes.
++		 *
++		 * @see https://www.rfc-editor.org/rfc/rfc9964#section-5
++		 * @see https://csrc.nist.gov/pubs/fips/204/final
++		 */
++		{
++			keyPairConfig: {
++				alg: "ML-DSA-44",
++			},
++			skip: !mlDsaSupported,
++			expectedOutcome: {
++				ec: "AKP",
++				length: 1750,
++				alg: "ML-DSA-44",
++			},
++		},
++		{
++			keyPairConfig: {
++				alg: "ML-DSA-65",
++			},
++			skip: !mlDsaSupported,
++			expectedOutcome: {
++				ec: "AKP",
++				length: 2603,
++				alg: "ML-DSA-65",
++			},
++		},
++		{
++			keyPairConfig: {
++				alg: "ML-DSA-87",
++			},
++			skip: !mlDsaSupported,
++			expectedOutcome: {
++				ec: "AKP",
++				length: 3456,
++				alg: "ML-DSA-87",
++			},
++		},
+ 	];
+ 
+ 	for (const algorithm of algorithmsToTest) {
+ 		const expectedOutcome = algorithm.expectedOutcome;
++		const test = it.skipIf(algorithm.skip);
+ 		for (const disablePrivateKeyEncryption of [false, true]) {
+ 			const jwtOptions: JwtOptions = {
+ 				jwks: {
+@@ -319,7 +376,7 @@ describe("jwt", async () => {
+ 					? " without private key encryption"
+ 					: "";
+ 
+-				it(`${alg} algorithm${enc} can be used to generate JWKS`, async () => {
++				test(`${alg} algorithm${enc} can be used to generate JWKS`, async () => {
+ 					// Unit test (JWS Supported key)
+ 					const { publicWebKey, privateWebKey } =
+ 						await generateExportedKeyPair(jwtOptions);
+@@ -328,6 +385,7 @@ describe("jwt", async () => {
+ 						if (key.x) expect(key.x).toHaveLength(expectedOutcome.length);
+ 						if (key.y) expect(key.y).toHaveLength(expectedOutcome.length);
+ 						if (key.n) expect(key.n).toHaveLength(expectedOutcome.length);
++						if (key.pub) expect(key.pub).toHaveLength(expectedOutcome.length);
+ 					}
+ 
+ 					// Functional test (JWKS)
+@@ -342,6 +400,8 @@ describe("jwt", async () => {
+ 						expect(jwks.keys.at(0)?.y).toHaveLength(expectedOutcome.length);
+ 					if (jwks.keys.at(0)?.n)
+ 						expect(jwks?.keys.at(0)?.n).toHaveLength(expectedOutcome.length);
++					if (jwks.keys.at(0)?.pub)
++						expect(jwks.keys.at(0)?.pub).toHaveLength(expectedOutcome.length);
+ 				});
+ 
+ 				const client = createAuthClient({
+@@ -355,7 +415,7 @@ describe("jwt", async () => {
+ 				});
+ 				let headers: Headers | undefined = undefined;
+ 
+-				it(`${alg} algorithm${enc}: Client can sign in`, async () => {
++				test(`${alg} algorithm${enc}: Client can sign in`, async () => {
+ 					try {
+ 						const { headers: heads } = await signInWithTestUser();
+ 						headers = heads;
+@@ -366,7 +426,7 @@ describe("jwt", async () => {
+ 					}
+ 				});
+ 
+-				it(`${alg} algorithm${enc}: Client gets a token`, async () => {
++				test(`${alg} algorithm${enc}: Client gets a token`, async () => {
+ 					const token = await client.token({
+ 						fetchOptions: {
+ 							headers,
+@@ -376,7 +436,7 @@ describe("jwt", async () => {
+ 					expect(token.data?.token).toBeDefined();
+ 				});
+ 
+-				it(`${alg} algorithm${enc}: Client gets a token from session`, async () => {
++				test(`${alg} algorithm${enc}: Client gets a token from session`, async () => {
+ 					let token = "";
+ 					await client.getSession({
+ 						fetchOptions: {
+@@ -390,7 +450,7 @@ describe("jwt", async () => {
+ 					expect(token.length).toBeGreaterThan(10);
+ 				});
+ 
+-				it(`${alg} algorithm${enc}: Signed tokens can be validated with the JWKS`, async () => {
++				test(`${alg} algorithm${enc}: Signed tokens can be validated with the JWKS`, async () => {
+ 					const token = await client.token({
+ 						fetchOptions: {
+ 							headers,
+@@ -405,7 +465,7 @@ describe("jwt", async () => {
+ 					expect(decoded).toBeDefined();
+ 				});
+ 
+-				it(`${alg} algorithm${enc}: Should set subject to user id by default`, async () => {
++				test(`${alg} algorithm${enc}: Should set subject to user id by default`, async () => {
+ 					const token = await client.token({
+ 						fetchOptions: {
+ 							headers,
+@@ -435,6 +495,9 @@ describe.for([
+ 	{
+ 		alg: "ES256",
+ 	},
++	{
++		alg: "ES384",
++	},
+ 	{
+ 		alg: "ES512",
+ 	},
+@@ -1146,6 +1209,43 @@ describe("jwt - JWKS output", async () => {
+ 	});
+ });
+ 
++/**
++ * @see https://www.rfc-editor.org/rfc/rfc9964#section-3
++ */
++describe.skipIf(!mlDsaSupported)("jwt - ML-DSA keys", () => {
++	it("publishes an ML-DSA key with only alg, kid, kty, and pub", async () => {
++		const { auth } = await getTestInstance({
++			plugins: [jwt({ jwks: { keyPairConfig: { alg: "ML-DSA-65" } } })],
++		});
++
++		const { keys } = await auth.api.getJwks();
++
++		expect(keys).toHaveLength(1);
++		expect(Object.keys(keys[0] ?? {}).sort()).toEqual([
++			"alg",
++			"kid",
++			"kty",
++			"pub",
++		]);
++		expect(keys[0]).toMatchObject({ alg: "ML-DSA-65", kty: "AKP" });
++	});
++});
++
++/**
++ * @see https://w3c.github.io/webcrypto/#algorithm-normalization-normalize-an-algorithm
++ */
++describe.runIf(!mlDsaSupported)("jwt - runtimes without ML-DSA", () => {
++	it("surfaces the runtime's NotSupportedError", async () => {
++		const { auth } = await getTestInstance({
++			plugins: [jwt({ jwks: { keyPairConfig: { alg: "ML-DSA-65" } } })],
++		});
++
++		await expect(auth.api.getJwks()).rejects.toMatchObject({
++			name: "NotSupportedError",
++		});
++	});
++});
++
+ describe("jwt - unresolved issuer and audience", async () => {
+ 	const warn = vi.fn();
+ 	const { auth } = await getTestInstance({
+diff --git a/packages/better-auth/src/plugins/jwt/types.ts b/packages/better-auth/src/plugins/jwt/types.ts
+index e0c5674d7e3..31cd6d82d49 100644
+--- a/packages/better-auth/src/plugins/jwt/types.ts
++++ b/packages/better-auth/src/plugins/jwt/types.ts
+@@ -238,10 +238,18 @@ export type JWKOptions =
+ 			alg: "ES256"; // ECDSA with P-256 curve
+ 			crv?: never | undefined; // Only one valid option, no need for crv
+ 	  }
++	| {
++			alg: "ES384"; // ECDSA with P-384 curve
++			crv?: never | undefined; // Only P-384 for ES384
++	  }
+ 	| {
+ 			alg: "ES512"; // ECDSA with P-521 curve
+ 			crv?: never | undefined; // Only P-521 for ES512
+ 	  }
++	| {
++			alg: "ML-DSA-44" | "ML-DSA-65" | "ML-DSA-87"; // ML-DSA (FIPS 204), AKP key
++			crv?: never | undefined; // AKP keys have no curve
++	  }
+ 	| {
+ 			alg: "PS256"; // RSA-PSS with SHA-256
+ 			modulusLength?: number | undefined; // Default to 2048 or higher
+@@ -260,7 +268,7 @@ export interface Jwk {
+ 	createdAt: Date;
+ 	expiresAt?: Date;
+ 	alg?: JWSAlgorithms | undefined;
+-	crv?: ("Ed25519" | "P-256" | "P-521") | undefined;
++	crv?: ("Ed25519" | "P-256" | "P-384" | "P-521") | undefined;
+ }
+ 
+ /**
+diff --git a/packages/oauth-provider/src/resources.ts b/packages/oauth-provider/src/resources.ts
+index 1ab0c25a2f3..1bafb12d892 100644
+--- a/packages/oauth-provider/src/resources.ts
++++ b/packages/oauth-provider/src/resources.ts
+@@ -24,7 +24,11 @@ import { ResourceUriSchema } from "./types/zod";
+ export const JWS_ALGORITHMS = [
+ 	"EdDSA",
+ 	"ES256",
++	"ES384",
+ 	"ES512",
++	"ML-DSA-44",
++	"ML-DSA-65",
++	"ML-DSA-87",
+ 	"PS256",
+ 	"RS256",
+ ] as const;

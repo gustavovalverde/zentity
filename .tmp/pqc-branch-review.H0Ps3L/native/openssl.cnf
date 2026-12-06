@@ -1,0 +1,10 @@
+config_diagnostics = 1
+openssl_conf = zentity_ssl_init
+[zentity_ssl_init]
+ssl_conf = zentity_policy
+[zentity_policy]
+system_default = hybrid
+[hybrid]
+MinProtocol = TLSv1.3
+MaxProtocol = TLSv1.3
+Groups = X25519MLKEM768

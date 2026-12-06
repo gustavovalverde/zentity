@@ -1,0 +1,1 @@
+{"name": "web", "private": true, "dependencies": {"@better-auth/utils": "file:vendor/baseline.tgz"}}

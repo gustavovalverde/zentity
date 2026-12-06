@@ -1,0 +1,370 @@
+/**
+ * OIDC Claims: proof claims construction, the OIDC `claims` parameter, and
+ * consent-scope HMAC integrity.
+ *
+ * - buildProofClaims / buildOidcVerifiedClaims: pull verification state into
+ *   OIDC claim objects for id_token and userinfo.
+ * - buildCredentialClaims: the same proof claims for an OID4VCI credential,
+ *   with day-rounded timestamps.
+ * - parseClaimsParameter / filterClaimsByRequest: parse and apply the OIDC
+ *   Core `claims` request parameter to selectively disclose per endpoint.
+ * - computeConsentHmac: HMAC-SHA256 over a consent record to detect scope
+ *   tampering between record creation and disclosure.
+ * - computeConsentReferenceId: the keyed reference a consent is stored under.
+ */
+
+import type { ComplianceResult } from "@/lib/identity/verification/compliance";
+
+import { createHmac } from "node:crypto";
+
+import { NATIONALITY_GROUP } from "@/lib/blockchain/attestation/policy";
+import { getVerificationReadModel } from "@/lib/identity/verification/read-model";
+import { encodeAad } from "@/lib/privacy/primitives/symmetric";
+
+// ---------------------------------------------------------------------------
+// Proof claims construction
+// ---------------------------------------------------------------------------
+
+export const PROOF_DISCLOSURE_KEYS = [
+  "verification_level",
+  "verified",
+  "humanity_proven",
+  "document_verified",
+  "liveness_verified",
+  "age_verification",
+  "face_match_verified",
+  "nationality_verified",
+  "nationality_group",
+  "identity_bound",
+  "sybil_resistant",
+  "policy_version",
+  "verification_time",
+  "attestation_expires_at",
+  "chip_verified",
+  "chip_verification_method",
+] as const satisfies readonly (keyof VerificationClaims)[];
+
+interface VerificationClaims extends Record<string, unknown> {
+  age_verification: boolean;
+  attestation_expires_at?: string | undefined;
+  chip_verification_method?: "nfc" | undefined;
+  chip_verified: boolean;
+  document_verified: boolean;
+  face_match_verified: boolean;
+  humanity_proven: boolean;
+  identity_bound: boolean;
+  liveness_verified: boolean;
+  nationality_group?: string | undefined;
+  nationality_verified: boolean;
+  policy_version?: string | undefined;
+  sybil_resistant: boolean;
+  verification_level: string;
+  verification_time?: string | undefined;
+  verified: boolean;
+}
+
+/** Claim names `verified_claims.claims` can carry (OIDC4IDA §5). */
+export const VERIFIED_CLAIM_NAMES = [
+  "verification_level",
+  "verified",
+  "humanity_proven",
+  "document_verified",
+  "liveness_verified",
+  "age_verification",
+  "face_match_verified",
+  "nationality_verified",
+  "nationality_group",
+  "identity_bound",
+  "sybil_resistant",
+  "chip_verified",
+  "chip_verification_method",
+] as const;
+
+function mapComplianceToClaims(
+  compliance: ComplianceResult
+): VerificationClaims {
+  const isChip = compliance.identity.strength === "cryptographic_chip";
+  return {
+    verification_level: compliance.identity.strength,
+    verified: compliance.identity.verified,
+    humanity_proven: compliance.humanity.proven,
+    document_verified: compliance.policy.checks.documentVerified,
+    liveness_verified: compliance.policy.checks.livenessVerified,
+    age_verification: compliance.policy.checks.ageVerified,
+    face_match_verified: compliance.policy.checks.faceMatchVerified,
+    nationality_verified: compliance.policy.checks.nationalityVerified,
+    nationality_group: compliance.policy.checks.nationalityVerified
+      ? NATIONALITY_GROUP
+      : undefined,
+    identity_bound: compliance.policy.checks.identityBound,
+    sybil_resistant: compliance.policy.checks.sybilResistant,
+    chip_verified: isChip,
+    chip_verification_method: isChip ? "nfc" : undefined,
+  };
+}
+
+export async function buildProofClaims(
+  userId: string
+): Promise<Record<string, unknown>> {
+  const model = await getVerificationReadModel(userId);
+
+  const claims: VerificationClaims = mapComplianceToClaims(model.compliance);
+  if (model.bundle.policyVersion) {
+    claims.policy_version = model.bundle.policyVersion;
+  }
+  const verificationTime = model.verifiedAt ?? model.bundle.updatedAt ?? null;
+  if (verificationTime) {
+    claims.verification_time = verificationTime;
+  }
+  if (model.bundle.attestationExpiresAt) {
+    claims.attestation_expires_at = model.bundle.attestationExpiresAt;
+  }
+
+  return claims;
+}
+
+const CREDENTIAL_TIMESTAMP_CLAIMS = [
+  "verification_time",
+  "attestation_expires_at",
+] as const;
+
+function startOfUtcDay(timestamp: string): string | undefined {
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) {
+    return undefined;
+  }
+  date.setUTCHours(0, 0, 0, 0);
+  return date.toISOString();
+}
+
+/**
+ * The proof claims of an OID4VCI credential. Its timestamps are rounded down
+ * to the start of the UTC day (OID4VCI 1.0 §15.4.1), which hides the user
+ * among everyone verified that day. They still match in every credential of
+ * one user, so they still link those credentials; batch issuance or leaving
+ * the claims out would remove that link.
+ */
+export async function buildCredentialClaims(
+  userId: string
+): Promise<Record<string, unknown>> {
+  const claims = await buildProofClaims(userId);
+  for (const name of CREDENTIAL_TIMESTAMP_CLAIMS) {
+    const value = claims[name];
+    if (typeof value !== "string") {
+      continue;
+    }
+    const rounded = startOfUtcDay(value);
+    if (rounded) {
+      claims[name] = rounded;
+    } else {
+      delete claims[name];
+    }
+  }
+  return claims;
+}
+
+export async function buildOidcVerifiedClaims(userId: string): Promise<{
+  verification: Record<string, unknown>;
+  claims: Record<string, unknown>;
+} | null> {
+  const model = await getVerificationReadModel(userId);
+
+  if (!model.compliance.identity.verified) {
+    return null;
+  }
+
+  const verification: Record<string, unknown> = {
+    trust_framework: "eidas",
+    assurance_level: model.compliance.identity.strength,
+  };
+  const verificationTime = model.verifiedAt ?? model.bundle.updatedAt ?? null;
+  if (verificationTime) {
+    verification.time = verificationTime;
+  }
+  if (model.bundle.policyVersion) {
+    verification.policy_version = model.bundle.policyVersion;
+  }
+  if (model.bundle.attestationExpiresAt) {
+    verification.attestation_expires_at = model.bundle.attestationExpiresAt;
+  }
+
+  return {
+    verification,
+    claims: mapComplianceToClaims(model.compliance),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// OIDC `claims` request parameter (OIDC Core §5.5)
+// ---------------------------------------------------------------------------
+
+/** Parsed claims request for a single endpoint (id_token or userinfo). */
+export type ClaimsRequest = Record<
+  string,
+  null | {
+    essential?: boolean;
+    value?: unknown;
+    values?: unknown[];
+  }
+>;
+
+export interface ParsedClaimsParameter {
+  id_token?: ClaimsRequest | undefined;
+  userinfo?: ClaimsRequest | undefined;
+}
+
+function isClaimsRequest(v: unknown): v is ClaimsRequest {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+/**
+ * Parse the raw `claims` JSON string from the authorization request.
+ * Returns null if absent, empty, or malformed.
+ */
+export function parseClaimsParameter(
+  raw: unknown
+): ParsedClaimsParameter | null {
+  if (typeof raw !== "string" || raw.length === 0) {
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (typeof parsed !== "object" || parsed === null) {
+      return null;
+    }
+
+    const result: ParsedClaimsParameter = {};
+
+    if (isClaimsRequest(parsed.id_token)) {
+      result.id_token = parsed.id_token;
+    }
+    if (isClaimsRequest(parsed.userinfo)) {
+      result.userinfo = parsed.userinfo;
+    }
+
+    return Object.keys(result).length > 0 ? result : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Filter a claims object to only include claims requested for a specific endpoint.
+ * If no claims parameter was provided, returns the full claims object unchanged.
+ */
+export function filterClaimsByRequest(
+  allClaims: Record<string, unknown>,
+  requested: ClaimsRequest | undefined
+): Record<string, unknown> {
+  if (!requested) {
+    return allClaims;
+  }
+
+  const filtered: Record<string, unknown> = {};
+
+  for (const [claimName, constraint] of Object.entries(requested)) {
+    if (!(claimName in allClaims)) {
+      continue;
+    }
+
+    const value = allClaims[claimName];
+
+    if (constraint === null) {
+      filtered[claimName] = value;
+      continue;
+    }
+
+    if (constraint.value !== undefined && value !== constraint.value) {
+      continue;
+    }
+
+    if (constraint.values !== undefined && !constraint.values.includes(value)) {
+      continue;
+    }
+
+    filtered[claimName] = value;
+  }
+
+  return filtered;
+}
+
+// ---------------------------------------------------------------------------
+// Consent-scope HMAC integrity
+// ---------------------------------------------------------------------------
+
+const CONSENT_HMAC_CONTEXT = "zentity-consent-scope";
+
+const CONSENT_REFERENCE_CONTEXT = "zentity-consent-reference";
+export const PAIRWISE_PROOF_CONSENT_REFERENCE_PREFIX = "pairwise-proof-v1:";
+
+/**
+ * The reference a consent is stored under, which the provider also copies into
+ * JWT access tokens and introspection as `reference_id`. It binds the consent
+ * to one client, one session, and one scope set, so consent is asked again in
+ * each session. Keyed and per client, so it neither correlates a session
+ * across clients nor can be recomputed from a known user or session id.
+ * Deterministic: the consent and authorize endpoints must derive the same
+ * value.
+ */
+export function computeConsentReferenceId(
+  secret: string,
+  input: {
+    clientId: string;
+    codeChallenge?: string;
+    scopes: readonly string[];
+    sessionId: string;
+  }
+): string {
+  const aadParts = [
+    CONSENT_REFERENCE_CONTEXT,
+    input.clientId,
+    input.sessionId,
+    [...input.scopes].sort().join(" "),
+  ];
+  if (input.codeChallenge) {
+    aadParts.push("authorization-code", input.codeChallenge);
+  }
+  const aad = encodeAad(aadParts);
+  const reference = createHmac("sha256", secret)
+    .update(aad)
+    .digest("base64url");
+  return input.codeChallenge
+    ? `${PAIRWISE_PROOF_CONSENT_REFERENCE_PREFIX}${reference}`
+    : reference;
+}
+
+/**
+ * HMAC-SHA256 over consent record fields. Length-prefixed via encodeAad to
+ * prevent field-concatenation collisions (clientId="ab"+userId="cd" vs
+ * "abc"+"d"). Scopes sorted so insertion order doesn't affect the tag.
+ */
+export function computeConsentHmac(
+  secret: string,
+  userId: string,
+  clientId: string,
+  referenceId: string | null,
+  scopes: string[]
+): string {
+  const sortedScopes = [...scopes].sort().join(" ");
+  const aad = encodeAad([
+    CONSENT_HMAC_CONTEXT,
+    userId,
+    clientId,
+    referenceId ?? "",
+    sortedScopes,
+  ]);
+  return createHmac("sha256", secret).update(aad).digest("hex");
+}
+
+export function consentScopesMatchApproved(
+  persistedScopes: readonly string[],
+  approvedScopes: readonly string[]
+): boolean {
+  const persisted = [...persistedScopes].sort();
+  const approved = [...approvedScopes].sort();
+  return (
+    persisted.length === approved.length &&
+    persisted.every((scope, index) => scope === approved[index])
+  );
+}

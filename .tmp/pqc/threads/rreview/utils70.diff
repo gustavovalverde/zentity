@@ -1,0 +1,1709 @@
+diff --git a/README.md b/README.md
+index cde3ffd..8baf1ab 100644
+--- a/README.md
++++ b/README.md
+@@ -245,7 +245,9 @@ const exportedPublicKey = await ecdsa.exportKey(importedPublicKey, "spki");
+ | [`rsa`](#rsa) encryption | [`ml-kem`](#ml-kem) |
+ | [`rsa`](#rsa) signatures, [`ecdsa`](#ecdsa) | [`ml-dsa`](#ml-dsa) |
+ 
+-Symmetric modules such as `hash`, `hmac`, `otp`, and `password` need no replacement.
++Symmetric modules such as `hash`, `hmac`, `otp`, and `password` need no replacement when using 256-bit or larger hashes and keys (such as `SHA-256` or `SHA-512` rather than `SHA-1`).
++
++`ml-kem` provides pure ML-KEM (FIPS 203). During the post-quantum transition, systems that also want a classical fallback (such as `MLKEM768-X25519`) should consider a hybrid KEM where runtime support is available.
+ 
+ ## ML-KEM
+ 
+@@ -253,58 +255,69 @@ ML-KEM utilities provide post-quantum key encapsulation ([FIPS 203](https://csrc
+ 
+ The sender encapsulates a random shared key with the recipient's public key and sends the ciphertext. The recipient decapsulates the ciphertext with the private key to get the same shared key. The shared key is 32 bytes. Derive the encryption key from it with HKDF, as in [Encrypting Data](#encrypting-data).
+ 
+-ML-KEM needs runtime support for the post-quantum Web Crypto algorithms: Node.js 24.7 or later, Bun 1.4 or later, Deno 2.9 or later, or Cloudflare Workers with the `webcrypto_modern_algorithms` compatibility flag. Other runtimes, including browsers without these algorithms, throw an error at the call. Node.js 24 prints an `ExperimentalWarning` the first time each algorithm is used.
++| Parameter set | Raw public key | Raw seed | Ciphertext |
++|---------------|----------------|----------|------------|
++| `ML-KEM-768` | 1184 bytes | 64 bytes | 1088 bytes |
++| `ML-KEM-1024` | 1568 bytes | 64 bytes | 1568 bytes |
++
++ML-KEM needs runtime support for the post-quantum Web Crypto algorithms: Node.js 24.7 or later, Bun 1.4 or later, Deno 2.9 or later, or Cloudflare Workers with the `webcrypto_modern_algorithms` compatibility flag. Other runtimes, including browsers without these algorithms, reject with a `NotSupportedError` at the call. Check support at runtime with `await mlKem.isSupported()`. Node.js 24 prints an `ExperimentalWarning` the first time each algorithm is used.
+ 
+ ### Key Pair Generation
+ 
+-Generate a key pair with `"ML-KEM-768"` (default) or `"ML-KEM-1024"`. The private key is returned in `pkcs8` format and the public key in `spki` format.
++Generate a key pair with `"ML-KEM-768"` (default) or `"ML-KEM-1024"`. `generateKeyPair` returns the private key in `pkcs8` format and the public key in `spki` format. For ephemeral or in-memory keys that should stay non-extractable, use `generateCryptoKeyPair`.
+ 
+ ```ts
+ import { mlKem } from "@better-auth/utils/ml-kem";
+ 
+ const { privateKey, publicKey } = await mlKem.generateKeyPair("ML-KEM-768");
++const ephemeralKeyPair = await mlKem.generateCryptoKeyPair("ML-KEM-768");
+ ```
+ 
+ ### Importing Keys
+ 
+-Import a `pkcs8` private key or an `spki` public key with the parameter set it was generated with. Private keys must be in the seed-only PKCS#8 form that `generateKeyPair` returns.
++Import a private key (`"pkcs8"` by default, or `"raw-seed"`) or a public key (`"spki"` by default, or `"raw-public"`) with the parameter set it was generated with. PKCS#8 private keys must be in the seed-only form that `generateKeyPair` returns. You can also import an `"AKP"` JWK with `importJwk`, or derive the public key from a private `CryptoKey` with `getPublicKey`.
+ 
+ ```ts
+ const recipientPrivateKey = await mlKem.importPrivateKey(privateKey, "ML-KEM-768");
+ const recipientPublicKey = await mlKem.importPublicKey(publicKey, "ML-KEM-768");
++const derivedPublicKey = await mlKem.getPublicKey(recipientPrivateKey);
+ ```
+ 
+ ### Encapsulation
+ 
+-Encapsulate a new shared key with the recipient's public key. Send the `ciphertext` to the recipient and keep the `sharedKey` secret.
++Encapsulate a new shared key with the recipient's public key. Send the `ciphertext` to the recipient and keep the `sharedKey` secret. Use `encapsulateKey` to obtain a non-extractable `HKDF` (or custom) `CryptoKey` directly without exposing raw shared-key bytes to JavaScript memory, or `encapsulate` for raw bytes.
+ 
+ ```ts
+-const { sharedKey, ciphertext } = await mlKem.encapsulate(recipientPublicKey);
++const { sharedKey: hkdfKey, ciphertext } = await mlKem.encapsulateKey(recipientPublicKey);
++// Or raw 32-byte shared key:
++const { sharedKey, ciphertext: rawCiphertext } = await mlKem.encapsulate(recipientPublicKey);
+ ```
+ 
+ ### Decapsulation
+ 
+-Decapsulate the ciphertext with the recipient's private key to get the same shared key.
++Decapsulate the ciphertext with the recipient's private key to obtain the same shared key.
+ 
+ ```ts
+-const recipientSharedKey = await mlKem.decapsulate(recipientPrivateKey, ciphertext);
++const recipientHkdfKey = await mlKem.decapsulateKey(recipientPrivateKey, ciphertext);
++// Or raw 32-byte shared key:
++const recipientSharedKey = await mlKem.decapsulate(recipientPrivateKey, rawCiphertext);
+ ```
+ 
+ A modified ciphertext of the right length does not throw. It yields a different shared key, so decryption fails. ML-KEM does not authenticate the sender, so sign the message with ML-DSA when that matters.
+ 
+ ### Encrypting Data
+ 
+-Derive an AES-GCM key from the shared key with HKDF, binding the `ciphertext` and the recipient public key in the salt. Send the `ciphertext`, `iv`, and `encrypted` data together.
++Derive an AES-GCM key from the encapsulated HKDF key, binding the `ciphertext` and the recipient's SPKI `publicKey` in the salt, the parameter set in `info`, and the `ciphertext` as AES-GCM `additionalData`. Send `ciphertext`, `iv`, and `encrypted` together. Use a fresh encapsulation per message instead of reusing one derived AES-GCM key across multiple messages.
+ 
+ ```ts
++const { sharedKey: hkdfKey, ciphertext } = await mlKem.encapsulateKey(recipientPublicKey);
+ const salt = await new Blob([ciphertext, publicKey]).arrayBuffer();
+-const hkdfKey = await crypto.subtle.importKey("raw", sharedKey, "HKDF", false, ["deriveKey"]);
+ const aesKey = await crypto.subtle.deriveKey(
+   {
+     name: "HKDF",
+     hash: "SHA-256",
+     salt,
+-    info: new TextEncoder().encode("my-app encryption v1"),
++    info: new TextEncoder().encode("my-app encryption v1 ML-KEM-768"),
+   },
+   hkdfKey,
+   {
+@@ -319,56 +332,66 @@ const encrypted = await crypto.subtle.encrypt(
+   {
+     name: "AES-GCM",
+     iv,
++    additionalData: ciphertext,
+   },
+   aesKey,
+   new TextEncoder().encode("Sensitive data"),
+ );
+ ```
+ 
+-The recipient derives the same key from `recipientSharedKey` with the `"decrypt"` usage and calls `crypto.subtle.decrypt` with the same `iv`.
++The recipient decapsulates `ciphertext` with `mlKem.decapsulateKey`, passes the exact same SPKI `publicKey` bytes (which can be obtained via `mlKem.getPublicKey` and `mlKem.exportKey(..., "spki")`) to construct `salt`, derives the key with the `"decrypt"` usage, and calls `crypto.subtle.decrypt` with the same `iv` and `additionalData`.
+ 
+ ### Exporting Keys
+ 
+-Export a key in `pkcs8`, `spki`, or `jwk` format. The key must be imported with `extractable` set to `true`. `jwk` export depends on the runtime.
++Export an extractable key in `pkcs8`, `spki`, `raw-seed`, `raw-public`, or `jwk` format. `jwk` export depends on the runtime.
+ 
+ ```ts
+ const extractableKey = await mlKem.importPublicKey(publicKey, "ML-KEM-768", true);
+ const exportedPublicKey = await mlKem.exportKey(extractableKey, "spki");
++const rawPublicKey = await mlKem.exportKey(extractableKey, "raw-public");
+ ```
+ 
+ ## ML-DSA
+ 
+ ML-DSA utilities provide key pair generation, signing, and verification with ML-DSA (FIPS 204), a post-quantum signature algorithm. The API has the same shape as [ECDSA](#ecdsa). Signatures use pure ML-DSA, with an empty context unless you pass one.
+ 
+-ML-DSA runs on Node.js 24.7 or later, Bun 1.4 or later, Deno 2.9 or later, and Cloudflare Workers with the `webcrypto_modern_algorithms` compatibility flag. Other runtimes, including browsers without these algorithms, reject at the call. Node.js 24 prints an `ExperimentalWarning` the first time each algorithm is used.
++| Parameter set | Raw public key | Raw seed | Signature |
++|---------------|----------------|----------|-----------|
++| `ML-DSA-44` | 1312 bytes | 32 bytes | 2420 bytes |
++| `ML-DSA-65` | 1952 bytes | 32 bytes | 3309 bytes |
++| `ML-DSA-87` | 2592 bytes | 32 bytes | 4627 bytes |
++
++ML-DSA runs on Node.js 24.7 or later, Bun 1.4 or later, Deno 2.9 or later, and Cloudflare Workers with the `webcrypto_modern_algorithms` compatibility flag. Other runtimes, including browsers without these algorithms, reject with a `NotSupportedError` at the call. Check support at runtime with `await mlDsa.isSupported()`. Node.js 24 prints an `ExperimentalWarning` the first time each algorithm is used.
+ 
+ ### Key Pair Generation
+ 
+-Generate an ML-DSA key pair with a parameter set. Supported parameter sets are `"ML-DSA-44"`, `"ML-DSA-65"`, and `"ML-DSA-87"`. The parameter set is required.
++Generate an ML-DSA key pair with `"ML-DSA-44"`, `"ML-DSA-65"` (default), or `"ML-DSA-87"`. `generateKeyPair` returns exported `pkcs8` and `spki` buffers; use `generateCryptoKeyPair` for non-extractable in-memory `CryptoKey`s.
+ 
+ ```ts
+ import { mlDsa } from "@better-auth/utils/ml-dsa";
+ 
+ const { privateKey, publicKey } = await mlDsa.generateKeyPair("ML-DSA-65");
++const keyPair = await mlDsa.generateCryptoKeyPair("ML-DSA-65");
+ ```
+ 
+-Signatures are 2420, 3309, and 4627 bytes for ML-DSA-44, ML-DSA-65, and ML-DSA-87, much larger than ECDSA signatures.
+-
+ ### Importing Keys
+ 
+-Import an ML-DSA private key in `pkcs8` format or a public key in `spki` format. Pass `true` as the third argument to make the key exportable. Importing a key with a different parameter set than the one it was encoded for rejects with a `DataError`. Private keys must be in the seed-only PKCS#8 form that `generateKeyPair` returns.
++Import an ML-DSA private key (`"pkcs8"` by default, or `"raw-seed"`) or a public key (`"spki"` by default, or `"raw-public"`). Pass `true` as the third argument to make the key exportable. Importing a key with a different parameter set than the one it was encoded for rejects with a `DataError`. PKCS#8 private keys must be in the seed-only form that `generateKeyPair` returns. You can also import an `"AKP"` JWK with `importJwk`, or derive the public key from a private key with `getPublicKey`.
+ 
+ ```ts
+ const signingKey = await mlDsa.importPrivateKey(privateKey, "ML-DSA-65");
+ const verifyingKey = await mlDsa.importPublicKey(publicKey, "ML-DSA-65", true);
++const jwkVerifyingKey = await mlDsa.importJwk(publicJwk);
+ ```
+ 
+ ### Signing
+ 
+-Sign data using the ML-DSA private key. The input can be a string, `ArrayBuffer`, or typed array. Signatures are randomized, so signing the same data twice gives different signatures. Pass `{ context }` with up to 255 bytes to bind a signature to one purpose. Leave it out for JOSE and COSE.
++Sign data using the ML-DSA private key. The input can be a string, `ArrayBuffer`, or `ArrayBufferView`. Signatures are randomized, so signing the same data twice gives different signatures. Pass `{ context }` (a string, `ArrayBuffer`, or `ArrayBufferView` up to 255 bytes) to bind a signature to one purpose. Leave it out for JOSE and COSE.
+ 
+ ```ts
+-const signature = await mlDsa.sign(signingKey, "Message to sign");
++const signature = await mlDsa.sign(signingKey, "Message to sign", {
++  context: "my-app/token-v1",
++});
+ ```
+ 
+ ### Verifying
+@@ -379,12 +402,13 @@ Verify a signature against the original data using the ML-DSA public key. Pass t
+ const isValid = await mlDsa.verify(verifyingKey, {
+   signature,
+   data: "Message to sign",
++  context: "my-app/token-v1",
+ });
+ ```
+ 
+ ### Exporting Keys
+ 
+-Export an exportable key in `pkcs8`, `spki`, or `jwk` format.
++Export an exportable key in `pkcs8`, `spki`, `raw-seed`, `raw-public`, or `jwk` format.
+ 
+ ```ts
+ const exportedPublicKey = await mlDsa.exportKey(verifyingKey, "spki");
+diff --git a/src/ml-dsa.test.ts b/src/ml-dsa.test.ts
+index 58bbe20..db15ecf 100644
+--- a/src/ml-dsa.test.ts
++++ b/src/ml-dsa.test.ts
+@@ -206,16 +206,292 @@ describe.runIf(supported)("mlDsa", () => {
+ 		expect(hex.encode(await mlDsa.exportKey(publicKey, "spki"))).toBe(
+ 			hex.encode(vector.publicKey),
+ 		);
+-		expect(await mlDsa.exportKey(publicKey, "jwk")).toMatchObject({
++		const publicJwk = await mlDsa.exportKey(publicKey, "jwk");
++		expect(publicJwk).toMatchObject({
+ 			kty: "AKP",
+ 			alg: "ML-DSA-65",
+ 		});
++		expect(typeof publicJwk.pub).toBe("string");
+ 	});
+ 
+-	it("rejects a key encoded for another parameter set", async () => {
++	it("reports runtime support accurately", async () => {
++		expect(await mlDsa.isSupported()).toBe(true);
++		for (const parameterSet of parameterSets) {
++			expect(await mlDsa.isSupported(parameterSet)).toBe(true);
++		}
++		expect(await mlDsa.isSupported("Ed25519" as any)).toBe(false);
++	});
++
++	it("defaults generateKeyPair and generateCryptoKeyPair to ML-DSA-65", async () => {
++		const { publicKey } = await mlDsa.generateKeyPair();
++		const imported = await mlDsa.importPublicKey(publicKey, "ML-DSA-65");
++		expect(imported.algorithm.name).toBe("ML-DSA-65");
++
++		const keyPair = await mlDsa.generateCryptoKeyPair();
++		expect(keyPair.privateKey.algorithm.name).toBe("ML-DSA-65");
++		expect(keyPair.privateKey.extractable).toBe(false);
++		const sig = await mlDsa.sign(keyPair.privateKey, "in-memory");
++		expect(
++			await mlDsa.verify(keyPair.publicKey, {
++				signature: sig,
++				data: "in-memory",
++			}),
++		).toBe(true);
++		await expect(
++			mlDsa.exportKey(keyPair.privateKey, "pkcs8"),
++		).rejects.toMatchObject({ name: "InvalidAccessError" });
++	});
++
++	it("produces distinct randomized signatures for the same message", async () => {
++		const { privateKey, publicKey } =
++			await mlDsa.generateCryptoKeyPair("ML-DSA-44");
++		const sig1 = await mlDsa.sign(privateKey, message);
++		const sig2 = await mlDsa.sign(privateKey, message);
++		expect(hex.encode(sig1)).not.toBe(hex.encode(sig2));
++		expect(
++			await mlDsa.verify(publicKey, { signature: sig1, data: message }),
++		).toBe(true);
++		expect(
++			await mlDsa.verify(publicKey, { signature: sig2, data: message }),
++		).toBe(true);
++	});
++
++	it("supports string contexts and enforces the 255-byte FIPS 204 limit", async () => {
++		const { privateKey, publicKey } =
++			await mlDsa.generateCryptoKeyPair("ML-DSA-44");
++		const signature = await mlDsa.sign(privateKey, message, {
++			context: "better-auth/session",
++		});
++		expect(
++			await mlDsa.verify(publicKey, {
++				signature,
++				data: message,
++				context: "better-auth/session",
++			}),
++		).toBe(true);
++		expect(
++			await mlDsa.verify(publicKey, {
++				signature,
++				data: message,
++				context: "better-auth/other",
++			}),
++		).toBe(false);
++
++		const emptyCtxSig = await mlDsa.sign(privateKey, message, { context: "" });
++		expect(
++			await mlDsa.verify(publicKey, { signature: emptyCtxSig, data: message }),
++		).toBe(true);
++
++		const maxCtx = new Uint8Array(255).fill(0x41);
++		const maxSig = await mlDsa.sign(privateKey, message, { context: maxCtx });
++		expect(
++			await mlDsa.verify(publicKey, {
++				signature: maxSig,
++				data: message,
++				context: maxCtx,
++			}),
++		).toBe(true);
++
++		const tooLongCtx = new Uint8Array(256).fill(0x41);
++		await expect(
++			mlDsa.sign(privateKey, message, { context: tooLongCtx }),
++		).rejects.toMatchObject({ name: "OperationError" });
++		await expect(
++			mlDsa.verify(publicKey, {
++				signature: maxSig,
++				data: message,
++				context: tooLongCtx,
++			}),
++		).rejects.toMatchObject({ name: "OperationError" });
++	});
++
++	it("omits the context property from Web Crypto params when not provided", async () => {
++		const { privateKey, publicKey } =
++			await mlDsa.generateCryptoKeyPair("ML-DSA-44");
++		const signSpy = vi.spyOn(crypto.subtle, "sign");
++		const verifySpy = vi.spyOn(crypto.subtle, "verify");
++		try {
++			const signature = await mlDsa.sign(privateKey, message);
++			await mlDsa.verify(publicKey, { signature, data: message });
++			expect("context" in (signSpy.mock.calls[0]![0] as object)).toBe(false);
++			expect("context" in (verifySpy.mock.calls[0]![0] as object)).toBe(false);
++		} finally {
++			signSpy.mockRestore();
++			verifySpy.mockRestore();
++		}
++	});
++
++	it.each([
++		["ML-DSA-44", 1312],
++		["ML-DSA-65", 1952],
++		["ML-DSA-87", 2592],
++	] as const)(
++		"exports and imports raw-seed and raw-public keys (%s)",
++		async (parameterSet, rawPublicLength) => {
++			const { privateKey, publicKey } = await mlDsa.generateCryptoKeyPair(
++				parameterSet,
++				true,
++			);
++			const [rawSeed, rawPublic] = await Promise.all([
++				mlDsa.exportKey(privateKey, "raw-seed"),
++				mlDsa.exportKey(publicKey, "raw-public"),
++			]);
++			expect(rawSeed.byteLength).toBe(32);
++			expect(rawPublic.byteLength).toBe(rawPublicLength);
++
++			const fromSeed = await mlDsa.importPrivateKey(
++				rawSeed,
++				parameterSet,
++				false,
++				"raw-seed",
++			);
++			const fromRawPub = await mlDsa.importPublicKey(
++				rawPublic,
++				parameterSet,
++				false,
++				"raw-public",
++			);
++			const signature = await mlDsa.sign(fromSeed, message);
++			expect(await mlDsa.verify(fromRawPub, { signature, data: message })).toBe(
++				true,
++			);
++		},
++	);
++
++	it("exports and imports public and private AKP JWKs", async () => {
++		const { privateKey, publicKey } = await mlDsa.generateCryptoKeyPair(
++			"ML-DSA-65",
++			true,
++		);
++		const publicJwk = await mlDsa.exportKey(publicKey, "jwk");
++		const privateJwk = await mlDsa.exportKey(privateKey, "jwk");
++		expect(publicJwk).toMatchObject({ kty: "AKP", alg: "ML-DSA-65" });
++		expect(typeof publicJwk.pub).toBe("string");
++		expect(typeof privateJwk.priv).toBe("string");
++
++		const importedPub = await mlDsa.importJwk(publicJwk);
++		const importedPriv = await mlDsa.importJwk(privateJwk, "ML-DSA-65");
++		const signature = await mlDsa.sign(importedPriv, message);
++		expect(await mlDsa.verify(importedPub, { signature, data: message })).toBe(
++			true,
++		);
++	});
++
++	it("rejects invalid or disallowed JWKs", async () => {
++		await expect(
++			mlDsa.importJwk({ kty: "OKP", alg: "ML-DSA-65", pub: "AAAA" }),
++		).rejects.toMatchObject({ name: "DataError" });
++		await expect(
++			mlDsa.importJwk({ kty: "AKP", pub: "AAAA" }),
++		).rejects.toMatchObject({ name: "DataError" });
++		await expect(
++			mlDsa.importJwk({ kty: "AKP", alg: "Ed25519", pub: "AAAA" }),
++		).rejects.toThrow(
++			"Expected ML-DSA-44, ML-DSA-65, or ML-DSA-87, got Ed25519",
++		);
++		await expect(
++			mlDsa.importJwk(
++				{ kty: "AKP", alg: "ML-DSA-44", pub: "AAAA" },
++				"ML-DSA-65",
++			),
++		).rejects.toMatchObject({ name: "DataError" });
++	});
++
++	it("derives a verifying public key from a non-extractable private key via getPublicKey", async () => {
++		const { privateKey } = await mlDsa.generateCryptoKeyPair(
++			"ML-DSA-65",
++			false,
++		);
++		const derivedPublicKey = await mlDsa.getPublicKey(privateKey);
++		expect(derivedPublicKey.type).toBe("public");
++		const signature = await mlDsa.sign(privateKey, message);
++		expect(
++			await mlDsa.verify(derivedPublicKey, { signature, data: message }),
++		).toBe(true);
++	});
++
++	it("accepts sub-sliced Uint8Array views and DataView inputs", async () => {
++		const slice = (bytes: Uint8Array) => {
++			const padded = new Uint8Array(bytes.byteLength + 6);
++			padded.fill(0x55);
++			padded.set(bytes, 3);
++			return padded.subarray(3, 3 + bytes.byteLength);
++		};
++		const vector = vectors["ML-DSA-44"];
++		const privateKey = await mlDsa.importPrivateKey(
++			slice(vector.privateKey),
++			"ML-DSA-44",
++		);
++		const publicKey = await mlDsa.importPublicKey(
++			slice(vector.publicKey),
++			"ML-DSA-44",
++		);
++		const ctxSlice = slice(new TextEncoder().encode("ctx"));
++		const dataSlice = slice(new TextEncoder().encode(message));
++		const sig = await mlDsa.sign(privateKey, dataSlice, { context: ctxSlice });
++		const sigSlice = slice(new Uint8Array(sig));
++		expect(
++			await mlDsa.verify(publicKey, {
++				signature: new DataView(
++					sigSlice.buffer,
++					sigSlice.byteOffset,
++					sigSlice.byteLength,
++				),
++				data: new DataView(
++					dataSlice.buffer,
++					dataSlice.byteOffset,
++					dataSlice.byteLength,
++				),
++				context: new DataView(
++					ctxSlice.buffer,
++					ctxSlice.byteOffset,
++					ctxSlice.byteLength,
++				),
++			}),
++		).toBe(true);
++	});
++
++	it("rejects wrong key types for sign, verify, and getPublicKey", async () => {
++		const { privateKey, publicKey } =
++			await mlDsa.generateCryptoKeyPair("ML-DSA-44");
++		const signature = await mlDsa.sign(privateKey, message);
++		await expect(mlDsa.sign(publicKey, message)).rejects.toMatchObject({
++			name: "InvalidAccessError",
++		});
++		await expect(
++			mlDsa.verify(privateKey, { signature, data: message }),
++		).rejects.toMatchObject({ name: "InvalidAccessError" });
++		await expect(mlDsa.getPublicKey(publicKey)).rejects.toMatchObject({
++			name: "InvalidAccessError",
++		});
++	});
++
++	it("rejects keys encoded for another parameter set", async () => {
+ 		await expect(
+ 			mlDsa.importPublicKey(vectors["ML-DSA-44"].publicKey, "ML-DSA-65"),
+ 		).rejects.toMatchObject({ name: "DataError" });
++		await expect(
++			mlDsa.importPrivateKey(vectors["ML-DSA-44"].privateKey, "ML-DSA-65"),
++		).rejects.toMatchObject({ name: "DataError" });
++	});
++
++	it("rejects unsupported parameter sets at runtime", async () => {
++		await expect(mlDsa.generateKeyPair("Ed25519" as any)).rejects.toThrow(
++			"Expected ML-DSA-44, ML-DSA-65, or ML-DSA-87, got Ed25519",
++		);
++		await expect(mlDsa.generateCryptoKeyPair("Ed25519" as any)).rejects.toThrow(
++			"Expected ML-DSA-44, ML-DSA-65, or ML-DSA-87, got Ed25519",
++		);
++		await expect(
++			mlDsa.importPrivateKey(vectors["ML-DSA-44"].privateKey, "Ed25519" as any),
++		).rejects.toThrow(
++			"Expected ML-DSA-44, ML-DSA-65, or ML-DSA-87, got Ed25519",
++		);
++		await expect(
++			mlDsa.importPublicKey(vectors["ML-DSA-44"].publicKey, "Ed25519" as any),
++		).rejects.toThrow(
++			"Expected ML-DSA-44, ML-DSA-65, or ML-DSA-87, got Ed25519",
++		);
+ 	});
+ });
+ 
+@@ -226,7 +502,7 @@ describe("mlDsa with a key of another algorithm", () => {
+ 				name: "HMAC",
+ 				hash: "SHA-256",
+ 			},
+-			false,
++			true,
+ 			["sign", "verify"],
+ 		);
+ 		await expect(mlDsa.sign(key, message)).rejects.toThrow(
+@@ -238,10 +514,16 @@ describe("mlDsa with a key of another algorithm", () => {
+ 				data: message,
+ 			}),
+ 		).rejects.toThrow("Expected an ML-DSA key, got HMAC");
++		await expect(mlDsa.exportKey(key, "jwk")).rejects.toThrow(
++			"Expected an ML-DSA key, got HMAC",
++		);
++		await expect(mlDsa.getPublicKey(key)).rejects.toThrow(
++			"Expected an ML-DSA key, got HMAC",
++		);
+ 	});
+ 
+ 	it("rejects an Ed25519 key", async () => {
+-		const keyPair = await crypto.subtle.generateKey("Ed25519", false, [
++		const keyPair = await crypto.subtle.generateKey("Ed25519", true, [
+ 			"sign",
+ 			"verify",
+ 		]);
+@@ -254,6 +536,12 @@ describe("mlDsa with a key of another algorithm", () => {
+ 				data: message,
+ 			}),
+ 		).rejects.toThrow("Expected an ML-DSA key, got Ed25519");
++		await expect(mlDsa.exportKey(keyPair.publicKey, "spki")).rejects.toThrow(
++			"Expected an ML-DSA key, got Ed25519",
++		);
++		await expect(mlDsa.getPublicKey(keyPair.privateKey)).rejects.toThrow(
++			"Expected an ML-DSA key, got Ed25519",
++		);
+ 	});
+ });
+ 
+diff --git a/src/ml-dsa.ts b/src/ml-dsa.ts
+index 1f9bf02..dd2dadd 100644
+--- a/src/ml-dsa.ts
++++ b/src/ml-dsa.ts
+@@ -1,37 +1,190 @@
+-import type { ExportKeyFormat, MLDSAParameterSet, TypedArray } from "./type";
++import type {
++	AKPJsonWebKey,
++	MLDSAParameterSet,
++	PQExportKeyFormat,
++	PQPrivateKeyFormat,
++	PQPublicKeyFormat,
++} from "./type";
+ import { toBufferSource } from "./bytes";
+ import { getWebcryptoSubtle } from "./index";
+ 
+-// TypeScript's DOM types do not declare the ML-DSA context member yet.
++export type {
++	AKPJsonWebKey,
++	MLDSAParameterSet,
++	PQExportKeyFormat,
++	PQPrivateKeyFormat,
++	PQPublicKeyFormat,
++};
++
++// TypeScript's DOM types do not declare the ML-DSA context member or modern formats yet.
+ type MLDSAParams = Algorithm & {
+ 	context?: BufferSource;
+ };
+ 
++type SubtleCryptoConstructor = {
++	supports?: (
++		operation: string,
++		algorithm: AlgorithmIdentifier,
++		lengthOrAdditionalAlgorithm?: number | AlgorithmIdentifier | null,
++	) => boolean;
++};
++
++type MLDSASubtle = Omit<SubtleCrypto, "importKey" | "exportKey"> & {
++	importKey(
++		format: "jwk",
++		keyData: AKPJsonWebKey,
++		algorithm: AlgorithmIdentifier,
++		extractable: boolean,
++		keyUsages: KeyUsage[],
++	): Promise<CryptoKey>;
++	importKey(
++		format: "pkcs8" | "spki" | "raw-seed" | "raw-public",
++		keyData: BufferSource,
++		algorithm: AlgorithmIdentifier,
++		extractable: boolean,
++		keyUsages: KeyUsage[],
++	): Promise<CryptoKey>;
++	exportKey(format: "jwk", key: CryptoKey): Promise<AKPJsonWebKey>;
++	exportKey(
++		format: Exclude<PQExportKeyFormat, "jwk">,
++		key: CryptoKey,
++	): Promise<ArrayBuffer>;
++	exportKey(
++		format: PQExportKeyFormat,
++		key: CryptoKey,
++	): Promise<AKPJsonWebKey | ArrayBuffer>;
++	getPublicKey?: (key: CryptoKey, keyUsages: KeyUsage[]) => Promise<CryptoKey>;
++};
++
+ const parameterSets: Record<MLDSAParameterSet, true> = {
+ 	"ML-DSA-44": true,
+ 	"ML-DSA-65": true,
+ 	"ML-DSA-87": true,
+ };
+ 
++function assertParameterSet(
++	parameterSet: string,
++): asserts parameterSet is MLDSAParameterSet {
++	if (!Object.hasOwn(parameterSets, parameterSet)) {
++		throw new TypeError(
++			`Expected ML-DSA-44, ML-DSA-65, or ML-DSA-87, got ${parameterSet}`,
++		);
++	}
++}
++
+ // Take the parameter set from the key, but never run another algorithm.
+-function parameterSetOf(key: CryptoKey) {
++function parameterSetOf(key: CryptoKey): MLDSAParameterSet {
+ 	const { name } = key.algorithm;
+ 	if (!Object.hasOwn(parameterSets, name)) {
+ 		throw new TypeError(`Expected an ML-DSA key, got ${name}`);
+ 	}
+-	return name;
++	return name as MLDSAParameterSet;
+ }
+ 
++function getMLDSASubtle(): MLDSASubtle {
++	return getWebcryptoSubtle() as unknown as MLDSASubtle;
++}
++
++function toContext(context: ArrayBuffer | ArrayBufferView | string) {
++	const bytes = toBufferSource(context);
++	if (bytes.byteLength > 255) {
++		throw new DOMException(
++			`ML-DSA context must be at most 255 bytes, got ${bytes.byteLength}`,
++			"OperationError",
++		);
++	}
++	return bytes;
++}
++
++function toParams(
++	key: CryptoKey,
++	context?: ArrayBuffer | ArrayBufferView | string,
++): MLDSAParams {
++	const name = parameterSetOf(key);
++	return context !== undefined
++		? { name, context: toContext(context) }
++		: { name };
++}
++
++function resolveJwkParameterSet(
++	jwk: AKPJsonWebKey,
++	parameterSet?: MLDSAParameterSet,
++): MLDSAParameterSet {
++	if (jwk.kty !== "AKP") {
++		throw new DOMException(
++			`Expected an AKP JWK, got ${String(jwk.kty)}`,
++			"DataError",
++		);
++	}
++	if (parameterSet !== undefined) {
++		assertParameterSet(parameterSet);
++		if (jwk.alg !== undefined && jwk.alg !== parameterSet) {
++			throw new DOMException(
++				`Expected a ${parameterSet} JWK, got ${jwk.alg}`,
++				"DataError",
++			);
++		}
++		return parameterSet;
++	}
++	if (typeof jwk.alg !== "string") {
++		throw new DOMException(
++			"ML-DSA JWK must specify an alg parameter or pass parameterSet",
++			"DataError",
++		);
++	}
++	assertParameterSet(jwk.alg);
++	return jwk.alg;
++}
++
++const generateCryptoKeyPair = async (
++	parameterSet: MLDSAParameterSet = "ML-DSA-65",
++	extractable = false,
++): Promise<CryptoKeyPair> => {
++	assertParameterSet(parameterSet);
++	return (await getMLDSASubtle().generateKey(
++		{
++			name: parameterSet,
++		},
++		extractable,
++		["sign", "verify"],
++	)) as CryptoKeyPair;
++};
++
+ export const mlDsa = {
+-	generateKeyPair: async (parameterSet: MLDSAParameterSet) => {
+-		const subtle = getWebcryptoSubtle();
+-		const keyPair = (await subtle.generateKey(
+-			{
+-				name: parameterSet,
+-			},
+-			true,
+-			["sign", "verify"],
+-		)) as CryptoKeyPair;
++	isSupported: async (
++		parameterSet: MLDSAParameterSet = "ML-DSA-65",
++	): Promise<boolean> => {
++		if (!Object.hasOwn(parameterSets, parameterSet)) {
++			return false;
++		}
++		let subtle: MLDSASubtle;
++		try {
++			subtle = getMLDSASubtle();
++		} catch {
++			return false;
++		}
++		const ctor = subtle.constructor as SubtleCryptoConstructor | undefined;
++		if (typeof ctor?.supports === "function") {
++			return (
++				ctor.supports("generateKey", parameterSet) &&
++				ctor.supports("sign", parameterSet) &&
++				ctor.supports("verify", parameterSet)
++			);
++		}
++		try {
++			await subtle.generateKey({ name: parameterSet }, false, [
++				"sign",
++				"verify",
++			]);
++			return true;
++		} catch {
++			return false;
++		}
++	},
++	generateCryptoKeyPair,
++	generateKeyPair: async (parameterSet: MLDSAParameterSet = "ML-DSA-65") => {
++		const subtle = getMLDSASubtle();
++		const keyPair = await generateCryptoKeyPair(parameterSet, true);
+ 		const [privateKey, publicKey] = await Promise.all([
+ 			subtle.exportKey("pkcs8", keyPair.privateKey),
+ 			subtle.exportKey("spki", keyPair.publicKey),
+@@ -39,12 +192,14 @@ export const mlDsa = {
+ 		return { privateKey, publicKey };
+ 	},
+ 	importPrivateKey: async (
+-		privateKey: ArrayBuffer | TypedArray,
++		privateKey: ArrayBuffer | ArrayBufferView,
+ 		parameterSet: MLDSAParameterSet,
+ 		extractable = false,
++		format: PQPrivateKeyFormat = "pkcs8",
+ 	): Promise<CryptoKey> => {
+-		return await getWebcryptoSubtle().importKey(
+-			"pkcs8",
++		assertParameterSet(parameterSet);
++		return await getMLDSASubtle().importKey(
++			format,
+ 			toBufferSource(privateKey),
+ 			{
+ 				name: parameterSet,
+@@ -54,12 +209,14 @@ export const mlDsa = {
+ 		);
+ 	},
+ 	importPublicKey: async (
+-		publicKey: ArrayBuffer | TypedArray,
++		publicKey: ArrayBuffer | ArrayBufferView,
+ 		parameterSet: MLDSAParameterSet,
+ 		extractable = false,
++		format: PQPublicKeyFormat = "spki",
+ 	): Promise<CryptoKey> => {
+-		return await getWebcryptoSubtle().importKey(
+-			"spki",
++		assertParameterSet(parameterSet);
++		return await getMLDSASubtle().importKey(
++			format,
+ 			toBufferSource(publicKey),
+ 			{
+ 				name: parameterSet,
+@@ -68,22 +225,46 @@ export const mlDsa = {
+ 			["verify"],
+ 		);
+ 	},
++	importJwk: async (
++		jwk: AKPJsonWebKey,
++		parameterSet?: MLDSAParameterSet,
++		extractable = false,
++	): Promise<CryptoKey> => {
++		const resolvedParameterSet = resolveJwkParameterSet(jwk, parameterSet);
++		const isPrivate = jwk.priv !== undefined;
++		return await getMLDSASubtle().importKey(
++			"jwk",
++			jwk,
++			{
++				name: resolvedParameterSet,
++			},
++			extractable,
++			isPrivate ? ["sign"] : ["verify"],
++		);
++	},
++	getPublicKey: async (privateKey: CryptoKey): Promise<CryptoKey> => {
++		parameterSetOf(privateKey);
++		const subtle = getMLDSASubtle();
++		if (typeof subtle.getPublicKey !== "function") {
++			throw new DOMException(
++				"ML-DSA getPublicKey is not supported: crypto.subtle.getPublicKey is not available in this runtime",
++				"NotSupportedError",
++			);
++		}
++		return await subtle.getPublicKey(privateKey, ["verify"]);
++	},
+ 	// Pure ML-DSA. Without a context, Web Crypto uses the empty context.
+ 	sign: async (
+ 		privateKey: CryptoKey,
+-		data: ArrayBuffer | TypedArray | string,
++		data: ArrayBuffer | ArrayBufferView | string,
+ 		{
+ 			context,
+ 		}: {
+-			context?: ArrayBuffer | TypedArray;
++			context?: ArrayBuffer | ArrayBufferView | string;
+ 		} = {},
+ 	): Promise<ArrayBuffer> => {
+-		const params: MLDSAParams = {
+-			name: parameterSetOf(privateKey),
+-			context: context && toBufferSource(context),
+-		};
+-		return await getWebcryptoSubtle().sign(
+-			params,
++		return await getMLDSASubtle().sign(
++			toParams(privateKey, context),
+ 			privateKey,
+ 			toBufferSource(data),
+ 		);
+@@ -95,29 +276,25 @@ export const mlDsa = {
+ 			data,
+ 			context,
+ 		}: {
+-			signature: ArrayBuffer | TypedArray;
+-			data: ArrayBuffer | TypedArray | string;
+-			context?: ArrayBuffer | TypedArray;
++			signature: ArrayBuffer | ArrayBufferView;
++			data: ArrayBuffer | ArrayBufferView | string;
++			context?: ArrayBuffer | ArrayBufferView | string;
+ 		},
+ 	): Promise<boolean> => {
+-		const params: MLDSAParams = {
+-			name: parameterSetOf(publicKey),
+-			context: context && toBufferSource(context),
+-		};
+-		return await getWebcryptoSubtle().verify(
+-			params,
++		return await getMLDSASubtle().verify(
++			toParams(publicKey, context),
+ 			publicKey,
+ 			toBufferSource(signature),
+ 			toBufferSource(data),
+ 		);
+ 	},
+-	exportKey: async <E extends Exclude<ExportKeyFormat, "raw">>(
++	exportKey: async <E extends PQExportKeyFormat>(
+ 		key: CryptoKey,
+ 		format: E,
+-	): Promise<E extends "jwk" ? JsonWebKey : ArrayBuffer> => {
+-		return (await getWebcryptoSubtle().exportKey(
+-			format,
+-			key,
+-		)) as E extends "jwk" ? JsonWebKey : ArrayBuffer;
++	): Promise<E extends "jwk" ? AKPJsonWebKey : ArrayBuffer> => {
++		parameterSetOf(key);
++		return (await getMLDSASubtle().exportKey(format, key)) as E extends "jwk"
++			? AKPJsonWebKey
++			: ArrayBuffer;
+ 	},
+ };
+diff --git a/src/ml-kem.test.ts b/src/ml-kem.test.ts
+index a3df83b..465827e 100644
+--- a/src/ml-kem.test.ts
++++ b/src/ml-kem.test.ts
+@@ -16,6 +16,16 @@ const mlKem512 = (await crypto.subtle
+ const hybridKEM = (await crypto.subtle
+ 	.generateKey("MLKEM768-X25519", false, kemUsages)
+ 	.catch(() => null)) as CryptoKeyPair | null;
++const jwkSupported = supported
++	? await crypto.subtle
++			.generateKey("ML-KEM-768", true, kemUsages)
++			.then((kp) =>
++				crypto.subtle
++					.exportKey("jwk", (kp as CryptoKeyPair).publicKey)
++					.then(() => true),
++			)
++			.catch(() => false)
++	: false;
+ 
+ // Known-answer vectors from the Web Platform Tests (WebCryptoAPI/modern-algos).
+ // privateKey is the seed-only PKCS#8 encoding of the published 64-byte seed.
+@@ -132,8 +142,26 @@ const ciphertextLength = {
+ 	"ML-KEM-768": 1088,
+ 	"ML-KEM-1024": 1568,
+ };
++const rawPublicKeyLength = {
++	"ML-KEM-768": 1184,
++	"ML-KEM-1024": 1568,
++};
++
++function slicedView(bytes: Uint8Array) {
++	const padded = new Uint8Array(bytes.byteLength + 6);
++	padded.fill(0xaa);
++	padded.set(bytes, 3);
++	return padded.subarray(3, 3 + bytes.byteLength);
++}
+ 
+ describe.runIf(supported)("mlKem", () => {
++	it("reports runtime support accurately", async () => {
++		expect(await mlKem.isSupported()).toBe(true);
++		expect(await mlKem.isSupported("ML-KEM-768")).toBe(true);
++		expect(await mlKem.isSupported("ML-KEM-1024")).toBe(true);
++		expect(await mlKem.isSupported("ML-KEM-512" as any)).toBe(false);
++	});
++
+ 	it.each(["ML-KEM-768", "ML-KEM-1024"] as const)(
+ 		"decapsulates a known ciphertext to the known shared key (%s)",
+ 		async (parameterSet) => {
+@@ -167,12 +195,225 @@ describe.runIf(supported)("mlKem", () => {
+ 		},
+ 	);
+ 
++	it("generates non-extractable in-memory CryptoKeyPair by default", async () => {
++		const { privateKey, publicKey } = await mlKem.generateCryptoKeyPair();
++		expect(privateKey.algorithm.name).toBe("ML-KEM-768");
++		expect(privateKey.extractable).toBe(false);
++		const { sharedKey, ciphertext } = await mlKem.encapsulate(publicKey);
++		const decapsulated = await mlKem.decapsulate(privateKey, ciphertext);
++		expect(hex.encode(decapsulated)).toBe(hex.encode(sharedKey));
++		await expect(mlKem.exportKey(privateKey, "pkcs8")).rejects.toMatchObject({
++			name: "InvalidAccessError",
++		});
++	});
++
++	it("encapsulates and decapsulates directly to a non-extractable HKDF CryptoKey", async () => {
++		const { privateKey, publicKey } = await mlKem.generateCryptoKeyPair();
++		const spki = await mlKem.exportKey(publicKey, "spki");
++		const { sharedKey: senderHkdf, ciphertext } =
++			await mlKem.encapsulateKey(publicKey);
++		const recipientHkdf = await mlKem.decapsulateKey(privateKey, ciphertext);
++
++		expect(senderHkdf.algorithm.name).toBe("HKDF");
++		expect(senderHkdf.extractable).toBe(false);
++		expect(recipientHkdf.algorithm.name).toBe("HKDF");
++		expect(recipientHkdf.extractable).toBe(false);
++
++		const salt = new Uint8Array(ciphertext.byteLength + spki.byteLength);
++		salt.set(new Uint8Array(ciphertext), 0);
++		salt.set(new Uint8Array(spki), ciphertext.byteLength);
++		const info = new TextEncoder().encode("better-auth-test ML-KEM-768");
++
++		const encryptKey = await crypto.subtle.deriveKey(
++			{ name: "HKDF", hash: "SHA-256", salt, info },
++			senderHkdf,
++			{ name: "AES-GCM", length: 256 },
++			false,
++			["encrypt"],
++		);
++		const decryptKey = await crypto.subtle.deriveKey(
++			{ name: "HKDF", hash: "SHA-256", salt, info },
++			recipientHkdf,
++			{ name: "AES-GCM", length: 256 },
++			false,
++			["decrypt"],
++		);
++
++		const iv = crypto.getRandomValues(new Uint8Array(12));
++		const encrypted = await crypto.subtle.encrypt(
++			{ name: "AES-GCM", iv, additionalData: ciphertext },
++			encryptKey,
++			new TextEncoder().encode("post-quantum payload"),
++		);
++		const decrypted = await crypto.subtle.decrypt(
++			{ name: "AES-GCM", iv, additionalData: ciphertext },
++			decryptKey,
++			encrypted,
++		);
++		expect(new TextDecoder().decode(decrypted)).toBe("post-quantum payload");
++	});
++
++	it("encapsulates and decapsulates directly to a custom AES-GCM key", async () => {
++		const { privateKey, publicKey } =
++			await mlKem.generateCryptoKeyPair("ML-KEM-1024");
++		const { sharedKey: encKey, ciphertext } = await mlKem.encapsulateKey(
++			publicKey,
++			{
++				sharedKeyAlgorithm: { name: "AES-GCM", length: 256 },
++				keyUsages: ["encrypt"],
++			},
++		);
++		const decKey = await mlKem.decapsulateKey(privateKey, ciphertext, {
++			sharedKeyAlgorithm: { name: "AES-GCM", length: 256 },
++			keyUsages: ["decrypt"],
++		});
++		const iv = crypto.getRandomValues(new Uint8Array(12));
++		const encrypted = await crypto.subtle.encrypt(
++			{ name: "AES-GCM", iv },
++			encKey,
++			new TextEncoder().encode("direct key"),
++		);
++		const decrypted = await crypto.subtle.decrypt(
++			{ name: "AES-GCM", iv },
++			decKey,
++			encrypted,
++		);
++		expect(new TextDecoder().decode(decrypted)).toBe("direct key");
++	});
++
+ 	it("defaults to ML-KEM-768", async () => {
+ 		const { publicKey } = await mlKem.generateKeyPair();
+ 		const key = await mlKem.importPublicKey(publicKey, "ML-KEM-768");
+ 		expect(key.algorithm.name).toBe("ML-KEM-768");
+ 	});
+ 
++	it.each(["ML-KEM-768", "ML-KEM-1024"] as const)(
++		"exports and imports pkcs8, spki, raw-seed, and raw-public keys (%s)",
++		async (parameterSet) => {
++			const { privateKey, publicKey } = await mlKem.generateCryptoKeyPair(
++				parameterSet,
++				true,
++			);
++			const [pkcs8, spki, rawSeed, rawPublic] = await Promise.all([
++				mlKem.exportKey(privateKey, "pkcs8"),
++				mlKem.exportKey(publicKey, "spki"),
++				mlKem.exportKey(privateKey, "raw-seed"),
++				mlKem.exportKey(publicKey, "raw-public"),
++			]);
++			expect(rawSeed.byteLength).toBe(64);
++			expect(rawPublic.byteLength).toBe(rawPublicKeyLength[parameterSet]);
++
++			const fromSeed = await mlKem.importPrivateKey(
++				rawSeed,
++				parameterSet,
++				true,
++				"raw-seed",
++			);
++			const fromRawPub = await mlKem.importPublicKey(
++				rawPublic,
++				parameterSet,
++				true,
++				"raw-public",
++			);
++			expect(hex.encode(await mlKem.exportKey(fromSeed, "pkcs8"))).toBe(
++				hex.encode(pkcs8),
++			);
++			expect(hex.encode(await mlKem.exportKey(fromRawPub, "spki"))).toBe(
++				hex.encode(spki),
++			);
++
++			const { sharedKey, ciphertext } = await mlKem.encapsulate(fromRawPub);
++			const decapsulated = await mlKem.decapsulate(fromSeed, ciphertext);
++			expect(hex.encode(decapsulated)).toBe(hex.encode(sharedKey));
++		},
++	);
++
++	it("derives the public key from a non-extractable private key via getPublicKey", async () => {
++		const { privateKey, publicKey } = await mlKem.generateCryptoKeyPair(
++			"ML-KEM-768",
++			false,
++		);
++		const derivedPublicKey = await mlKem.getPublicKey(privateKey);
++		expect(derivedPublicKey.type).toBe("public");
++		expect(hex.encode(await mlKem.exportKey(derivedPublicKey, "spki"))).toBe(
++			hex.encode(await mlKem.exportKey(publicKey, "spki")),
++		);
++		const { sharedKey, ciphertext } = await mlKem.encapsulate(derivedPublicKey);
++		expect(hex.encode(await mlKem.decapsulate(privateKey, ciphertext))).toBe(
++			hex.encode(sharedKey),
++		);
++	});
++
++	it.runIf(jwkSupported)(
++		"exports and imports public and private AKP JWKs (including subset key_ops)",
++		async () => {
++			const { privateKey, publicKey } = await mlKem.generateCryptoKeyPair(
++				"ML-KEM-768",
++				true,
++			);
++			const publicJwk = await mlKem.exportKey(publicKey, "jwk");
++			const privateJwk = await mlKem.exportKey(privateKey, "jwk");
++			expect(publicJwk).toMatchObject({ kty: "AKP", alg: "ML-KEM-768" });
++			expect(typeof publicJwk.pub).toBe("string");
++			expect(typeof privateJwk.priv).toBe("string");
++
++			const importedPub = await mlKem.importJwk(publicJwk);
++			const importedPriv = await mlKem.importJwk(privateJwk, "ML-KEM-768");
++			const { sharedKey, ciphertext } = await mlKem.encapsulate(importedPub);
++			expect(
++				hex.encode(await mlKem.decapsulate(importedPriv, ciphertext)),
++			).toBe(hex.encode(sharedKey));
++
++			// JWK restricted to encapsulateBits only still imports cleanly.
++			const bitsOnlyPub = await mlKem.importJwk({
++				...publicJwk,
++				key_ops: ["encapsulateBits"],
++			});
++			const bitsRes = await mlKem.encapsulate(bitsOnlyPub);
++			expect(
++				hex.encode(await mlKem.decapsulate(importedPriv, bitsRes.ciphertext)),
++			).toBe(hex.encode(bitsRes.sharedKey));
++		},
++	);
++
++	it("rejects invalid or disallowed JWKs", async () => {
++		await expect(
++			mlKem.importJwk({ kty: "OKP", alg: "ML-KEM-768", pub: "AAAA" }),
++		).rejects.toMatchObject({ name: "DataError" });
++		await expect(
++			mlKem.importJwk({ kty: "AKP", pub: "AAAA" }),
++		).rejects.toMatchObject({ name: "DataError" });
++		await expect(
++			mlKem.importJwk({ kty: "AKP", alg: "ML-KEM-512", pub: "AAAA" }),
++		).rejects.toThrow("Expected ML-KEM-768 or ML-KEM-1024, got ML-KEM-512");
++		await expect(
++			mlKem.importJwk(
++				{ kty: "AKP", alg: "ML-KEM-768", pub: "AAAA" },
++				"ML-KEM-1024",
++			),
++		).rejects.toMatchObject({ name: "DataError" });
++	});
++
++	it("accepts sub-sliced Uint8Array views and DataView inputs", async () => {
++		const vector = vectors["ML-KEM-768"];
++		const privateKey = await mlKem.importPrivateKey(
++			slicedView(vector.privateKey),
++			"ML-KEM-768",
++		);
++		const sharedKeyFromSlice = await mlKem.decapsulate(
++			privateKey,
++			slicedView(vector.ciphertext),
++		);
++		expect(hex.encode(sharedKeyFromSlice)).toBe(vector.sharedKey);
++
++		const ctSlice = slicedView(vector.ciphertext);
++		const sharedKeyFromDataView = await mlKem.decapsulate(
++			privateKey,
++			new DataView(ctSlice.buffer, ctSlice.byteOffset, ctSlice.byteLength),
++		);
++		expect(hex.encode(sharedKeyFromDataView)).toBe(vector.sharedKey);
++	});
++
+ 	it("returns a different shared key for a modified ciphertext", async () => {
+ 		const vector = vectors["ML-KEM-768"];
+ 		const privateKey = await mlKem.importPrivateKey(
+@@ -195,32 +436,92 @@ describe.runIf(supported)("mlKem", () => {
+ 		).rejects.toMatchObject({ name: "OperationError" });
+ 	});
+ 
+-	it("rejects a key of another parameter set", async () => {
++	it("rejects wrong key types for encapsulate, decapsulate, and getPublicKey", async () => {
++		const { privateKey, publicKey } = await mlKem.generateCryptoKeyPair();
++		const { ciphertext } = await mlKem.encapsulate(publicKey);
++		await expect(mlKem.encapsulate(privateKey)).rejects.toMatchObject({
++			name: "InvalidAccessError",
++		});
++		await expect(
++			mlKem.decapsulate(publicKey, ciphertext),
++		).rejects.toMatchObject({ name: "InvalidAccessError" });
++		await expect(mlKem.getPublicKey(publicKey)).rejects.toMatchObject({
++			name: "InvalidAccessError",
++		});
++	});
++
++	it("rejects keys encoded for another parameter set", async () => {
++		const { publicKey } = await mlKem.generateKeyPair("ML-KEM-768");
+ 		await expect(
+ 			mlKem.importPrivateKey(vectors["ML-KEM-768"].privateKey, "ML-KEM-1024"),
+ 		).rejects.toMatchObject({ name: "DataError" });
++		await expect(
++			mlKem.importPublicKey(publicKey, "ML-KEM-1024"),
++		).rejects.toMatchObject({ name: "DataError" });
++	});
++
++	it("rejects unsupported parameter sets at runtime", async () => {
++		await expect(mlKem.generateKeyPair("ML-KEM-512" as any)).rejects.toThrow(
++			"Expected ML-KEM-768 or ML-KEM-1024, got ML-KEM-512",
++		);
++		await expect(
++			mlKem.generateCryptoKeyPair("MLKEM768-X25519" as any),
++		).rejects.toThrow(
++			"Expected ML-KEM-768 or ML-KEM-1024, got MLKEM768-X25519",
++		);
++		await expect(
++			mlKem.importPrivateKey(
++				vectors["ML-KEM-768"].privateKey,
++				"ML-KEM-512" as any,
++			),
++		).rejects.toThrow("Expected ML-KEM-768 or ML-KEM-1024, got ML-KEM-512");
++		await expect(
++			mlKem.importPublicKey(new Uint8Array(1206), "ML-KEM-512" as any),
++		).rejects.toThrow("Expected ML-KEM-768 or ML-KEM-1024, got ML-KEM-512");
+ 	});
+ 
+-	it("rejects a key of another algorithm", async () => {
++	it("rejects a key of another algorithm across all key operations", async () => {
+ 		const ecdh = await crypto.subtle.generateKey(
+ 			{ name: "ECDH", namedCurve: "P-256" },
+-			false,
++			true,
+ 			["deriveBits"],
+ 		);
+-		await expect(mlKem.encapsulate(ecdh.publicKey)).rejects.toThrow(
+-			"Expected an ML-KEM-768 or ML-KEM-1024 key, got ECDH",
+-		);
++		const msg = "Expected an ML-KEM-768 or ML-KEM-1024 key, got ECDH";
++		await expect(mlKem.encapsulate(ecdh.publicKey)).rejects.toThrow(msg);
++		await expect(mlKem.encapsulateKey(ecdh.publicKey)).rejects.toThrow(msg);
++		await expect(
++			mlKem.decapsulate(ecdh.privateKey, vectors["ML-KEM-768"].ciphertext),
++		).rejects.toThrow(msg);
++		await expect(
++			mlKem.decapsulateKey(ecdh.privateKey, vectors["ML-KEM-768"].ciphertext),
++		).rejects.toThrow(msg);
++		await expect(mlKem.exportKey(ecdh.publicKey, "spki")).rejects.toThrow(msg);
++		await expect(mlKem.getPublicKey(ecdh.privateKey)).rejects.toThrow(msg);
+ 	});
+ 
+ 	it.runIf(mlKem512)("rejects an ML-KEM-512 key", async () => {
+-		await expect(mlKem.encapsulate(mlKem512!.publicKey)).rejects.toThrow(
+-			"Expected an ML-KEM-768 or ML-KEM-1024 key, got ML-KEM-512",
++		const msg = "Expected an ML-KEM-768 or ML-KEM-1024 key, got ML-KEM-512";
++		await expect(mlKem.encapsulate(mlKem512!.publicKey)).rejects.toThrow(msg);
++		await expect(
++			mlKem.decapsulate(mlKem512!.privateKey, vectors["ML-KEM-768"].ciphertext),
++		).rejects.toThrow(msg);
++		await expect(mlKem.exportKey(mlKem512!.publicKey, "spki")).rejects.toThrow(
++			msg,
+ 		);
+ 	});
+ 
+ 	it.runIf(hybridKEM)("rejects a hybrid KEM key", async () => {
+-		await expect(mlKem.encapsulate(hybridKEM!.publicKey)).rejects.toThrow(
+-			"Expected an ML-KEM-768 or ML-KEM-1024 key, got MLKEM768-X25519",
++		const msg =
++			"Expected an ML-KEM-768 or ML-KEM-1024 key, got MLKEM768-X25519";
++		await expect(mlKem.encapsulate(hybridKEM!.publicKey)).rejects.toThrow(msg);
++		await expect(
++			mlKem.decapsulate(
++				hybridKEM!.privateKey,
++				vectors["ML-KEM-768"].ciphertext,
++			),
++		).rejects.toThrow(msg);
++		await expect(mlKem.exportKey(hybridKEM!.publicKey, "spki")).rejects.toThrow(
++			msg,
+ 		);
+ 	});
+ });
+@@ -230,13 +531,28 @@ describe("mlKem without runtime support", () => {
+ 		vi.unstubAllGlobals();
+ 	});
+ 
+-	it("fails at the call with a factual error", async () => {
++	it("fails at the call with a NotSupportedError DOMException", async () => {
+ 		vi.stubGlobal("crypto", { subtle: {} });
+ 		const message =
+-			"ML-KEM is not supported: crypto.subtle.encapsulateBits is not available in this runtime";
+-		await expect(mlKem.generateKeyPair()).rejects.toThrow(message);
++			"ML-KEM is not supported: crypto.subtle.encapsulateBits and decapsulateBits are not available in this runtime";
++		expect(await mlKem.isSupported()).toBe(false);
++		await expect(mlKem.generateKeyPair()).rejects.toMatchObject({
++			name: "NotSupportedError",
++			message,
++		});
+ 		await expect(
+ 			mlKem.importPublicKey(new Uint8Array(1206), "ML-KEM-768"),
+-		).rejects.toThrow(message);
++		).rejects.toMatchObject({
++			name: "NotSupportedError",
++			message,
++		});
++	});
++
++	it("fails when decapsulateBits is missing", async () => {
++		vi.stubGlobal("crypto", { subtle: { encapsulateBits: () => {} } });
++		expect(await mlKem.isSupported()).toBe(false);
++		await expect(mlKem.generateKeyPair()).rejects.toMatchObject({
++			name: "NotSupportedError",
++		});
+ 	});
+ });
+diff --git a/src/ml-kem.ts b/src/ml-kem.ts
+index fdf1984..9acd3d1 100644
+--- a/src/ml-kem.ts
++++ b/src/ml-kem.ts
+@@ -1,22 +1,70 @@
+-import type { ExportKeyFormat, MLKEMParameterSet, TypedArray } from "./type";
++import type {
++	AKPJsonWebKey,
++	MLKEMParameterSet,
++	PQExportKeyFormat,
++	PQPrivateKeyFormat,
++	PQPublicKeyFormat,
++} from "./type";
+ import { toBufferSource } from "./bytes";
+ import { getWebcryptoSubtle } from "./index";
+ 
+-// TypeScript's DOM types do not declare the KEM methods or key usages yet.
+-type KEMUsage = "encapsulateBits" | "decapsulateBits";
+-type KEMSubtle = SubtleCrypto & {
++export type {
++	AKPJsonWebKey,
++	MLKEMParameterSet,
++	PQExportKeyFormat,
++	PQPrivateKeyFormat,
++	PQPublicKeyFormat,
++};
++
++// TypeScript's DOM types do not declare the modern KEM methods or formats yet.
++type KEMUsage =
++	| "encapsulateBits"
++	| "decapsulateBits"
++	| "encapsulateKey"
++	| "decapsulateKey";
++
++type SubtleCryptoConstructor = {
++	supports?: (
++		operation: string,
++		algorithm: AlgorithmIdentifier,
++		lengthOrAdditionalAlgorithm?: number | AlgorithmIdentifier | null,
++	) => boolean;
++};
++
++type KEMSharedKeyAlgorithm =
++	| AlgorithmIdentifier
++	| AesDerivedKeyParams
++	| HmacImportParams;
++
++type KEMSubtle = Omit<SubtleCrypto, "importKey" | "exportKey"> & {
+ 	generateKey(
+ 		algorithm: AlgorithmIdentifier,
+ 		extractable: boolean,
+ 		keyUsages: KEMUsage[],
+ 	): Promise<CryptoKeyPair>;
+ 	importKey(
+-		format: "pkcs8" | "spki",
++		format: "jwk",
++		keyData: AKPJsonWebKey,
++		algorithm: AlgorithmIdentifier,
++		extractable: boolean,
++		keyUsages: KEMUsage[],
++	): Promise<CryptoKey>;
++	importKey(
++		format: "pkcs8" | "spki" | "raw-seed" | "raw-public",
+ 		keyData: BufferSource,
+ 		algorithm: AlgorithmIdentifier,
+ 		extractable: boolean,
+ 		keyUsages: KEMUsage[],
+ 	): Promise<CryptoKey>;
++	exportKey(format: "jwk", key: CryptoKey): Promise<AKPJsonWebKey>;
++	exportKey(
++		format: Exclude<PQExportKeyFormat, "jwk">,
++		key: CryptoKey,
++	): Promise<ArrayBuffer>;
++	exportKey(
++		format: PQExportKeyFormat,
++		key: CryptoKey,
++	): Promise<AKPJsonWebKey | ArrayBuffer>;
+ 	encapsulateBits(
+ 		algorithm: AlgorithmIdentifier,
+ 		encapsulationKey: CryptoKey,
+@@ -26,44 +74,144 @@ type KEMSubtle = SubtleCrypto & {
+ 		decapsulationKey: CryptoKey,
+ 		ciphertext: BufferSource,
+ 	): Promise<ArrayBuffer>;
++	encapsulateKey(
++		encapsulationAlgorithm: AlgorithmIdentifier,
++		encapsulationKey: CryptoKey,
++		sharedKeyAlgorithm: KEMSharedKeyAlgorithm,
++		extractable: boolean,
++		keyUsages: KeyUsage[],
++	): Promise<{ sharedKey: CryptoKey; ciphertext: ArrayBuffer }>;
++	decapsulateKey(
++		decapsulationAlgorithm: AlgorithmIdentifier,
++		decapsulationKey: CryptoKey,
++		ciphertext: BufferSource,
++		sharedKeyAlgorithm: KEMSharedKeyAlgorithm,
++		extractable: boolean,
++		keyUsages: KeyUsage[],
++	): Promise<CryptoKey>;
++	getPublicKey?: (key: CryptoKey, keyUsages: KEMUsage[]) => Promise<CryptoKey>;
+ };
+ 
+-function getKEMSubtle() {
+-	const subtle = getWebcryptoSubtle() as KEMSubtle;
+-	if (typeof subtle.encapsulateBits !== "function") {
+-		throw new Error(
+-			"ML-KEM is not supported: crypto.subtle.encapsulateBits is not available in this runtime",
+-		);
+-	}
+-	return subtle;
+-}
+-
+ const parameterSets: Record<MLKEMParameterSet, true> = {
+ 	"ML-KEM-768": true,
+ 	"ML-KEM-1024": true,
+ };
+ 
++function assertParameterSet(
++	parameterSet: string,
++): asserts parameterSet is MLKEMParameterSet {
++	if (!Object.hasOwn(parameterSets, parameterSet)) {
++		throw new TypeError(
++			`Expected ML-KEM-768 or ML-KEM-1024, got ${parameterSet}`,
++		);
++	}
++}
++
+ // Take the parameter set from the key, but never run another algorithm.
+-function parameterSetOf(key: CryptoKey) {
++function parameterSetOf(key: CryptoKey): MLKEMParameterSet {
+ 	const { name } = key.algorithm;
+ 	if (!Object.hasOwn(parameterSets, name)) {
+ 		throw new TypeError(
+ 			`Expected an ML-KEM-768 or ML-KEM-1024 key, got ${name}`,
+ 		);
+ 	}
+-	return name;
++	return name as MLKEMParameterSet;
++}
++
++function getKEMSubtle(): KEMSubtle {
++	const subtle = getWebcryptoSubtle() as unknown as KEMSubtle;
++	if (
++		typeof subtle.encapsulateBits !== "function" ||
++		typeof subtle.decapsulateBits !== "function"
++	) {
++		throw new DOMException(
++			"ML-KEM is not supported: crypto.subtle.encapsulateBits and decapsulateBits are not available in this runtime",
++			"NotSupportedError",
++		);
++	}
++	return subtle;
++}
++
++function resolveJwkParameterSet(
++	jwk: AKPJsonWebKey,
++	parameterSet?: MLKEMParameterSet,
++): MLKEMParameterSet {
++	if (jwk.kty !== "AKP") {
++		throw new DOMException(
++			`Expected an AKP JWK, got ${String(jwk.kty)}`,
++			"DataError",
++		);
++	}
++	if (parameterSet !== undefined) {
++		assertParameterSet(parameterSet);
++		if (jwk.alg !== undefined && jwk.alg !== parameterSet) {
++			throw new DOMException(
++				`Expected a ${parameterSet} JWK, got ${jwk.alg}`,
++				"DataError",
++			);
++		}
++		return parameterSet;
++	}
++	if (typeof jwk.alg !== "string") {
++		throw new DOMException(
++			"ML-KEM JWK must specify an alg parameter or pass parameterSet",
++			"DataError",
++		);
++	}
++	assertParameterSet(jwk.alg);
++	return jwk.alg;
+ }
+ 
++const generateCryptoKeyPair = async (
++	parameterSet: MLKEMParameterSet = "ML-KEM-768",
++	extractable = false,
++): Promise<CryptoKeyPair> => {
++	assertParameterSet(parameterSet);
++	const subtle = getKEMSubtle();
++	return await subtle.generateKey(
++		{
++			name: parameterSet,
++		},
++		extractable,
++		["encapsulateBits", "decapsulateBits", "encapsulateKey", "decapsulateKey"],
++	);
++};
++
+ export const mlKem = {
++	isSupported: async (
++		parameterSet: MLKEMParameterSet = "ML-KEM-768",
++	): Promise<boolean> => {
++		if (!Object.hasOwn(parameterSets, parameterSet)) {
++			return false;
++		}
++		let subtle: KEMSubtle;
++		try {
++			subtle = getKEMSubtle();
++		} catch {
++			return false;
++		}
++		const ctor = subtle.constructor as SubtleCryptoConstructor | undefined;
++		if (typeof ctor?.supports === "function") {
++			return (
++				ctor.supports("generateKey", parameterSet) &&
++				ctor.supports("encapsulateBits", parameterSet) &&
++				ctor.supports("decapsulateBits", parameterSet)
++			);
++		}
++		try {
++			await subtle.generateKey({ name: parameterSet }, false, [
++				"encapsulateBits",
++				"decapsulateBits",
++			]);
++			return true;
++		} catch {
++			return false;
++		}
++	},
++	generateCryptoKeyPair,
+ 	generateKeyPair: async (parameterSet: MLKEMParameterSet = "ML-KEM-768") => {
+ 		const subtle = getKEMSubtle();
+-		const keyPair = await subtle.generateKey(
+-			{
+-				name: parameterSet,
+-			},
+-			true,
+-			["encapsulateBits", "decapsulateBits"],
+-		);
++		const keyPair = await generateCryptoKeyPair(parameterSet, true);
+ 		const [privateKey, publicKey] = await Promise.all([
+ 			subtle.exportKey("pkcs8", keyPair.privateKey),
+ 			subtle.exportKey("spki", keyPair.publicKey),
+@@ -71,35 +219,76 @@ export const mlKem = {
+ 		return { privateKey, publicKey };
+ 	},
+ 	importPrivateKey: async (
+-		privateKey: ArrayBuffer | TypedArray,
++		privateKey: ArrayBuffer | ArrayBufferView,
+ 		parameterSet: MLKEMParameterSet,
+ 		extractable = false,
++		format: PQPrivateKeyFormat = "pkcs8",
+ 	): Promise<CryptoKey> => {
++		assertParameterSet(parameterSet);
+ 		return await getKEMSubtle().importKey(
+-			"pkcs8",
++			format,
+ 			toBufferSource(privateKey),
+ 			{
+ 				name: parameterSet,
+ 			},
+ 			extractable,
+-			["decapsulateBits"],
++			["decapsulateBits", "decapsulateKey"],
+ 		);
+ 	},
+ 	importPublicKey: async (
+-		publicKey: ArrayBuffer | TypedArray,
++		publicKey: ArrayBuffer | ArrayBufferView,
+ 		parameterSet: MLKEMParameterSet,
+ 		extractable = false,
++		format: PQPublicKeyFormat = "spki",
+ 	): Promise<CryptoKey> => {
++		assertParameterSet(parameterSet);
+ 		return await getKEMSubtle().importKey(
+-			"spki",
++			format,
+ 			toBufferSource(publicKey),
+ 			{
+ 				name: parameterSet,
+ 			},
+ 			extractable,
+-			["encapsulateBits"],
++			["encapsulateBits", "encapsulateKey"],
+ 		);
+ 	},
++	importJwk: async (
++		jwk: AKPJsonWebKey,
++		parameterSet?: MLKEMParameterSet,
++		extractable = false,
++	): Promise<CryptoKey> => {
++		const resolvedParameterSet = resolveJwkParameterSet(jwk, parameterSet);
++		const isPrivate = jwk.priv !== undefined;
++		const defaultUsages: KEMUsage[] = isPrivate
++			? ["decapsulateBits", "decapsulateKey"]
++			: ["encapsulateBits", "encapsulateKey"];
++		const matchedUsages = Array.isArray(jwk.key_ops)
++			? defaultUsages.filter((usage) => jwk.key_ops?.includes(usage))
++			: defaultUsages;
++		return await getKEMSubtle().importKey(
++			"jwk",
++			jwk,
++			{
++				name: resolvedParameterSet,
++			},
++			extractable,
++			matchedUsages.length > 0 ? matchedUsages : defaultUsages,
++		);
++	},
++	getPublicKey: async (privateKey: CryptoKey): Promise<CryptoKey> => {
++		parameterSetOf(privateKey);
++		const subtle = getKEMSubtle();
++		if (typeof subtle.getPublicKey !== "function") {
++			throw new DOMException(
++				"ML-KEM getPublicKey is not supported: crypto.subtle.getPublicKey is not available in this runtime",
++				"NotSupportedError",
++			);
++		}
++		return await subtle.getPublicKey(privateKey, [
++			"encapsulateBits",
++			"encapsulateKey",
++		]);
++	},
+ 	encapsulate: async (publicKey: CryptoKey) => {
+ 		return await getKEMSubtle().encapsulateBits(
+ 			{
+@@ -110,7 +299,7 @@ export const mlKem = {
+ 	},
+ 	decapsulate: async (
+ 		privateKey: CryptoKey,
+-		ciphertext: ArrayBuffer | TypedArray,
++		ciphertext: ArrayBuffer | ArrayBufferView,
+ 	): Promise<ArrayBuffer> => {
+ 		return await getKEMSubtle().decapsulateBits(
+ 			{
+@@ -120,12 +309,73 @@ export const mlKem = {
+ 			toBufferSource(ciphertext),
+ 		);
+ 	},
+-	exportKey: async <E extends Exclude<ExportKeyFormat, "raw">>(
++	encapsulateKey: async (
++		publicKey: CryptoKey,
++		{
++			sharedKeyAlgorithm = "HKDF",
++			extractable = false,
++			keyUsages = ["deriveKey"],
++		}: {
++			sharedKeyAlgorithm?: KEMSharedKeyAlgorithm;
++			extractable?: boolean;
++			keyUsages?: KeyUsage[];
++		} = {},
++	): Promise<{ sharedKey: CryptoKey; ciphertext: ArrayBuffer }> => {
++		const subtle = getKEMSubtle();
++		if (typeof subtle.encapsulateKey !== "function") {
++			throw new DOMException(
++				"ML-KEM encapsulateKey is not supported: crypto.subtle.encapsulateKey is not available in this runtime",
++				"NotSupportedError",
++			);
++		}
++		return await subtle.encapsulateKey(
++			{
++				name: parameterSetOf(publicKey),
++			},
++			publicKey,
++			sharedKeyAlgorithm,
++			extractable,
++			keyUsages,
++		);
++	},
++	decapsulateKey: async (
++		privateKey: CryptoKey,
++		ciphertext: ArrayBuffer | ArrayBufferView,
++		{
++			sharedKeyAlgorithm = "HKDF",
++			extractable = false,
++			keyUsages = ["deriveKey"],
++		}: {
++			sharedKeyAlgorithm?: KEMSharedKeyAlgorithm;
++			extractable?: boolean;
++			keyUsages?: KeyUsage[];
++		} = {},
++	): Promise<CryptoKey> => {
++		const subtle = getKEMSubtle();
++		if (typeof subtle.decapsulateKey !== "function") {
++			throw new DOMException(
++				"ML-KEM decapsulateKey is not supported: crypto.subtle.decapsulateKey is not available in this runtime",
++				"NotSupportedError",
++			);
++		}
++		return await subtle.decapsulateKey(
++			{
++				name: parameterSetOf(privateKey),
++			},
++			privateKey,
++			toBufferSource(ciphertext),
++			sharedKeyAlgorithm,
++			extractable,
++			keyUsages,
++		);
++	},
++	exportKey: async <E extends PQExportKeyFormat>(
+ 		key: CryptoKey,
+ 		format: E,
+-	): Promise<E extends "jwk" ? JsonWebKey : ArrayBuffer> => {
++	): Promise<E extends "jwk" ? AKPJsonWebKey : ArrayBuffer> => {
++		parameterSetOf(key);
+ 		return (await getKEMSubtle().exportKey(format, key)) as E extends "jwk"
+-			? JsonWebKey
++			? AKPJsonWebKey
+ 			: ArrayBuffer;
+ 	},
+ };
+diff --git a/src/type.ts b/src/type.ts
+index dcf2c0a..dd5a195 100644
+--- a/src/type.ts
++++ b/src/type.ts
+@@ -36,6 +36,16 @@ export type EncodingFormat =
+ 	| "none";
+ export type ECDSACurve = "P-256" | "P-384" | "P-521";
+ export type ExportKeyFormat = "jwk" | "spki" | "pkcs8" | "raw";
++export type AKPJsonWebKey = JsonWebKey & {
++	pub?: string;
++	priv?: string;
++};
++export type PQExportKeyFormat =
++	| Exclude<ExportKeyFormat, "raw">
++	| "raw-public"
++	| "raw-seed";
++export type PQPrivateKeyFormat = "pkcs8" | "raw-seed";
++export type PQPublicKeyFormat = "spki" | "raw-public";
+ export type MLKEMParameterSet = "ML-KEM-768" | "ML-KEM-1024";
+ export type MLDSAParameterSet = "ML-DSA-44" | "ML-DSA-65" | "ML-DSA-87";
+ export type RSAModulusLength = 2048 | 3072 | 4096;

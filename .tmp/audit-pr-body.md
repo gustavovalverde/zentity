@@ -1,0 +1,3 @@
+The workspace security audit fails on every PR because the lockfile resolves vulnerable versions of tar, cross-spawn, and DOMPurify. Scoped overrides resolve cross-spawn to 7.1.2, Mermaid’s DOMPurify to 3.5.1, and both TensorFlow installer paths to tar 8.1.3. The audit passes with the existing Zod exception.
+
+Tar 8 replaced its Node stream interface with promise-based extraction. Small installer patches adapt the TensorFlow and node-pre-gyp call sites to the new API. A clean Node 26 install downloaded libtensorflow and unpacked the prebuilt binding. The web Docker build succeeded, and the runtime image executed a native tensor operation. Zentity’s image crop also passed on Node 26.

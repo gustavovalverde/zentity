@@ -1,0 +1,146 @@
+"use client";
+
+import { useAppKit, useAppKitAccount } from "@reown/appkit/react";
+import { Wallet } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import { toast } from "sonner";
+import { useChainId, useSignMessage } from "wagmi";
+
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
+import { Spinner } from "@/components/ui/spinner";
+import { asyncHandler } from "@/lib/async-handler";
+import { authClient } from "@/lib/auth/auth-client";
+import {
+  continueOAuthFlow,
+  hasOAuthParams,
+} from "@/lib/auth/oidc/oauth-post-login";
+import { redirectTo } from "@/lib/auth/redirect";
+import { prepareForNewSession } from "@/lib/auth/session-cleanup";
+import { isWalletRejection } from "@/lib/blockchain/tx-errors";
+
+type SignInStatus = "idle" | "connecting" | "ready" | "signing";
+
+export function WalletSignInButton() {
+  const { open } = useAppKit();
+  const { address, isConnected } = useAppKitAccount();
+  const chainId = useChainId();
+  const { mutateAsync: signMessage } = useSignMessage();
+
+  const [error, setError] = useState<string | null>(null);
+  const [status, setStatus] = useState<SignInStatus>("idle");
+
+  useEffect(() => {
+    if (isConnected && address && status === "connecting") {
+      setStatus("ready");
+      setError(null);
+    }
+  }, [isConnected, address, status]);
+
+  const handleConnect = useCallback(() => {
+    setStatus("connecting");
+    setError(null);
+    open().catch((err) => {
+      setStatus("idle");
+      const message =
+        err instanceof Error ? err.message : "Failed to open wallet modal.";
+      setError(message);
+    });
+  }, [open]);
+
+  const handleSignIn = useCallback(async () => {
+    if (!(isConnected && address)) {
+      setError("Please connect your wallet first.");
+      return;
+    }
+
+    prepareForNewSession();
+    setStatus("signing");
+    setError(null);
+
+    try {
+      await authClient.signIn.siwe({
+        address,
+        chainId,
+        signMessage: (message) => signMessage({ message }),
+      });
+
+      if (hasOAuthParams()) {
+        const oauthRedirect = await continueOAuthFlow();
+        if (oauthRedirect) {
+          toast.success("Signed in successfully!");
+          redirectTo(oauthRedirect);
+          return;
+        }
+      }
+
+      toast.success("Signed in successfully!");
+      redirectTo("/dashboard");
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : "Wallet sign-in failed.";
+
+      if (isWalletRejection(err)) {
+        setError("Sign-in was cancelled. Please try again.");
+      } else {
+        setError(message);
+        toast.error("Sign in failed", { description: message });
+      }
+
+      setStatus(isConnected && address ? "ready" : "idle");
+    }
+  }, [address, chainId, isConnected, signMessage]);
+
+  const isLoading = status === "signing";
+  const isReady = isConnected && address;
+
+  return (
+    <div className="space-y-2">
+      {error ? (
+        <Alert variant="destructive">
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      ) : null}
+
+      {isReady ? (
+        <div className="space-y-2">
+          <Button
+            className="w-full"
+            disabled={isLoading}
+            onClick={asyncHandler(handleSignIn)}
+            variant="outline"
+          >
+            {isLoading ? (
+              <Spinner aria-hidden="true" className="mr-2" size="sm" />
+            ) : (
+              <Wallet className="mr-2 h-4 w-4" />
+            )}
+            Sign in as {address.slice(0, 6)}...{address.slice(-4)}
+          </Button>
+          <button
+            className="w-full text-center text-muted-foreground text-xs hover:underline"
+            disabled={isLoading}
+            onClick={handleConnect}
+            type="button"
+          >
+            Change wallet
+          </button>
+        </div>
+      ) : (
+        <Button
+          className="w-full"
+          disabled={status === "connecting"}
+          onClick={handleConnect}
+          variant="outline"
+        >
+          {status === "connecting" ? (
+            <Spinner aria-hidden="true" className="mr-2" size="sm" />
+          ) : (
+            <Wallet className="mr-2 h-4 w-4" />
+          )}
+          {status === "connecting" ? "Connecting..." : "Sign in with Wallet"}
+        </Button>
+      )}
+    </div>
+  );
+}

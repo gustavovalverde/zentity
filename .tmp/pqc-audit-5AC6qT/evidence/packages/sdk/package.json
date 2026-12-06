@@ -1,0 +1,132 @@
+{
+  "name": "@zentity/sdk",
+  "version": "0.1.0",
+  "description": "Zentity SDK for agents, relying parties, and installed apps: first-party OAuth, DPoP, CIBA approvals, proof-of-human, and x402 payments.",
+  "license": "SEE LICENSE IN LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/gustavovalverde/zentity.git",
+    "directory": "packages/sdk"
+  },
+  "homepage": "https://github.com/gustavovalverde/zentity/tree/main/packages/sdk#readme",
+  "bugs": {
+    "url": "https://github.com/gustavovalverde/zentity/issues"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=24"
+  },
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "!dist/**/*.map",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "PATENTS",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "scripts": {
+    "build": "tsdown",
+    "build:watch": "tsdown --watch",
+    "clean": "rm -rf dist",
+    "prepack": "pnpm run build",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@better-auth/core": "1.8.0-beta.11",
+    "@types/node": "^26.6.6",
+    "tsdown": "0.23.7",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.0"
+  },
+  "dependencies": {
+    "@noble/curves": "^2.4.0",
+    "@noble/hashes": "2.4.0",
+    "@serenity-kit/opaque": "^1.1.0",
+    "@x402/core": "^2.31.0",
+    "jose": "^6.2.17",
+    "zod": "^4.6.7"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    },
+    "./agent-contract": {
+      "import": {
+        "types": "./dist/agent-contract.d.ts",
+        "default": "./dist/agent-contract.js"
+      },
+      "require": {
+        "types": "./dist/agent-contract.d.cts",
+        "default": "./dist/agent-contract.cjs"
+      }
+    },
+    "./protocol": {
+      "import": {
+        "types": "./dist/protocol/index.d.ts",
+        "default": "./dist/protocol/index.js"
+      },
+      "require": {
+        "types": "./dist/protocol/index.d.cts",
+        "default": "./dist/protocol/index.cjs"
+      }
+    },
+    "./fpa": {
+      "import": {
+        "types": "./dist/fpa/index.d.ts",
+        "default": "./dist/fpa/index.js"
+      },
+      "require": {
+        "types": "./dist/fpa/index.d.cts",
+        "default": "./dist/fpa/index.cjs"
+      }
+    },
+    "./node": {
+      "import": {
+        "types": "./dist/node/index.d.ts",
+        "default": "./dist/node/index.js"
+      },
+      "require": {
+        "types": "./dist/node/index.d.cts",
+        "default": "./dist/node/index.cjs"
+      }
+    },
+    "./rp": {
+      "import": {
+        "types": "./dist/rp/index.d.ts",
+        "default": "./dist/rp/index.js"
+      },
+      "require": {
+        "types": "./dist/rp/index.d.cts",
+        "default": "./dist/rp/index.cjs"
+      }
+    },
+    "./testing": {
+      "import": {
+        "types": "./dist/testing/index.d.ts",
+        "default": "./dist/testing/index.js"
+      },
+      "require": {
+        "types": "./dist/testing/index.d.cts",
+        "default": "./dist/testing/index.cjs"
+      }
+    },
+    "./package.json": "./package.json"
+  }
+}

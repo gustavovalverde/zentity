@@ -1,0 +1,14 @@
+{
+  "name": "zentity-workspace",
+  "private": true,
+  "packageManager": "pnpm@12.21.0+sha512.66fd8278ee28935ce951792d34367ff3af5c432a2756445823029533835b8da529bbe0be5130afd56ed0713fb8789e47bad82d93bd5ae2fe54b15562d6276ef0",
+  "scripts": {
+    "changeset": "changeset",
+    "check:agent-sdk-rollout": "node ./scripts/check-agent-sdk-rollout.mjs",
+    "release:sdk:pack": "npm pack --json --dry-run ./packages/sdk",
+    "typecheck:sdk": "pnpm --filter @zentity/sdk exec tsc --noEmit"
+  },
+  "devDependencies": {
+    "@changesets/cli": "^3.0.3"
+  }
+}
