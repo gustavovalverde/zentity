@@ -643,6 +643,9 @@ export const blockchainAttestations = sqliteTable(
     }).default("pending"),
     issuedCommitment: text("issued_commitment"),
     issuedVerificationId: text("issued_verification_id"),
+    permitNonce: text("permit_nonce"),
+    permitDeadline: integer("permit_deadline"),
+    chainAttestationId: text("chain_attestation_id"),
     submittedAt: text("submitted_at"),
     txHash: text("tx_hash"),
     blockNumber: integer("block_number"),
@@ -660,9 +663,14 @@ export const blockchainAttestations = sqliteTable(
     index("idx_attestations_user_id").on(table.userId),
     index("idx_attestations_network").on(table.networkId),
     index("idx_attestations_status").on(table.status),
-    uniqueIndex("blockchain_attestations_user_network_unique").on(
+    index("idx_attestations_user_network_created").on(
       table.userId,
-      table.networkId
+      table.networkId,
+      table.createdAt
+    ),
+    index("idx_attestations_network_commitment").on(
+      table.networkId,
+      table.issuedCommitment
     ),
   ]
 );

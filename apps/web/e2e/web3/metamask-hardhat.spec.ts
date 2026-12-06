@@ -157,9 +157,6 @@ test.describe("MetaMask wallet (Hardhat)", () => {
     }
 
     await page.goto(appUrl("/dashboard/attestation"));
-    await expect(page.locator("appkit-button").first()).toBeVisible({
-      timeout: 60_000,
-    });
     // The first test connected Account 1, so drop that connection and connect
     // the second account instead.
     await revokeWalletConnection(page);

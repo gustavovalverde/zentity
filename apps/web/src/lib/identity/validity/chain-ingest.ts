@@ -1,15 +1,16 @@
 import "server-only";
 
 import { identityRegistryAbi } from "@zentity/contracts";
-import { and, eq, inArray, sql, TransactionRollbackError } from "drizzle-orm";
+import { eq, TransactionRollbackError } from "drizzle-orm";
 import { parseAbiItem } from "viem";
 
+import { decodeAttestationCall } from "@/lib/blockchain/attestation/providers";
 import {
   createNetworkPublicClient,
   getNetworkById,
 } from "@/lib/blockchain/networks";
 import { db } from "@/lib/db/connection";
-import { confirmIssuedAttestation } from "@/lib/db/queries/attestation";
+import { getRegistryIssuance } from "@/lib/db/queries/attestation";
 import {
   getIdentityValiditySnapshot,
   getIdentityValiditySourceCursor,
@@ -143,183 +144,185 @@ export async function ingestChainValidityEvents(args: {
     ...revocationLogs.map((log) => ({ kind: "revoked" as const, log })),
   ].sort((left, right) => compareLogPosition(left.log, right.log));
 
-  const walletAddresses = new Set<string>();
-  for (const { log } of orderedLogs) {
-    if (typeof log.args.user === "string") {
-      walletAddresses.add(log.args.user.toLowerCase());
-    }
+  const registry = network.contracts.identityRegistry as `0x${string}`;
+  interface RegistryIssuance {
+    chainAttestationId: string;
+    commitment: string;
   }
+  const activeIssuances = new Map<string, RegistryIssuance | null>();
+  let eventBlock: bigint | null = null;
+  let latestAttestationId: bigint | undefined;
 
-  const attestationRows =
-    walletAddresses.size === 0
-      ? []
-      : await db
-          .select()
-          .from(blockchainAttestations)
-          .where(
-            and(
-              eq(blockchainAttestations.networkId, args.networkId),
-              inArray(
-                sql<string>`lower(${blockchainAttestations.walletAddress})`,
-                [...walletAddresses]
-              )
-            )
-          )
-          .all();
-  const attestationByWallet = new Map(
-    attestationRows.map((attestation) => [
-      attestation.walletAddress.toLowerCase(),
-      attestation,
-    ])
-  );
-
-  for (const event of orderedLogs) {
-    const { log } = event;
-    const walletAddress = log.args.user;
-    if (typeof walletAddress !== "string") {
+  for (const { kind, log } of orderedLogs) {
+    const wallet = log.args.user;
+    if (!wallet || log.blockNumber === null || log.transactionHash === null) {
       continue;
     }
+    if (eventBlock !== log.blockNumber) {
+      eventBlock = log.blockNumber;
+      activeIssuances.clear();
+      latestAttestationId = undefined;
+    }
+    const walletKey = wallet.toLowerCase();
+    const previousBlock = log.blockNumber > 0n ? log.blockNumber - 1n : 0n;
+    const blockNumber = getLogBlockNumber(log);
 
-    if (event.kind === "revoked") {
-      const attestation = attestationByWallet.get(walletAddress.toLowerCase());
-      if (!attestation) {
-        skippedUnknownSubject += 1;
+    if (kind === "attested") {
+      // The registry assigns globally increasing IDs in log order, including
+      // attestations this deployment did not issue.
+      latestAttestationId ??= await client.readContract({
+        abi: identityRegistryAbi,
+        address: registry,
+        functionName: "latestAttestationId",
+        blockNumber: previousBlock,
+      });
+      latestAttestationId += 1n;
+      const tx = await client.getTransaction({ hash: log.transactionHash });
+      const call = decodeAttestationCall(tx, registry, wallet);
+      if (!call) {
+        activeIssuances.set(walletKey, null);
+        skippedUnknownAttestation += 1;
         continue;
       }
-
-      const sourceEventId = getLogSourceEventId(log);
-      const occurredAt = new Date().toISOString();
-
-      try {
-        let createdTransition = false;
-
-        await db.transaction(async (tx) => {
-          const snapshot = await getIdentityValiditySnapshot(
-            attestation.userId,
-            tx
-          );
-
-          await tx
-            .update(blockchainAttestations)
-            .set({
-              status: "revoked",
-              revokedAt: occurredAt,
-              blockNumber: getLogBlockNumber(log) ?? attestation.blockNumber,
-              updatedAt: occurredAt,
-            })
-            .where(eq(blockchainAttestations.id, attestation.id))
-            .run();
-
-          if (snapshot?.validityStatus === "revoked") {
-            skippedUserAlreadyRevoked += 1;
-            return;
-          }
-
-          await tx
-            .update(identityBundles)
-            .set({
-              effectiveVerificationId: null,
-              nullifierSeed: null,
-              updatedAt: occurredAt,
-            })
-            .where(eq(identityBundles.userId, attestation.userId))
-            .run();
-
-          const recorded = await recordValidityTransition({
-            executor: tx,
-            userId: attestation.userId,
-            verificationId: snapshot?.effectiveVerificationId ?? null,
-            eventKind: "revoked",
-            source: "chain",
-            sourceEventId,
-            sourceNetwork: args.networkId,
-            sourceBlockNumber: getLogBlockNumber(log),
-            occurredAt,
-            reason: "blockchain_attestation_revoked",
-            bundleSnapshot: {
-              effectiveVerificationId: null,
-              freshnessCheckedAt: snapshot?.freshnessCheckedAt ?? null,
-              verificationExpiresAt: snapshot?.verificationExpiresAt ?? null,
-              validityStatus: "revoked",
-              revokedAt: occurredAt,
-              revokedBy: "chain",
-              revokedReason: "blockchain_attestation_revoked",
-            },
-          });
-
-          // A replayed chain event was already applied: undo this pass.
-          if (!recorded) {
-            tx.rollback();
-          }
-
-          createdTransition = true;
-        });
-
-        if (createdTransition) {
+      const chainAttestationId = String(latestAttestationId);
+      activeIssuances.set(walletKey, {
+        chainAttestationId,
+        commitment: call.commitment,
+      });
+      const attestation = await getRegistryIssuance({
+        networkId: args.networkId,
+        walletAddress: wallet,
+        commitment: call.commitment,
+        chainAttestationId,
+      });
+      if (!attestation) {
+        skippedUnknownAttestation += 1;
+        continue;
+      }
+      const result = await recordChainAttestationConfirmed({
+        attestation,
+        chainAttestationId,
+        commitment: call.commitment,
+        blockNumber,
+        txHash: log.transactionHash,
+        consent: call.consent,
+      });
+      if (result.eventCreated) {
+        if (result.status === "confirmed") {
+          attestationsConfirmed += 1;
+        } else {
           transitionsCreated += 1;
         }
-      } catch (error) {
-        if (error instanceof TransactionRollbackError) {
-          skippedDuplicate += 1;
-          continue;
+      } else {
+        skippedDuplicate += 1;
+      }
+      continue;
+    }
+
+    let issuance = activeIssuances.get(walletKey);
+    if (issuance === undefined) {
+      const read = {
+        abi: identityRegistryAbi,
+        address: registry,
+        args: [wallet] as const,
+        blockNumber: previousBlock,
+      };
+      const [id, commitment] = await Promise.all([
+        client.readContract({ ...read, functionName: "currentAttestationId" }),
+        client.readContract({ ...read, functionName: "proofSetHashes" }),
+      ]);
+      issuance =
+        id === 0n ? null : { chainAttestationId: String(id), commitment };
+    }
+    activeIssuances.set(walletKey, null);
+    if (!issuance) {
+      skippedUnknownSubject += 1;
+      continue;
+    }
+    const attestation = await getRegistryIssuance({
+      networkId: args.networkId,
+      walletAddress: wallet,
+      ...issuance,
+    });
+    if (!attestation) {
+      skippedUnknownSubject += 1;
+      continue;
+    }
+    const sourceEventId = getLogSourceEventId(log);
+    const occurredAt = new Date().toISOString();
+
+    try {
+      const outcome = await db.transaction(async (tx) => {
+        const snapshot = await getIdentityValiditySnapshot(
+          attestation.userId,
+          tx
+        );
+        await tx
+          .update(blockchainAttestations)
+          .set({
+            status: "revoked",
+            revokedAt: occurredAt,
+            chainAttestationId: issuance.chainAttestationId,
+            updatedAt: occurredAt,
+          })
+          .where(eq(blockchainAttestations.id, attestation.id))
+          .run();
+
+        if (snapshot?.validityStatus === "revoked") {
+          return "already_revoked";
+        }
+        if (
+          !attestation.issuedVerificationId ||
+          snapshot?.effectiveVerificationId !== attestation.issuedVerificationId
+        ) {
+          return "historical";
         }
 
+        await tx
+          .update(identityBundles)
+          .set({
+            nullifierSeed: null,
+            updatedAt: occurredAt,
+          })
+          .where(eq(identityBundles.userId, attestation.userId))
+          .run();
+        const recorded = await recordValidityTransition({
+          executor: tx,
+          userId: attestation.userId,
+          verificationId: attestation.issuedVerificationId,
+          eventKind: "revoked",
+          source: "chain",
+          sourceEventId,
+          sourceNetwork: args.networkId,
+          sourceBlockNumber: blockNumber,
+          occurredAt,
+          reason: "blockchain_attestation_revoked",
+          bundleSnapshot: {
+            effectiveVerificationId: null,
+            freshnessCheckedAt: snapshot.freshnessCheckedAt ?? null,
+            verificationExpiresAt: snapshot.verificationExpiresAt ?? null,
+            validityStatus: "revoked",
+            revokedAt: occurredAt,
+            revokedBy: "chain",
+            revokedReason: "blockchain_attestation_revoked",
+          },
+        });
+        if (!recorded) {
+          tx.rollback();
+        }
+        return "transition";
+      });
+      if (outcome === "transition") {
+        transitionsCreated += 1;
+      } else if (outcome === "already_revoked") {
+        skippedUserAlreadyRevoked += 1;
+      }
+    } catch (error) {
+      if (error instanceof TransactionRollbackError) {
+        skippedDuplicate += 1;
+      } else {
         throw error;
       }
-
-      continue;
-    }
-
-    const candidates = attestationRows.filter(
-      (row) =>
-        row.walletAddress.toLowerCase() === walletAddress.toLowerCase() &&
-        row.issuedCommitment
-    );
-    if (candidates.length === 0 || log.blockNumber == null) {
-      skippedUnknownAttestation += 1;
-      continue;
-    }
-    const read = {
-      address: network.contracts.identityRegistry as `0x${string}`,
-      abi: identityRegistryAbi,
-      args: [walletAddress] as const,
-      blockNumber: log.blockNumber,
-    };
-    const [active, commitment] = await Promise.all([
-      client.readContract({ ...read, functionName: "isAttested" }),
-      client.readContract({ ...read, functionName: "proofSetHashes" }),
-    ]);
-    const attestation = candidates.find(
-      (row) => row.issuedCommitment === commitment
-    );
-    const blockNumber = getLogBlockNumber(log);
-    if (
-      !(
-        active &&
-        attestation &&
-        (await confirmIssuedAttestation({
-          attestation,
-          commitment,
-          blockNumber,
-        }))
-      )
-    ) {
-      skippedUnknownAttestation += 1;
-      continue;
-    }
-
-    const sourceEventId = getLogSourceEventId(log);
-    const created = await recordChainAttestationConfirmed({
-      userId: attestation.userId,
-      networkId: args.networkId,
-      sourceEventId,
-      blockNumber,
-    });
-
-    if (created) {
-      attestationsConfirmed += 1;
-    } else {
-      skippedDuplicate += 1;
     }
   }
 

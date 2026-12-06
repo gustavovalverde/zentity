@@ -1,15 +1,23 @@
 import crypto from "node:crypto";
 
-import { eq } from "drizzle-orm";
+import { identityRegistryAbi } from "@zentity/contracts";
+import { eq, sql } from "drizzle-orm";
+import { encodeFunctionData, zeroHash } from "viem";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { mockGetBlock, mockGetBlockNumber, mockGetLogs, mockReadContract } =
-  vi.hoisted(() => ({
-    mockGetBlock: vi.fn(),
-    mockGetBlockNumber: vi.fn(),
-    mockGetLogs: vi.fn(),
-    mockReadContract: vi.fn(),
-  }));
+const {
+  mockGetBlock,
+  mockGetBlockNumber,
+  mockGetLogs,
+  mockReadContract,
+  mockGetTransaction,
+} = vi.hoisted(() => ({
+  mockGetBlock: vi.fn(),
+  mockGetBlockNumber: vi.fn(),
+  mockGetLogs: vi.fn(),
+  mockReadContract: vi.fn(),
+  mockGetTransaction: vi.fn(),
+}));
 
 vi.mock("viem", async () => {
   const actual = await vi.importActual<typeof import("viem")>("viem");
@@ -21,6 +29,7 @@ vi.mock("viem", async () => {
       getBlockNumber: mockGetBlockNumber,
       getLogs: mockGetLogs,
       readContract: mockReadContract,
+      getTransaction: mockGetTransaction,
     })),
     http: vi.fn((url: string) => url),
   };
@@ -62,6 +71,7 @@ import {
 import { walletAddresses } from "@/lib/db/schema/auth";
 import {
   blockchainAttestations,
+  identityBundles,
   identityValidityEvents,
 } from "@/lib/db/schema/identity";
 import { createTestUser, resetDatabase } from "@/test-utils/db-test-utils";
@@ -76,181 +86,231 @@ const ISSUED_COMMITMENT = `0x${"a".repeat(64)}`;
 const ATTESTATION_TX =
   "0x00000000000000000000000000000000000000000000000000000000000000bb";
 
-describe("ingestChainValidityEvents", () => {
-  beforeEach(async () => {
-    vi.clearAllMocks();
-    await resetDatabase();
-    mockGetBlockNumber.mockResolvedValue(10n);
-    mockReadContract.mockImplementation(async ({ functionName }) =>
-      functionName === "isAttested" ? true : ISSUED_COMMITMENT
-    );
-    mockGetBlock.mockResolvedValue({
-      hash: "0x00000000000000000000000000000000000000000000000000000000000000cc",
-    });
+const SECOND_COMMITMENT = `0x${"b".repeat(64)}` as const;
+
+async function seedIdentity(
+  userId: string,
+  verifiedAt = "2026-04-22T12:00:00Z"
+) {
+  const verificationId = crypto.randomUUID();
+  await createVerification({
+    id: verificationId,
+    userId,
+    method: "ocr",
+    status: "verified",
+    dedupKey: crypto.randomUUID(),
+    verifiedAt,
   });
+  await reconcileIdentityBundle(userId);
+  return verificationId;
+}
 
-  async function seedConfirmedAttestation() {
-    const userId = await createTestUser();
-    const verificationId = crypto.randomUUID();
-    const attestationId = crypto.randomUUID();
-
-    await createVerification({
-      id: verificationId,
+async function seedIssuance(
+  userId: string,
+  verificationId: string,
+  commitment: string,
+  chainAttestationId?: string
+) {
+  return await db
+    .insert(blockchainAttestations)
+    .values({
       userId,
-      method: "ocr",
-      status: "verified",
-      dedupKey: `dedup-${userId}`,
-      verifiedAt: "2026-04-22T12:00:00Z",
-    });
-    await reconcileIdentityBundle(userId);
-    await db
-      .insert(blockchainAttestations)
-      .values({
-        id: attestationId,
-        userId,
-        status: "confirmed",
-        chainId: 11_155_111,
-        walletAddress: WALLET_ADDRESS,
-        networkId: "confidential_sepolia",
-        blockNumber: 9,
-      })
-      .run();
+      walletAddress: WALLET_ADDRESS,
+      networkId: mockNetwork.id,
+      chainId: 11_155_111,
+      issuedVerificationId: verificationId,
+      issuedCommitment: commitment,
+      ...(chainAttestationId
+        ? { chainAttestationId, status: "confirmed" as const }
+        : { status: "submitted" as const }),
+    })
+    .returning()
+    .get();
+}
 
-    return { attestationId, userId };
-  }
+function seedLink(userId: string) {
+  return db
+    .insert(walletAddresses)
+    .values({ userId, address: WALLET_ADDRESS, chainId: 11_155_111 })
+    .run();
+}
 
-  it("preserves block/log ordering for mixed revocation and attestation events", async () => {
-    const userId = await createTestUser();
-    const verificationId = crypto.randomUUID();
-    const attestationId = crypto.randomUUID();
-
-    await createVerification({
-      id: verificationId,
-      userId,
-      method: "ocr",
-      status: "verified",
-      dedupKey: `dedup-${userId}`,
-      verifiedAt: "2026-04-22T12:00:00Z",
-    });
-    await reconcileIdentityBundle(userId);
-    await db
-      .insert(blockchainAttestations)
-      .values({
-        id: attestationId,
-        userId,
-        status: "confirmed",
-        issuedCommitment: ISSUED_COMMITMENT,
-        issuedVerificationId: verificationId,
-        chainId: 11_155_111,
-        walletAddress: WALLET_ADDRESS,
-        networkId: "confidential_sepolia",
-        blockNumber: 9,
-      })
-      .run();
-
-    await db
-      .insert(walletAddresses)
-      .values({ userId, address: WALLET_ADDRESS, chainId: 11_155_111 })
-      .run();
-    mockGetLogs
-      .mockResolvedValueOnce([
+function setAttestationTransaction(commitment: `0x${string}`) {
+  mockGetTransaction.mockResolvedValue({
+    from: WALLET_ADDRESS,
+    to: mockNetwork.contracts.identityRegistry,
+    input: encodeFunctionData({
+      abi: identityRegistryAbi,
+      functionName: "attestWithPermit",
+      args: [
         {
-          args: { user: WALLET_ADDRESS },
-          blockNumber: 10n,
-          logIndex: 2,
-          transactionHash: ATTESTATION_TX,
+          proofSetHash: commitment,
+          policyVersion: 1,
+          deadline: 1_800_000_000n,
+          v: 27,
+          r: zeroHash,
+          s: zeroHash,
         },
-      ])
-      .mockResolvedValueOnce([
+        0,
+        zeroHash,
+        zeroHash,
+        0,
+        0n,
         {
-          args: { user: WALLET_ADDRESS },
-          blockNumber: 10n,
-          logIndex: 1,
-          transactionHash: REVOCATION_TX,
+          complianceLevel: zeroHash,
+          isBlacklisted: zeroHash,
+          inputProof: "0x01",
         },
-      ]);
-
-    const result = await ingestChainValidityEvents({
-      networkId: "confidential_sepolia",
-      fromBlock: 10,
-    });
-
-    const attestation = await db
-      .select()
-      .from(blockchainAttestations)
-      .where(eq(blockchainAttestations.id, attestationId))
-      .limit(1)
-      .get();
-
-    expect(result).toMatchObject({
-      attestationsConfirmed: 1,
-      eventsSeen: 2,
-      skippedDuplicate: 0,
-      transitionsCreated: 1,
-    });
-    expect(attestation?.status).toBe("confirmed");
-    expect(attestation?.blockNumber).toBe(10);
+      ],
+    }),
   });
+}
 
-  it.each(["unlinked", "different commitment"])(
-    "does not confirm a submitted row with %s",
-    async (reason) => {
-      const userId = await createTestUser();
-      const { id } = await db
-        .insert(blockchainAttestations)
-        .values({
-          userId,
-          walletAddress: WALLET_ADDRESS,
-          networkId: "confidential_sepolia",
-          chainId: 11_155_111,
-          status: "submitted",
-          issuedCommitment: ISSUED_COMMITMENT,
-        })
-        .returning({ id: blockchainAttestations.id })
-        .get();
-      if (reason === "different commitment") {
-        await db
-          .insert(walletAddresses)
-          .values({ userId, address: WALLET_ADDRESS, chainId: 11_155_111 })
-          .run();
-        mockReadContract.mockImplementation(async ({ functionName }) =>
-          functionName === "isAttested" ? true : `0x${"b".repeat(64)}`
-        );
-      }
-      mockGetLogs
-        .mockResolvedValueOnce([
-          {
-            args: { user: WALLET_ADDRESS },
-            blockNumber: 10n,
-            logIndex: 1,
-            transactionHash: ATTESTATION_TX,
-          },
-        ])
-        .mockResolvedValueOnce([]);
-      await expect(
-        ingestChainValidityEvents({
-          networkId: "confidential_sepolia",
-          fromBlock: 10,
-        })
-      ).resolves.toMatchObject({
-        attestationsConfirmed: 0,
-        skippedUnknownAttestation: 1,
-      });
-      await expect(
-        db
-          .select()
-          .from(blockchainAttestations)
-          .where(eq(blockchainAttestations.id, id))
-          .get()
-      ).resolves.toMatchObject({ status: "submitted" });
-    }
+function log(transactionHash: `0x${string}`, logIndex: number) {
+  return {
+    args: { user: WALLET_ADDRESS },
+    blockNumber: 10n,
+    logIndex,
+    transactionHash,
+  };
+}
+
+beforeEach(async () => {
+  vi.clearAllMocks();
+  await resetDatabase();
+  mockGetBlockNumber.mockResolvedValue(10n);
+  mockReadContract.mockImplementation(async ({ functionName }) =>
+    functionName === "proofSetHashes" ? ISSUED_COMMITMENT : 30n
   );
+  mockGetBlock.mockResolvedValue({ hash: zeroHash });
+});
+
+describe("ingestChainValidityEvents", () => {
+  it("revokes the historical owner when a wallet moves between accounts", async () => {
+    const oldUserId = await createTestUser();
+    const newUserId = await createTestUser();
+    const oldIssuance = await seedIssuance(
+      oldUserId,
+      await seedIdentity(oldUserId),
+      ISSUED_COMMITMENT,
+      "30"
+    );
+    const newIssuance = await seedIssuance(
+      newUserId,
+      await seedIdentity(newUserId),
+      SECOND_COMMITMENT,
+      "31"
+    );
+    await seedLink(newUserId);
+    mockGetLogs
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([log(REVOCATION_TX, 1)]);
+
+    await expect(
+      ingestChainValidityEvents({ networkId: mockNetwork.id, fromBlock: 10 })
+    ).resolves.toMatchObject({ transitionsCreated: 1 });
+    expect(mockReadContract).toHaveBeenCalledWith(
+      expect.objectContaining({
+        functionName: "proofSetHashes",
+        blockNumber: 9n,
+      })
+    );
+    await expect(
+      db
+        .select()
+        .from(blockchainAttestations)
+        .where(eq(blockchainAttestations.id, oldIssuance.id))
+        .get()
+    ).resolves.toMatchObject({ status: "revoked" });
+    await expect(
+      db
+        .select()
+        .from(blockchainAttestations)
+        .where(eq(blockchainAttestations.id, newIssuance.id))
+        .get()
+    ).resolves.toMatchObject({ status: "confirmed" });
+    await expect(
+      db
+        .select()
+        .from(identityBundles)
+        .where(eq(identityBundles.userId, newUserId))
+        .get()
+    ).resolves.toMatchObject({ validityStatus: "verified" });
+    await expect(
+      db
+        .select()
+        .from(identityValidityEvents)
+        .where(eq(identityValidityEvents.sourceEventId, `${REVOCATION_TX}:1`))
+        .get()
+    ).resolves.toMatchObject({ userId: oldUserId });
+  });
+
+  it("resolves a same-block revocation before the next attestation", async () => {
+    const oldUserId = await createTestUser();
+    const newUserId = await createTestUser();
+    await seedIssuance(
+      oldUserId,
+      await seedIdentity(oldUserId),
+      ISSUED_COMMITMENT,
+      "30"
+    );
+    const newIssuance = await seedIssuance(
+      newUserId,
+      await seedIdentity(newUserId),
+      SECOND_COMMITMENT
+    );
+    await seedLink(newUserId);
+    setAttestationTransaction(SECOND_COMMITMENT);
+    mockGetLogs
+      .mockResolvedValueOnce([log(ATTESTATION_TX, 2)])
+      .mockResolvedValueOnce([log(REVOCATION_TX, 1)]);
+    await expect(
+      ingestChainValidityEvents({ networkId: mockNetwork.id, fromBlock: 10 })
+    ).resolves.toMatchObject({
+      transitionsCreated: 1,
+      attestationsConfirmed: 1,
+    });
+    await expect(
+      db
+        .select()
+        .from(blockchainAttestations)
+        .where(eq(blockchainAttestations.id, newIssuance.id))
+        .get()
+    ).resolves.toMatchObject({ status: "confirmed", chainAttestationId: "31" });
+  });
+
+  it("does not claim an attestation from a different commitment", async () => {
+    const userId = await createTestUser();
+    const issuance = await seedIssuance(
+      userId,
+      await seedIdentity(userId),
+      ISSUED_COMMITMENT
+    );
+    await seedLink(userId);
+    setAttestationTransaction(SECOND_COMMITMENT);
+    mockGetLogs
+      .mockResolvedValueOnce([log(ATTESTATION_TX, 1)])
+      .mockResolvedValueOnce([]);
+    await expect(
+      ingestChainValidityEvents({ networkId: mockNetwork.id, fromBlock: 10 })
+    ).resolves.toMatchObject({
+      attestationsConfirmed: 0,
+      skippedUnknownAttestation: 1,
+    });
+    await expect(
+      db
+        .select()
+        .from(blockchainAttestations)
+        .where(eq(blockchainAttestations.id, issuance.id))
+        .get()
+    ).resolves.toMatchObject({ status: "submitted" });
+  });
 
   it("rejects an unsupported chain before reading any block", async () => {
     mockNetwork.chainId = 1;
     try {
       await expect(
-        ingestChainValidityEvents({ networkId: "confidential_sepolia" })
+        ingestChainValidityEvents({ networkId: mockNetwork.id })
       ).rejects.toThrow("Unsupported chain ID: 1");
       expect(mockGetBlockNumber).not.toHaveBeenCalled();
     } finally {
@@ -258,8 +318,14 @@ describe("ingestChainValidityEvents", () => {
     }
   });
 
-  it("treats a replayed chain revocation as a duplicate and keeps the attestation unrevoked", async () => {
-    const { attestationId, userId } = await seedConfirmedAttestation();
+  it("treats a replayed revocation as a duplicate", async () => {
+    const userId = await createTestUser();
+    const issuance = await seedIssuance(
+      userId,
+      await seedIdentity(userId),
+      ISSUED_COMMITMENT,
+      "30"
+    );
     await db
       .insert(identityValidityEvents)
       .values({
@@ -268,73 +334,116 @@ describe("ingestChainValidityEvents", () => {
         eventKind: "revoked",
         validityStatus: "revoked",
         source: "chain",
-        sourceNetwork: "confidential_sepolia",
+        sourceNetwork: mockNetwork.id,
         sourceEventId: `${REVOCATION_TX}:1`,
       })
       .run();
-
-    mockGetLogs.mockResolvedValueOnce([]).mockResolvedValueOnce([
-      {
-        args: { user: WALLET_ADDRESS },
-        blockNumber: 10n,
-        logIndex: 1,
-        transactionHash: REVOCATION_TX,
-      },
-    ]);
-
-    const result = await ingestChainValidityEvents({
-      networkId: "confidential_sepolia",
-      fromBlock: 10,
-    });
-
-    const attestation = await db
-      .select()
-      .from(blockchainAttestations)
-      .where(eq(blockchainAttestations.id, attestationId))
-      .get();
-    const events = await db.select().from(identityValidityEvents).all();
-
-    expect(result).toMatchObject({
-      skippedDuplicate: 1,
-      transitionsCreated: 0,
-    });
-    expect(attestation?.status).toBe("confirmed");
-    expect(events).toHaveLength(1);
+    mockGetLogs
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([log(REVOCATION_TX, 1)]);
+    await expect(
+      ingestChainValidityEvents({ networkId: mockNetwork.id, fromBlock: 10 })
+    ).resolves.toMatchObject({ skippedDuplicate: 1 });
+    await expect(
+      db
+        .select()
+        .from(blockchainAttestations)
+        .where(eq(blockchainAttestations.id, issuance.id))
+        .get()
+    ).resolves.toMatchObject({ status: "confirmed" });
   });
 });
 
 describe("recordChainAttestationConfirmed", () => {
-  beforeEach(async () => {
-    await resetDatabase();
+  it("retries confirmation after the validity event write fails", async () => {
+    const userId = await createTestUser();
+    const verificationId = await seedIdentity(userId);
+    const issuance = await seedIssuance(
+      userId,
+      verificationId,
+      ISSUED_COMMITMENT
+    );
+    await seedLink(userId);
+    const args = {
+      attestation: issuance,
+      commitment: ISSUED_COMMITMENT,
+      chainAttestationId: "31",
+      blockNumber: 10,
+      txHash: ATTESTATION_TX,
+    };
+    await db.run(sql`CREATE TRIGGER reject_confirmation
+      BEFORE INSERT ON identity_validity_events
+      WHEN NEW.source = 'chain'
+      BEGIN SELECT RAISE(ABORT, 'event write failed'); END`);
+    try {
+      await expect(recordChainAttestationConfirmed(args)).rejects.toThrow(
+        'insert into "identity_validity_events"'
+      );
+      await expect(
+        db
+          .select()
+          .from(blockchainAttestations)
+          .where(eq(blockchainAttestations.id, issuance.id))
+          .get()
+      ).resolves.toMatchObject({
+        status: "submitted",
+        chainAttestationId: null,
+      });
+    } finally {
+      await db.run(sql`DROP TRIGGER reject_confirmation`);
+    }
+
+    await expect(recordChainAttestationConfirmed(args)).resolves.toEqual({
+      status: "confirmed",
+      eventCreated: true,
+    });
   });
 
-  it("records a chain confirmation once and reports a replay as a duplicate", async () => {
+  it("records the issued verification after re-verification and deduplicates confirmation", async () => {
     const userId = await createTestUser();
-    await createVerification({
-      id: crypto.randomUUID(),
+    const verificationId = await seedIdentity(userId);
+    const issuance = await seedIssuance(
       userId,
-      method: "ocr",
-      status: "verified",
-      dedupKey: `dedup-${userId}`,
-      verifiedAt: "2026-04-22T12:00:00Z",
+      verificationId,
+      ISSUED_COMMITMENT
+    );
+    const currentVerificationId = await seedIdentity(
+      userId,
+      "2026-10-22T12:00:00Z"
+    );
+    await seedLink(userId);
+    await expect(
+      db
+        .select()
+        .from(identityBundles)
+        .where(eq(identityBundles.userId, userId))
+        .get()
+    ).resolves.toMatchObject({
+      effectiveVerificationId: currentVerificationId,
     });
-    await reconcileIdentityBundle(userId);
-
     const args = {
-      userId,
-      networkId: "confidential_sepolia",
-      sourceEventId: `${ATTESTATION_TX}:0`,
+      attestation: issuance,
+      commitment: ISSUED_COMMITMENT,
+      chainAttestationId: "31",
       blockNumber: 10,
+      txHash: ATTESTATION_TX,
     };
-
-    await expect(recordChainAttestationConfirmed(args)).resolves.toBe(true);
-    await expect(recordChainAttestationConfirmed(args)).resolves.toBe(false);
-
-    const events = await db
-      .select()
-      .from(identityValidityEvents)
-      .where(eq(identityValidityEvents.sourceEventId, args.sourceEventId))
-      .all();
-    expect(events).toHaveLength(1);
+    await expect(recordChainAttestationConfirmed(args)).resolves.toEqual({
+      status: "confirmed",
+      eventCreated: true,
+    });
+    await expect(recordChainAttestationConfirmed(args)).resolves.toEqual({
+      status: "confirmed",
+      eventCreated: false,
+    });
+    await expect(
+      db
+        .select()
+        .from(identityValidityEvents)
+        .where(
+          eq(identityValidityEvents.sourceEventId, `attestation:${issuance.id}`)
+        )
+        .get()
+    ).resolves.toMatchObject({ verificationId });
   });
 });

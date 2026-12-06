@@ -4,7 +4,18 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AttestationEvidenceExpiryError } from "../permit-deadline";
 import { AttestationProvider } from "../providers";
 
-const { encrypt } = vi.hoisted(() => ({ encrypt: vi.fn() }));
+const { encrypt, getPublicBlock, readPublicContract } = vi.hoisted(() => ({
+  encrypt: vi.fn(),
+  getPublicBlock: vi.fn(),
+  readPublicContract: vi.fn(),
+}));
+vi.mock("@/lib/blockchain/networks", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/blockchain/networks")>()),
+  createNetworkPublicClient: () => ({
+    getBlock: getPublicBlock,
+    readContract: readPublicContract,
+  }),
+}));
 vi.mock("@zama-fhe/sdk", () => ({
   createConfig: vi.fn(),
   cleartext: vi.fn(),
@@ -37,7 +48,7 @@ function setup() {
   });
   const wallet = provider.getWalletClient();
   vi.spyOn(provider, "getWalletClient").mockReturnValue(wallet);
-  vi.spyOn(wallet, "readContract").mockResolvedValue(0n);
+  const readContract = vi.spyOn(wallet, "readContract").mockResolvedValue(0n);
   const getBlock = vi.spyOn(wallet, "getBlock").mockResolvedValue({
     timestamp: BigInt(BLOCK_TIME),
   } as Awaited<ReturnType<typeof wallet.getBlock>>);
@@ -47,11 +58,12 @@ function setup() {
     provider.signPermit({
       userAddress: WALLET,
       policyVersion: 1,
+      nonce: 7n,
       proofSetHash: COMMITMENT,
       identityData: { complianceLevel: 3, isBlacklisted: false },
       verificationExpiresAt: new Date(expiry).toISOString(),
     });
-  return { clock, getBlock, signPermit, signTypedData };
+  return { clock, getBlock, provider, readContract, signPermit, signTypedData };
 }
 
 describe("AttestationProvider permit deadlines", () => {
@@ -60,6 +72,56 @@ describe("AttestationProvider permit deadlines", () => {
       encryptedValues: [`0x${"1".repeat(64)}`, `0x${"2".repeat(64)}`],
       inputProof: "0x01",
     });
+  });
+
+  it("pins registry status and nonce to the same block and signs that nonce", async () => {
+    const { provider, readContract, signTypedData } = setup();
+    getPublicBlock.mockResolvedValue({
+      number: 42n,
+      timestamp: BigInt(BLOCK_TIME),
+    });
+    const registryValues = {
+      currentAttestationId: 0n,
+      proofSetHashes: COMMITMENT,
+      nonces: 7n,
+    };
+    readPublicContract.mockImplementation(
+      ({ functionName }: { functionName: keyof typeof registryValues }) =>
+        Promise.resolve(registryValues[functionName])
+    );
+    const status = await provider.getAttestationStatus(WALLET);
+    expect(status).toMatchObject({
+      isAttested: false,
+      blockNumber: 42,
+      nonce: 7n,
+    });
+    expect(
+      readPublicContract.mock.calls.map(([call]) => [
+        call.functionName,
+        call.blockNumber,
+      ])
+    ).toEqual([
+      ["currentAttestationId", 42n],
+      ["proofSetHashes", 42n],
+      ["nonces", 42n],
+    ]);
+
+    await provider.signPermit({
+      userAddress: WALLET,
+      policyVersion: 1,
+      nonce: status.nonce,
+      proofSetHash: COMMITMENT,
+      identityData: { complianceLevel: 3, isBlacklisted: false },
+      verificationExpiresAt: new Date(
+        BLOCK_TIME * 1000 + 10 * MINUTE_MS
+      ).toISOString(),
+    });
+    expect(readContract).not.toHaveBeenCalled();
+    expect(signTypedData).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        message: expect.objectContaining({ nonce: 7n }),
+      })
+    );
   });
 
   it.each([

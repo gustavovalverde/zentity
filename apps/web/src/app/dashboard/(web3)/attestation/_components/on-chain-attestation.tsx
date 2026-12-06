@@ -408,6 +408,7 @@ export function OnChainAttestation({
 
       // 4. Record tx on server
       await recordSubmissionMutation.mutateAsync({
+        issuanceId: result.issuanceId,
         consentReceipt: serializeSignature({
           r: consentR,
           s: consentS,

@@ -1,5 +1,6 @@
 import "server-only";
 
+import type { OnChainConsentReceipt } from "@/lib/blockchain/attestation/providers";
 import type {
   IdentityValidityEvent,
   ValidityEventKind,
@@ -7,12 +8,22 @@ import type {
   ValidityTransitionSource,
 } from "@/lib/db/schema/identity";
 
+import { and, eq } from "drizzle-orm";
+import { getAddress } from "viem";
+
 import { type DbExecutor, db } from "@/lib/db/connection";
+import { upsertAttestationEvidence } from "@/lib/db/queries/attestation";
 import {
   appendIdentityValidityEvent,
   getIdentityValiditySnapshot,
   upsertIdentityValiditySnapshot,
 } from "@/lib/db/queries/identity-validity";
+import { isoTimestampNow, walletAddresses } from "@/lib/db/schema/auth";
+import {
+  type BlockchainAttestation,
+  blockchainAttestations,
+  identityVerifications,
+} from "@/lib/db/schema/identity";
 import { logError } from "@/lib/logging/error-logger";
 
 import {
@@ -144,46 +155,127 @@ export async function recordValidityTransition(
   // on its next tick. We don't await here so the caller (a tRPC mutation,
   // a chain-ingest pass) returns without waiting for a Base Sepolia tx
   // receipt. The .catch() makes the promise non-floating per noFloatingPromises.
-  deliverPendingValidityDeliveries({ eventId: event.id }).catch(
-    (error: unknown) => {
-      logError(error, {
-        path: "validity.transition.drain",
-        operation: event.eventKind,
-      });
-    }
-  );
+  if (!args.executor) {
+    drainValidityEvent(event.id, args.eventKind);
+  }
 
   return { event, deliveries };
 }
 
-/**
- * Records a "verified" transition for a confirmed on-chain attestation.
- * Idempotent via the (source, sourceNetwork, sourceEventId) unique index:
- * a duplicate event from a re-run (the dashboard's polling path catching
- * the same tx that chain-ingest later scans) returns false instead of
- * throwing. Returns true when a new transition was created.
- */
-export async function recordChainAttestationConfirmed(args: {
-  blockNumber?: number | null;
-  networkId: string;
-  sourceEventId: string;
-  userId: string;
-}): Promise<boolean> {
-  const snapshot = await getIdentityValiditySnapshot(args.userId);
-  if (!snapshot) {
-    return false;
-  }
-
-  const recorded = await recordValidityTransition({
-    userId: args.userId,
-    verificationId: snapshot.effectiveVerificationId ?? null,
-    eventKind: "verified",
-    source: "chain",
-    sourceEventId: args.sourceEventId,
-    sourceNetwork: args.networkId,
-    sourceBlockNumber: args.blockNumber ?? null,
-    reason: "blockchain_attestation_confirmed",
+function drainValidityEvent(eventId: string, operation: string): void {
+  deliverPendingValidityDeliveries({ eventId }).catch((error: unknown) => {
+    logError(error, { path: "validity.transition.drain", operation });
   });
+}
 
-  return recorded !== null;
+export async function recordChainAttestationConfirmed(args: {
+  attestation: BlockchainAttestation;
+  chainAttestationId: string;
+  commitment: string;
+  blockNumber: number | null;
+  txHash?: string;
+  consent?: OnChainConsentReceipt | null;
+}): Promise<{
+  status: "confirmed" | "revocation_pending" | "revoked" | "unmatched";
+  eventCreated: boolean;
+}> {
+  const { attestation } = args;
+  if (
+    !attestation.issuedVerificationId ||
+    attestation.issuedCommitment !== args.commitment
+  ) {
+    return { status: "unmatched", eventCreated: false };
+  }
+  const verificationId = attestation.issuedVerificationId;
+  const result = await db.transaction(async (tx) => {
+    const issued = await tx
+      .select()
+      .from(blockchainAttestations)
+      .where(eq(blockchainAttestations.id, attestation.id))
+      .get();
+    if (
+      !issued ||
+      issued.issuedCommitment !== args.commitment ||
+      (issued.chainAttestationId &&
+        issued.chainAttestationId !== args.chainAttestationId)
+    ) {
+      return { status: "unmatched", event: null } as const;
+    }
+    if (issued.status === "revoked" && issued.chainAttestationId) {
+      return { status: "revoked", event: null } as const;
+    }
+    const [snapshot, verification, link] = await Promise.all([
+      getIdentityValiditySnapshot(issued.userId, tx),
+      tx
+        .select({
+          status: identityVerifications.status,
+          userId: identityVerifications.userId,
+        })
+        .from(identityVerifications)
+        .where(eq(identityVerifications.id, verificationId))
+        .get(),
+      tx
+        .select({ id: walletAddresses.id })
+        .from(walletAddresses)
+        .where(
+          and(
+            eq(walletAddresses.userId, issued.userId),
+            eq(walletAddresses.address, getAddress(issued.walletAddress))
+          )
+        )
+        .get(),
+    ]);
+    if (!snapshot) {
+      return { status: "unmatched", event: null } as const;
+    }
+    const shouldRevoke =
+      issued.status === "revocation_pending" ||
+      snapshot.validityStatus === "revoked" ||
+      verification?.status !== "verified" ||
+      verification.userId !== issued.userId ||
+      !link;
+    const status = shouldRevoke ? "revocation_pending" : "confirmed";
+    await tx
+      .update(blockchainAttestations)
+      .set({
+        status,
+        confirmedAt: issued.confirmedAt ?? isoTimestampNow,
+        chainAttestationId: args.chainAttestationId,
+        blockNumber: args.blockNumber,
+        ...(args.txHash && { txHash: args.txHash }),
+        errorMessage: null,
+      })
+      .where(eq(blockchainAttestations.id, issued.id))
+      .run();
+
+    if (args.consent) {
+      await upsertAttestationEvidence(
+        {
+          userId: issued.userId,
+          verificationId,
+          consentReceipt: args.consent.signature,
+          consentScope: `0x${args.consent.attributeMask.toString(16).padStart(2, "0")}`,
+        },
+        tx
+      );
+    }
+    const event = await recordValidityTransition({
+      executor: tx,
+      userId: issued.userId,
+      verificationId,
+      eventKind: shouldRevoke ? "revoked" : "verified",
+      source: "chain",
+      sourceEventId: `${shouldRevoke ? "late-attestation" : "attestation"}:${issued.id}`,
+      sourceNetwork: issued.networkId,
+      sourceBlockNumber: args.blockNumber,
+      reason: shouldRevoke
+        ? "blockchain_attestation_no_longer_authorized"
+        : "blockchain_attestation_confirmed",
+    });
+    return { status, event } as const;
+  });
+  if (result.event) {
+    drainValidityEvent(result.event.event.id, result.event.event.eventKind);
+  }
+  return { status: result.status, eventCreated: Boolean(result.event) };
 }

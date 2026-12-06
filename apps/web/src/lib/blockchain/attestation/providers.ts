@@ -61,6 +61,7 @@ import { toContractSignature } from "./signature";
 
 interface PermitInput {
   identityData: IdentityAttributesForAttestation;
+  nonce: bigint;
   policyVersion: number;
   proofSetHash: `0x${string}`;
   userAddress: string;
@@ -90,12 +91,12 @@ export interface AttestationResult {
 }
 
 export interface AttestationStatus {
-  attestationId?: number | undefined;
-  attestedAt?: string | undefined;
-  blockNumber?: number | undefined;
+  attestationId: bigint;
+  blockNumber: number;
+  blockTimestamp: bigint;
   isAttested: boolean;
-  proofSetHash?: `0x${string}` | undefined;
-  txHash?: string | undefined;
+  nonce: bigint;
+  proofSetHash: `0x${string}`;
 }
 
 export interface TransactionStatus {
@@ -111,8 +112,44 @@ export interface OnChainConsentReceipt {
   signature: `0x${string}`;
 }
 
+interface AttestationCall {
+  commitment: `0x${string}`;
+  consent: OnChainConsentReceipt | null;
+  deadline: number;
+}
+
+export function decodeAttestationCall(
+  tx: { to: string | null; from: string; input: `0x${string}` },
+  registry: string,
+  wallet: string
+): AttestationCall | null {
+  if (
+    tx.to?.toLowerCase() !== registry.toLowerCase() ||
+    tx.from.toLowerCase() !== wallet.toLowerCase()
+  ) {
+    return null;
+  }
+  try {
+    const decoded = decodeFunctionData({
+      abi: identityRegistryAbi,
+      data: tx.input,
+    });
+    if (decoded.functionName !== "attestWithPermit") {
+      return null;
+    }
+    const [permit, consentV] = decoded.args;
+    return {
+      commitment: permit.proofSetHash,
+      deadline: Number(permit.deadline),
+      consent: consentV === 0 ? null : toConsentReceipt(decoded.args),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export type AttestationTransactionValidation =
-  | { verdict: "valid"; consent: OnChainConsentReceipt }
+  | ({ verdict: "valid" } & AttestationCall)
   | { verdict: "invalid" }
   | { verdict: "pending_lookup" };
 
@@ -280,15 +317,7 @@ export class AttestationProvider implements IAttestationProvider {
       params.identityData
     );
 
-    const [nonce, block] = await Promise.all([
-      client.readContract({
-        address: contractAddress,
-        abi: identityRegistryAbi,
-        functionName: "nonces",
-        args: [user],
-      }),
-      client.getBlock({ blockTag: "latest" }),
-    ]);
+    const block = await client.getBlock({ blockTag: "latest" });
     const deadline = getAttestationPermitDeadline(
       params.verificationExpiresAt,
       block.timestamp
@@ -301,7 +330,7 @@ export class AttestationProvider implements IAttestationProvider {
       encryptedAttributes,
       proofSetHash: params.proofSetHash,
       policyVersion: params.policyVersion,
-      nonce,
+      nonce: params.nonce,
       deadline,
     });
     const signature = await client.account.signTypedData({
@@ -363,24 +392,12 @@ export class AttestationProvider implements IAttestationProvider {
           hash: params.txHash as `0x${string}`,
         });
 
-        if (!tx.to || tx.to.toLowerCase() !== contractAddress.toLowerCase()) {
-          return { verdict: "invalid" };
-        }
-
-        if (tx.from.toLowerCase() !== params.userAddress.toLowerCase()) {
-          return { verdict: "invalid" };
-        }
-
-        const decoded = decodeFunctionData({
-          abi: identityRegistryAbi,
-          data: tx.input,
-        });
-
-        if (decoded.functionName !== "attestWithPermit") {
-          return { verdict: "invalid" };
-        }
-
-        return { verdict: "valid", consent: toConsentReceipt(decoded.args) };
+        const call = decodeAttestationCall(
+          tx,
+          contractAddress,
+          params.userAddress
+        );
+        return call ? { verdict: "valid", ...call } : { verdict: "invalid" };
       } catch (error) {
         if (
           isTransactionNotFoundError(error) &&
@@ -402,45 +419,26 @@ export class AttestationProvider implements IAttestationProvider {
   }
 
   async getAttestationStatus(userAddress: string): Promise<AttestationStatus> {
-    const client = this.getWalletClient();
-    const contractAddress = this.getContractAddress();
-    const addr = userAddress as `0x${string}`;
-
-    const [isAttested, attestationId, timestamp, proofSetHash] =
-      await Promise.all([
-        client.readContract({
-          address: contractAddress,
-          abi: identityRegistryAbi,
-          functionName: "isAttested",
-          args: [addr],
-        }),
-        client.readContract({
-          address: contractAddress,
-          abi: identityRegistryAbi,
-          functionName: "currentAttestationId",
-          args: [addr],
-        }),
-        client.readContract({
-          address: contractAddress,
-          abi: identityRegistryAbi,
-          functionName: "attestationTimestamp",
-          args: [addr],
-        }),
-        client.readContract({
-          address: contractAddress,
-          abi: identityRegistryAbi,
-          functionName: "proofSetHashes",
-          args: [addr],
-        }),
-      ]);
-
-    const ts = Number(timestamp);
-
+    const client = createNetworkPublicClient(this.config);
+    const block = await client.getBlock({ blockTag: "latest" });
+    const read = {
+      address: this.getContractAddress(),
+      abi: identityRegistryAbi,
+      args: [userAddress as `0x${string}`] as const,
+      blockNumber: block.number,
+    };
+    const [attestationId, proofSetHash, nonce] = await Promise.all([
+      client.readContract({ ...read, functionName: "currentAttestationId" }),
+      client.readContract({ ...read, functionName: "proofSetHashes" }),
+      client.readContract({ ...read, functionName: "nonces" }),
+    ]);
     return {
-      isAttested,
+      attestationId,
+      isAttested: attestationId !== 0n,
       proofSetHash,
-      attestationId: Number(attestationId),
-      attestedAt: ts > 0 ? new Date(ts * 1000).toISOString() : undefined,
+      nonce,
+      blockNumber: Number(block.number),
+      blockTimestamp: block.timestamp,
     };
   }
 
@@ -453,6 +451,13 @@ export class AttestationProvider implements IAttestationProvider {
       functionName: "revokeIdentityFor",
       args: [userAddress as `0x${string}`],
     });
+    const receipt = await client.waitForTransactionReceipt({
+      hash: txHash,
+      timeout: 60_000,
+    });
+    if (receipt.status !== "success") {
+      throw new Error("Registry revocation reverted");
+    }
     return { status: "submitted", txHash };
   }
 }

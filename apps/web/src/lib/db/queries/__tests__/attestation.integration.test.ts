@@ -10,13 +10,16 @@ import {
   getBlockchainAttestationByUserAndNetwork,
   getBlockchainAttestationsByUserId,
   recordAttestationIssuance,
-  resetBlockchainAttestation,
   updateBlockchainAttestationConfirmed,
   updateBlockchainAttestationFailed,
   updateBlockchainAttestationSubmitted,
-  updateBlockchainAttestationWallet,
   upsertAttestationEvidence,
 } from "@/lib/db/queries/attestation";
+import {
+  createVerification,
+  reconcileIdentityBundle,
+} from "@/lib/db/queries/identity";
+import { walletAddresses } from "@/lib/db/schema/auth";
 import { blockchainAttestations } from "@/lib/db/schema/identity";
 import { createTestUser, resetDatabase } from "@/test-utils/db-test-utils";
 
@@ -55,28 +58,27 @@ describe("attestation queries", () => {
     expect(row?.errorMessage).toBe("boom");
     expect(row?.retryCount).toBe(1);
 
-    await resetBlockchainAttestation(attestation.id);
-    row = await getBlockchainAttestationByUserAndNetwork(userId, "sepolia");
-    expect(row?.status).toBe("pending");
-    expect(row?.errorMessage).toBeNull();
-    expect(row?.txHash).toBeNull();
-    expect(row?.blockNumber).toBeNull();
-    expect(row?.confirmedAt).toBeNull();
-    expect(row?.revokedAt).toBeNull();
-
-    await updateBlockchainAttestationConfirmed(attestation.id, 123);
-    row = await getBlockchainAttestationByUserAndNetwork(userId, "sepolia");
-    expect(row?.status).toBe("confirmed");
-    expect(row?.blockNumber).toBe(123);
-    expect(row?.confirmedAt).not.toBeNull();
-
-    await updateBlockchainAttestationWallet(attestation.id, "0xdef", 1);
-    row = await getBlockchainAttestationByUserAndNetwork(userId, "sepolia");
-    expect(row?.walletAddress).toBe("0xdef");
-    expect(row?.chainId).toBe(1);
-
-    const list = await getBlockchainAttestationsByUserId(userId);
-    expect(list).toHaveLength(1);
+    const replacement = await createBlockchainAttestation({
+      userId,
+      walletAddress: "0xdef",
+      networkId: "sepolia",
+      chainId: 11_155_111,
+    });
+    await updateBlockchainAttestationConfirmed(replacement.id, 123);
+    await expect(
+      getBlockchainAttestationByUserAndNetwork(userId, "sepolia")
+    ).resolves.toMatchObject({
+      id: replacement.id,
+      status: "confirmed",
+      walletAddress: "0xdef",
+      blockNumber: 123,
+    });
+    await expect(
+      getBlockchainAttestationsByUserId(userId)
+    ).resolves.toMatchObject([
+      { id: replacement.id },
+      { id: attestation.id, status: "failed", walletAddress: "0xabc" },
+    ]);
 
     await deleteBlockchainAttestationsByUserId(userId);
     await expect(
@@ -165,19 +167,30 @@ describe("attestation queries", () => {
     const userId = await createTestUser();
     const verificationId = crypto.randomUUID();
     const walletAddress = "0x0000000000000000000000000000000000000001";
-    const attestation = await createBlockchainAttestation({
+    await createVerification({
+      id: verificationId,
       userId,
-      networkId: "sepolia",
-      chainId: 11_155_111,
-      walletAddress,
+      method: "ocr",
+      status: "verified",
+      verifiedAt: new Date().toISOString(),
+      dedupKey: crypto.randomUUID(),
     });
+    await reconcileIdentityBundle(userId);
+    await db
+      .insert(walletAddresses)
+      .values({ userId, address: walletAddress, chainId: 11_155_111 })
+      .run();
     expect(
       await recordAttestationIssuance({
-        id: attestation.id,
+        id: crypto.randomUUID(),
+        userId,
+        networkId: "sepolia",
         walletAddress,
         chainId: 11_155_111,
         verificationId,
         commitment: "issued",
+        nonce: 0n,
+        deadline: 1_800_000_000,
       })
     ).toBe(true);
     await upsertAttestationEvidence({

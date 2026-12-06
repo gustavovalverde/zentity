@@ -6,7 +6,7 @@ import type {
   ValidityDeliveryTarget,
 } from "@/lib/db/schema/identity";
 
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, ne } from "drizzle-orm";
 
 import {
   writeMirrorCompliance,
@@ -18,6 +18,7 @@ import {
 } from "@/lib/blockchain/attestation/providers";
 import { getBaseSepoliaMirrorConfig } from "@/lib/blockchain/networks";
 import { type DbExecutor, db } from "@/lib/db/connection";
+import { getBlockchainAttestationById } from "@/lib/db/queries/attestation";
 import {
   denyPendingCibaRequest,
   listPendingCibaRequestIdsByUserId,
@@ -74,6 +75,19 @@ function getNextAvailableAt(
   return new Date(now.getTime() + delayMs).toISOString();
 }
 
+function registryRevocationTargets(
+  id: string,
+  mirrorEnabled: boolean
+): DeliveryTargetDescriptor[] {
+  const targets: DeliveryTargetDescriptor[] = [
+    { target: "blockchain_attestation_revocation", targetKey: id },
+  ];
+  if (mirrorEnabled) {
+    targets.push({ target: "mirror_revocation_write", targetKey: id });
+  }
+  return targets;
+}
+
 async function buildRevocationDeliveryTargets(
   userId: string,
   executor: DbExecutor = db
@@ -103,7 +117,7 @@ async function buildRevocationDeliveryTargets(
       .where(
         and(
           eq(blockchainAttestations.userId, userId),
-          inArray(blockchainAttestations.status, ["pending", "confirmed"])
+          ne(blockchainAttestations.status, "revoked")
         )
       )
       .all(),
@@ -122,23 +136,17 @@ async function buildRevocationDeliveryTargets(
       target: "rp_validity_notice" as const,
       targetKey: client.clientId,
     })),
-    ...attestations.map((attestation) => ({
-      target: "blockchain_attestation_revocation" as const,
-      targetKey: attestation.id,
-    })),
-    ...(mirrorEnabled
-      ? attestations.map((attestation) => ({
-          target: "mirror_revocation_write" as const,
-          targetKey: attestation.id,
-        }))
-      : []),
+    ...attestations.flatMap((attestation) =>
+      registryRevocationTargets(attestation.id, mirrorEnabled)
+    ),
   ];
 }
 
 async function buildMirrorComplianceWriteTargets(
   userId: string,
   sourceNetwork: string | null,
-  executor: DbExecutor = db
+  executor: DbExecutor = db,
+  issuanceId?: string
 ): Promise<DeliveryTargetDescriptor[]> {
   if (!getBaseSepoliaMirrorConfig()) {
     return [];
@@ -148,6 +156,9 @@ async function buildMirrorComplianceWriteTargets(
     eq(blockchainAttestations.userId, userId),
     eq(blockchainAttestations.status, "confirmed"),
   ];
+  if (issuanceId) {
+    conditions.push(eq(blockchainAttestations.id, issuanceId));
+  }
   if (sourceNetwork) {
     conditions.push(eq(blockchainAttestations.networkId, sourceNetwork));
   }
@@ -178,11 +189,17 @@ async function buildRpValidityNoticeTargets(
 async function buildValidityChangeDeliveryTargets(
   userId: string,
   sourceNetwork: string | null,
-  executor: DbExecutor = db
+  executor: DbExecutor = db,
+  issuanceId?: string
 ): Promise<DeliveryTargetDescriptor[]> {
   const [rpValidityTargets, mirrorComplianceTargets] = await Promise.all([
     buildRpValidityNoticeTargets(userId),
-    buildMirrorComplianceWriteTargets(userId, sourceNetwork, executor),
+    buildMirrorComplianceWriteTargets(
+      userId,
+      sourceNetwork,
+      executor,
+      issuanceId
+    ),
   ]);
 
   return [...rpValidityTargets, ...mirrorComplianceTargets];
@@ -203,7 +220,18 @@ export async function scheduleValidityDeliveries(
 
   switch (event.eventKind) {
     case "revoked":
-      targets = await buildRevocationDeliveryTargets(event.userId, executor);
+      if (
+        event.source === "chain" &&
+        event.sourceEventId?.startsWith("late-attestation:")
+      ) {
+        const targetKey = event.sourceEventId.slice("late-attestation:".length);
+        targets = registryRevocationTargets(
+          targetKey,
+          Boolean(getBaseSepoliaMirrorConfig())
+        );
+      } else {
+        targets = await buildRevocationDeliveryTargets(event.userId, executor);
+      }
       break;
     case "verified":
     case "stale":
@@ -211,7 +239,11 @@ export async function scheduleValidityDeliveries(
       targets = await buildValidityChangeDeliveryTargets(
         event.userId,
         event.source === "chain" ? event.sourceNetwork : null,
-        executor
+        executor,
+        event.source === "chain" &&
+          event.sourceEventId?.startsWith("attestation:")
+          ? event.sourceEventId.slice("attestation:".length)
+          : undefined
       );
       break;
     case "failed":
@@ -222,6 +254,21 @@ export async function scheduleValidityDeliveries(
       throw new Error(
         `Unsupported identity validity event kind: ${unreachableEventKind}`
       );
+    }
+  }
+
+  for (const target of targets) {
+    if (target.target === "blockchain_attestation_revocation") {
+      await executor
+        .update(blockchainAttestations)
+        .set({ status: "revocation_pending" })
+        .where(
+          and(
+            eq(blockchainAttestations.id, target.targetKey),
+            ne(blockchainAttestations.status, "revoked")
+          )
+        )
+        .run();
     }
   }
 
@@ -264,49 +311,53 @@ async function deliverCibaRequestCancellation(
 
 async function deliverBlockchainAttestationRevocation(
   delivery: IdentityValidityDelivery
-): Promise<void> {
-  const attestation = await db
-    .select({
-      id: blockchainAttestations.id,
-      networkId: blockchainAttestations.networkId,
-      status: blockchainAttestations.status,
-      walletAddress: blockchainAttestations.walletAddress,
-    })
-    .from(blockchainAttestations)
-    .where(eq(blockchainAttestations.id, delivery.targetKey))
-    .limit(1)
-    .get();
-
+): Promise<"awaiting_permit" | undefined> {
+  const attestation = await getBlockchainAttestationById(delivery.targetKey);
   if (!attestation || attestation.status === "revoked") {
     return;
   }
 
   if (!canCreateProvider(attestation.networkId)) {
-    await db
-      .update(blockchainAttestations)
-      .set({
-        status: "revocation_pending",
-        revokedAt: isoTimestampNow,
-      })
-      .where(eq(blockchainAttestations.id, attestation.id))
-      .run();
     throw new Error(
       `No blockchain attestation provider is configured for network ${attestation.networkId}`
     );
   }
 
-  await createProvider(attestation.networkId).revokeAttestation(
-    attestation.walletAddress
-  );
+  const provider = createProvider(attestation.networkId);
+  const active = await provider.getAttestationStatus(attestation.walletAddress);
+  if (
+    active.isAttested &&
+    attestation.issuedCommitment === active.proofSetHash &&
+    (!attestation.chainAttestationId ||
+      attestation.chainAttestationId === String(active.attestationId))
+  ) {
+    const result = await provider.revokeAttestation(attestation.walletAddress);
+    if (result.status === "failed") {
+      throw new Error(result.error ?? "Registry revocation failed");
+    }
+  } else {
+    const nonceStillValid =
+      attestation.permitNonce === null ||
+      active.nonce <= BigInt(attestation.permitNonce);
+    const deadline =
+      attestation.permitDeadline ??
+      Math.floor(Date.parse(attestation.updatedAt) / 1000) + 3600;
+    if (nonceStillValid && active.blockTimestamp <= BigInt(deadline)) {
+      return "awaiting_permit";
+    }
+    if (active.isAttested && !attestation.issuedCommitment) {
+      throw new Error(
+        "Cannot attribute the active registry attestation to a legacy issuance"
+      );
+    }
+  }
 
   await db
     .update(blockchainAttestations)
-    .set({
-      status: "revoked",
-      revokedAt: isoTimestampNow,
-    })
+    .set({ status: "revoked", revokedAt: isoTimestampNow })
     .where(eq(blockchainAttestations.id, attestation.id))
     .run();
+  return undefined;
 }
 
 async function deliverRpValidityNotice(
@@ -341,7 +392,7 @@ async function deliverMirrorRevocationWrite(
 
 async function deliverValidityTarget(
   delivery: IdentityValidityDelivery
-): Promise<void> {
+): Promise<"awaiting_permit" | undefined> {
   switch (delivery.target) {
     case "oidc4vci_credential_status":
       await deliverOidc4vciCredentialStatus(delivery);
@@ -350,8 +401,7 @@ async function deliverValidityTarget(
       await deliverCibaRequestCancellation(delivery);
       return;
     case "blockchain_attestation_revocation":
-      await deliverBlockchainAttestationRevocation(delivery);
-      return;
+      return await deliverBlockchainAttestationRevocation(delivery);
     case "mirror_compliance_write":
       await deliverMirrorComplianceWrite(delivery);
       return;
@@ -415,7 +465,18 @@ export async function deliverPendingValidityDeliveries(
     const nextAttemptCount = delivery.attemptCount + 1;
 
     try {
-      await deliverValidityTarget(delivery);
+      if ((await deliverValidityTarget(delivery)) === "awaiting_permit") {
+        await markIdentityValidityDeliveryRetrying({
+          deliveryId: delivery.id,
+          attemptCount: delivery.attemptCount,
+          availableAt: new Date(now.getTime() + 15_000).toISOString(),
+          error: "Waiting for the outstanding attestation permit",
+          lastAttemptedAt: attemptedAt,
+          status: "retrying",
+        });
+        retrying += 1;
+        continue;
+      }
       await markIdentityValidityDeliveryDelivered(
         delivery.id,
         nextAttemptCount,

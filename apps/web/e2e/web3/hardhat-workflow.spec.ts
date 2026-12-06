@@ -90,6 +90,7 @@ async function expectEncryptedAttestation(
     },
   ] = await permitResponse.json();
   expect(data).toEqual({
+    issuanceId: expect.any(String),
     permit: {
       proofSetHash: expect.stringMatching(BYTES32_PATTERN),
       policyVersion: 1,
