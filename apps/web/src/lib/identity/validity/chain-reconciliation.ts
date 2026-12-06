@@ -3,12 +3,20 @@ import "server-only";
 import type { Address, Hash } from "viem";
 
 import { identityRegistryAbi } from "@zentity/contracts";
-import { and, desc, eq, inArray, isNotNull, sql } from "drizzle-orm";
+import {
+  and,
+  desc,
+  eq,
+  inArray,
+  isNotNull,
+  isNull,
+  ne,
+  sql,
+} from "drizzle-orm";
 import { encodeFunctionData } from "viem";
 import { baseSepolia } from "viem/chains";
 
 import { compareMirrorState } from "@/lib/blockchain/attestation/mirror-writer";
-import { isMissingGuardedRevocation } from "@/lib/blockchain/attestation/providers";
 import {
   createRegistrarClient,
   type RegistrarClient,
@@ -34,7 +42,11 @@ interface RegistryAccount {
   walletAddress: Address;
 }
 
-const revocable = ["revocation_pending", "revoked"] as const;
+const revocable = [
+  "revocation_pending",
+  "revoked",
+  "calldata_mismatch",
+] as const;
 
 export async function reconcileRegistryAccount(
   client: RegistrarClient,
@@ -60,13 +72,13 @@ export async function reconcileRegistryAccount(
         blockHash: block.hash,
         requireCanonical: true,
       };
-      const [activeId, commitment] = await Promise.all([
-        client.readContract({ ...read, functionName: "currentAttestationId" }),
-        client.readContract({ ...read, functionName: "proofSetHashes" }),
-      ]);
-      const active = and(
-        eq(blockchainAttestations.chainAttestationId, String(activeId)),
-        eq(blockchainAttestations.issuedCommitment, commitment)
+      const activeId = await client.readContract({
+        ...read,
+        functionName: "currentAttestationId",
+      });
+      const active = eq(
+        blockchainAttestations.chainAttestationId,
+        String(activeId)
       );
       const revoke =
         activeId !== 0n &&
@@ -93,41 +105,30 @@ export async function reconcileRegistryAccount(
               scope,
               isNotNull(blockchainAttestations.chainAttestationId),
               eq(blockchainAttestations.status, "revocation_pending"),
-              sql`not (${active})`
+              ne(blockchainAttestations.chainAttestationId, String(activeId))
+            )
+          )
+          .run();
+        await db
+          .update(blockchainAttestations)
+          .set({ revokedAt: isoTimestampNow })
+          .where(
+            and(
+              scope,
+              eq(blockchainAttestations.status, "calldata_mismatch"),
+              isNull(blockchainAttestations.revokedAt),
+              ne(blockchainAttestations.chainAttestationId, String(activeId))
             )
           )
           .run();
         return null;
       }
 
-      try {
-        await client.simulateContract({
-          ...read,
-          functionName: "revokeIdentityForAttestation",
-          args: [walletAddress, activeId],
-        });
-      } catch (error) {
-        if (!isMissingGuardedRevocation(error)) {
-          throw error;
-        }
-        // The older registry only exposes address-based revocation.
-        const current = await client.readContract({
-          address: registryAddress,
-          abi: identityRegistryAbi,
-          functionName: "currentAttestationId",
-          args: [walletAddress],
-        });
-        return current === activeId
-          ? {
-              to: registryAddress,
-              data: encodeFunctionData({
-                abi: read.abi,
-                functionName: "revokeIdentityFor",
-                args: [walletAddress],
-              }),
-            }
-          : null;
-      }
+      await client.simulateContract({
+        ...read,
+        functionName: "revokeIdentityForAttestation",
+        args: [walletAddress, activeId],
+      });
       return {
         to: registryAddress,
         data: encodeFunctionData({
@@ -161,10 +162,29 @@ export async function reconcileMirrorAccount(
         desc(blockchainAttestations.id)
       )
       .get();
-    const level = desired
+    const level = desired?.userId
       ? await getCurrentMirrorComplianceLevel(desired.userId)
       : null;
-    return compareMirrorState(client, registry, wallet, block.hash, level);
+    const call = await compareMirrorState(
+      client,
+      registry,
+      wallet,
+      block.hash,
+      level
+    );
+    if (level === null && call === null) {
+      await db
+        .delete(blockchainAttestations)
+        .where(
+          and(
+            sql`lower(${blockchainAttestations.walletAddress}) = ${wallet}`,
+            isNull(blockchainAttestations.userId),
+            eq(blockchainAttestations.status, "revoked")
+          )
+        )
+        .run();
+    }
+    return call;
   });
 }
 

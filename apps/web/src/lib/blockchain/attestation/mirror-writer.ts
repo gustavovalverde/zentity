@@ -6,8 +6,6 @@ import type { RegistrarCall, RegistrarClient } from "./registrar-transaction";
 import { identityRegistryMirrorAbi } from "@zentity/contracts";
 import { encodeFunctionData } from "viem";
 
-import { isMissingGuardedRevocation } from "./providers";
-
 export async function compareMirrorState(
   client: RegistrarClient,
   registry: Address,
@@ -22,7 +20,7 @@ export async function compareMirrorState(
     blockHash,
     requireCanonical: true,
   };
-  if (desiredLevel !== null) {
+  if (desiredLevel !== null && desiredLevel > 0) {
     const attested = await client.readContract({
       ...read,
       functionName: "isAttested",
@@ -44,35 +42,18 @@ export async function compareMirrorState(
     };
   }
 
-  try {
-    const generation = await client.readContract({
-      ...read,
-      functionName: "currentComplianceGeneration",
-    });
-    return generation === 0n
-      ? null
-      : {
-          to: registry,
-          data: encodeFunctionData({
-            abi: read.abi,
-            functionName: "revokeAttestationForGeneration",
-            args: [wallet, generation],
-          }),
-        };
-  } catch (error) {
-    if (!isMissingGuardedRevocation(error)) {
-      throw error;
-    }
-    // This contract revision exposes only address-based mirror revocation.
-    return (await client.readContract({ ...read, functionName: "isAttested" }))
-      ? {
-          to: registry,
-          data: encodeFunctionData({
-            abi: read.abi,
-            functionName: "revokeAttestation",
-            args: [wallet],
-          }),
-        }
-      : null;
-  }
+  const generation = await client.readContract({
+    ...read,
+    functionName: "currentComplianceGeneration",
+  });
+  return generation === 0n
+    ? null
+    : {
+        to: registry,
+        data: encodeFunctionData({
+          abi: read.abi,
+          functionName: "revokeAttestationForGeneration",
+          args: [wallet, generation],
+        }),
+      };
 }

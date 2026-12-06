@@ -14,7 +14,7 @@ import {
 } from "@/lib/identity/verification/compliance";
 
 import { type DbExecutor, db } from "../connection";
-import { walletAddresses } from "../schema/auth";
+import { isoTimestampNow, walletAddresses } from "../schema/auth";
 import {
   attestationDisplayOrder,
   attestationEvidence,
@@ -109,7 +109,7 @@ export async function getBlockchainAttestationById(
 
 export async function getCurrentMirrorComplianceLevel(
   userId: string
-): Promise<number> {
+): Promise<number | null> {
   const rows = await db
     .select({
       method: identityVerifications.method,
@@ -133,12 +133,12 @@ export async function getCurrentMirrorComplianceLevel(
     .all();
 
   if (rows[0]?.validityStatus !== "verified") {
-    return COMPLIANCE_ONCHAIN_TIERS.none;
+    return null;
   }
 
   const method = rows[0]?.method;
   if (!method) {
-    return COMPLIANCE_ONCHAIN_TIERS.none;
+    return null;
   }
 
   const checks: ComplianceChecks = { ...EMPTY_CHECKS };
@@ -171,7 +171,7 @@ export async function getCurrentMirrorComplianceLevel(
       return COMPLIANCE_ONCHAIN_TIERS.documentary;
     }
   }
-  return COMPLIANCE_ONCHAIN_TIERS.none;
+  return null;
 }
 
 export async function getBlockchainAttestationByUserAndNetwork(
@@ -265,7 +265,7 @@ function openPermit() {
 
 export async function getOpenAttestationPermit(
   userId: string,
-  networkId?: string,
+  scope?: Pick<RegistryWallet, "networkId" | "chainId" | "registryAddress">,
   executor: DbExecutor = db
 ): Promise<BlockchainAttestation | null> {
   return (
@@ -276,9 +276,7 @@ export async function getOpenAttestationPermit(
         and(
           eq(blockchainAttestations.userId, userId),
           openPermit(),
-          networkId
-            ? eq(blockchainAttestations.networkId, networkId)
-            : undefined
+          scope ? issuingRegistry(scope) : undefined
         )
       )
       .get()) ?? null
@@ -333,52 +331,76 @@ export async function getRegistryIssuance(
   );
 }
 
-export function findExpiredAttestationPermit(
-  scope: RegistryWallet & { commitment: string }
-) {
-  return db
-    .select()
-    .from(blockchainAttestations)
-    .where(
-      and(
-        registryWalletFilter(scope),
-        eq(blockchainAttestations.issuedCommitment, scope.commitment),
-        eq(blockchainAttestations.status, "expired")
-      )
-    )
-    .get();
-}
-
 export interface AttestationReceipt {
   blockHash: string;
   blockNumber: number;
   calldataDigest: string;
   chainAttestationId: string;
-  commitment: string;
   deadline: number;
+  permitSignatureHash: string;
   txHash: string;
 }
 
 export async function updateIssuanceBinding(
   issuance: BlockchainAttestation,
-  receipt: AttestationReceipt,
+  receipt: AttestationReceipt | null,
   executor: DbExecutor
 ): Promise<BlockchainAttestation | null> {
+  const id = eq(blockchainAttestations.id, issuance.id);
+  if (!receipt) {
+    // An unconsumed permit still needs to be recognized until its finalized deadline.
+    const retainPermit = !issuance.chainAttestationId;
+    return (
+      (await executor
+        .update(blockchainAttestations)
+        .set({
+          userId: null,
+          status: "revocation_pending",
+          issuedCommitment: null,
+          issuedVerificationId: null,
+          permitNonce: null,
+          permitSignatureHash: retainPermit
+            ? issuance.permitSignatureHash
+            : null,
+          permitDeadline: retainPermit ? issuance.permitDeadline : null,
+          submissionHash: null,
+          calldataDigest: null,
+          consentReceipt: null,
+          consentScope: null,
+          txHash: null,
+          blockNumber: null,
+          confirmingBlockHash: null,
+          confirmedAt: null,
+          revokedAt: null,
+          createdAt: isoTimestampNow,
+        })
+        .where(id)
+        .returning()
+        .get()) ?? null
+    );
+  }
+
+  const attached = issuance.userId !== null;
   return (
     (await executor
       .update(blockchainAttestations)
       .set({
         chainAttestationId: receipt.chainAttestationId,
-        txHash: receipt.txHash,
-        blockNumber: receipt.blockNumber,
-        confirmingBlockHash: receipt.blockHash,
+        txHash: attached ? receipt.txHash : null,
+        blockNumber: attached ? receipt.blockNumber : null,
+        confirmingBlockHash: attached ? receipt.blockHash : null,
+        ...(attached
+          ? {}
+          : { permitSignatureHash: null, permitDeadline: null }),
       })
       .where(
         and(
-          eq(blockchainAttestations.id, issuance.id),
+          id,
           isNull(blockchainAttestations.chainAttestationId),
-          eq(blockchainAttestations.issuedCommitment, receipt.commitment),
-          eq(blockchainAttestations.calldataDigest, receipt.calldataDigest),
+          eq(
+            blockchainAttestations.permitSignatureHash,
+            receipt.permitSignatureHash
+          ),
           eq(blockchainAttestations.permitDeadline, receipt.deadline)
         )
       )
@@ -398,8 +420,10 @@ export function findAttestationPermit(
     .where(
       and(
         registryWalletFilter(scope),
-        eq(blockchainAttestations.issuedCommitment, receipt.commitment),
-        eq(blockchainAttestations.calldataDigest, receipt.calldataDigest),
+        eq(
+          blockchainAttestations.permitSignatureHash,
+          receipt.permitSignatureHash
+        ),
         eq(blockchainAttestations.permitDeadline, receipt.deadline)
       )
     )
@@ -410,7 +434,10 @@ function issuingRegistry(scope: Omit<RegistryWallet, "walletAddress">) {
   return and(
     eq(blockchainAttestations.networkId, scope.networkId),
     eq(blockchainAttestations.chainId, scope.chainId),
-    eq(blockchainAttestations.registryAddress, scope.registryAddress)
+    eq(
+      blockchainAttestations.registryAddress,
+      scope.registryAddress.toLowerCase()
+    )
   );
 }
 
@@ -419,16 +446,19 @@ export async function expireAttestationPermits(
   blockTimestamp: bigint,
   executor: DbExecutor
 ) {
+  const expired = and(
+    issuingRegistry(scope),
+    sql`${blockchainAttestations.permitDeadline} < ${Number(blockTimestamp)}`,
+    openPermit()
+  );
+  await executor
+    .delete(blockchainAttestations)
+    .where(and(expired, isNull(blockchainAttestations.userId)))
+    .run();
   await executor
     .update(blockchainAttestations)
     .set({ status: "expired" })
-    .where(
-      and(
-        issuingRegistry(scope),
-        sql`${blockchainAttestations.permitDeadline} < ${Number(blockTimestamp)}`,
-        openPermit()
-      )
-    )
+    .where(expired)
     .run();
 }
 
@@ -465,7 +495,13 @@ export async function hasPendingWalletRevocation(
           input.registryAddress.toLowerCase()
         ),
         sql`lower(${blockchainAttestations.walletAddress}) = ${input.walletAddress.toLowerCase()}`,
-        eq(blockchainAttestations.status, "revocation_pending")
+        or(
+          eq(blockchainAttestations.status, "revocation_pending"),
+          and(
+            eq(blockchainAttestations.status, "calldata_mismatch"),
+            isNull(blockchainAttestations.revokedAt)
+          )
+        )
       )
     )
     .get();
@@ -482,6 +518,7 @@ export function recordAttestationIssuance(input: {
   verificationId: string;
   commitment: string;
   nonce: bigint;
+  permitSignatureHash: string;
   deadline: number;
   calldataDigest: string;
 }): Promise<boolean> {
@@ -507,7 +544,7 @@ export function recordAttestationIssuance(input: {
       .get();
     if (
       !valid ||
-      (await getOpenAttestationPermit(input.userId, undefined, tx)) ||
+      (await getOpenAttestationPermit(input.userId, input, tx)) ||
       (await hasPendingWalletRevocation(input, tx))
     ) {
       return false;
@@ -524,6 +561,7 @@ export function recordAttestationIssuance(input: {
         issuedVerificationId: input.verificationId,
         issuedCommitment: input.commitment,
         permitNonce: input.nonce.toString(),
+        permitSignatureHash: input.permitSignatureHash,
         permitDeadline: input.deadline,
         calldataDigest: input.calldataDigest,
       })
@@ -548,10 +586,26 @@ export async function recordAttestationSubmissionHint(
     .run();
 }
 
-export async function deleteBlockchainAttestationsByUserId(
-  userId: string
+export async function detachAttestationsForRevocation(
+  userId: string,
+  tx: DbExecutor
 ): Promise<void> {
-  await db
+  const issuances = await tx
+    .select()
+    .from(blockchainAttestations)
+    .where(eq(blockchainAttestations.userId, userId))
+    .all();
+  for (const issuance of issuances) {
+    if (
+      issuance.chainAttestationId ||
+      (issuance.status !== "expired" &&
+        issuance.permitSignatureHash &&
+        issuance.permitDeadline)
+    ) {
+      await updateIssuanceBinding(issuance, null, tx);
+    }
+  }
+  await tx
     .delete(blockchainAttestations)
     .where(eq(blockchainAttestations.userId, userId))
     .run();

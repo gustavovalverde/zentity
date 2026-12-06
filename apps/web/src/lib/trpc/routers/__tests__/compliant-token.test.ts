@@ -4,6 +4,15 @@ import type { Session } from "@/lib/auth/auth-config";
 import { parseUnits } from "viem";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+const { submitRegistrarCall, createRegistrarClient } = vi.hoisted(() => ({
+  submitRegistrarCall: vi.fn(),
+  createRegistrarClient: vi.fn(),
+}));
+vi.mock("@/lib/blockchain/attestation/registrar-transaction", () => ({
+  submitRegistrarCall,
+  createRegistrarClient,
+}));
+
 const mockCanCreateProvider = vi.fn();
 const mockCreateProvider = vi.fn();
 const mockGetNetworkById = vi.fn();
@@ -193,6 +202,7 @@ function networkWithChain(chainId: number) {
     name: "Net",
     chainId,
     rpcUrl: "https://rpc.example",
+    registrarPrivateKey: "0xregistrar",
     type: "confidential",
     features: ["encrypted"],
     contracts: {
@@ -229,10 +239,17 @@ describe("compliantTokenRouter.mint", () => {
     });
     mockReadContract.mockResolvedValue(0n);
     writeContract.mockResolvedValue(MINT_TX);
-    mockWaitForReceipt.mockResolvedValue({});
+    mockWaitForReceipt.mockResolvedValue({
+      status: "success",
+      transactionHash: MINT_TX,
+    });
+    submitRegistrarCall.mockResolvedValue(MINT_TX);
+    createRegistrarClient.mockReturnValue({
+      getBlock: vi.fn().mockResolvedValue({ number: 10n }),
+    });
   });
 
-  it("mints through the provider wallet client and waits for the receipt", async () => {
+  it("mints through the shared registrar reservation and waits for the receipt", async () => {
     const caller = await createCaller(session());
 
     await expect(
@@ -242,12 +259,13 @@ describe("compliantTokenRouter.mint", () => {
         amount: parseUnits("10", 18).toString(),
       })
     ).resolves.toEqual({ success: true, txHash: MINT_TX });
-    expect(writeContract).toHaveBeenCalledWith(
-      expect.objectContaining({
-        functionName: "mint",
-        args: [WALLET, parseUnits("10", 18)],
-      })
+    expect(submitRegistrarCall).toHaveBeenCalledWith(
+      expect.anything(),
+      WALLET,
+      10n,
+      expect.objectContaining({ data: expect.any(String) })
     );
+    expect(writeContract).not.toHaveBeenCalled();
     expect(mockWaitForReceipt).toHaveBeenCalledWith({
       hash: MINT_TX,
       confirmations: 1,

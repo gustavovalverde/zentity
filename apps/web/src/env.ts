@@ -201,6 +201,10 @@ export const env = createEnv({
     CONFIDENTIAL_RELAYER_URL: serviceUrl("https://relayer.testnet.zama.org"),
     CONFIDENTIAL_RELAYER_API_KEY: z.string().optional(),
     LOCAL_REGISTRAR_PRIVATE_KEY: z.string().optional(),
+    REGISTRAR_MAX_FEE_PER_GAS_WEI: z
+      .string()
+      .regex(/^[1-9][0-9]*$/)
+      .default("100000000000"),
     LOCAL_RPC_URL: z
       .url({ protocol: HTTP_PROTOCOL })
       .default("http://127.0.0.1:8545"),

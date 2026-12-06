@@ -36,8 +36,14 @@ const REGISTRY = "0x0000000000000000000000000000000000000002";
 const COMMITMENT = `0x${"a".repeat(64)}` as const;
 const BLOCK_HASH = `0x${"b".repeat(64)}` as const;
 
+class TestAttestationProvider extends AttestationProvider {
+  override getWalletClient() {
+    return super.getWalletClient();
+  }
+}
+
 function setup() {
-  const provider = new AttestationProvider({
+  const provider = new TestAttestationProvider({
     id: "confidential_sepolia",
     name: "Sepolia",
     chainId: 11_155_111,

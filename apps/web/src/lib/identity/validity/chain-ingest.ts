@@ -24,8 +24,10 @@ import {
 } from "@/lib/db/queries/attestation";
 import { retireHumanityCredentials } from "@/lib/db/queries/humanity";
 import {
+  clearRegistryScanFailure,
   getIdentityValiditySnapshot,
   getIdentityValiditySourceCursor,
+  recordRegistryScanFailure,
   upsertIdentityValiditySourceCursor,
 } from "@/lib/db/queries/identity-validity";
 import {
@@ -34,6 +36,7 @@ import {
   identityValidityEvents,
   identityVerifications,
 } from "@/lib/db/schema/identity";
+import { logError } from "@/lib/logging/error-logger";
 import { logger } from "@/lib/logging/logger";
 
 import {
@@ -81,28 +84,35 @@ function compareLogPosition(
   return (left.logIndex ?? -1) - (right.logIndex ?? -1);
 }
 
-const scans = new Map<string, ReturnType<typeof scanChainValidityEvents>>();
+type ChainNetwork = NonNullable<ReturnType<typeof getNetworkById>>;
+const scans = new Map<string, ReturnType<typeof scanRegistry>>();
 
-export function ingestChainValidityEvents(args: {
-  networkId: string;
-  fromBlock?: number;
-}): ReturnType<typeof scanChainValidityEvents> {
-  // Join scheduled and UI-triggered scans. An explicit replay starts after any active scan.
-  const active = scans.get(args.networkId);
+function scanIssuingRegistry(
+  network: ChainNetwork,
+  registry: string,
+  fromBlock?: number
+): ReturnType<typeof scanRegistry> {
+  const key = `${network.id}:${network.chainId}:${registry}`;
+  const active = scans.get(key);
   if (active) {
-    return args.fromBlock === undefined
+    return fromBlock === undefined
       ? active
-      : active.then(() => ingestChainValidityEvents(args));
+      : active.then(() => scanIssuingRegistry(network, registry, fromBlock));
   }
-  const running = scanChainValidityEvents(args).finally(() =>
-    scans.delete(args.networkId)
-  );
-  scans.set(args.networkId, running);
+  const running = scanRegistry(network, registry, fromBlock)
+    .catch(async (error: unknown) => {
+      logError(error, { path: "validity.chain-ingest", operation: key });
+      await recordRegistryScanFailure(key);
+      throw error;
+    })
+    .finally(() => scans.delete(key));
+  scans.set(key, running);
   return running;
 }
 
-async function scanChainValidityEvents(args: {
+export async function ingestChainValidityEvents(args: {
   networkId: string;
+  registryAddress?: string;
   fromBlock?: number;
 }) {
   const network = getNetworkById(args.networkId);
@@ -111,18 +121,31 @@ async function scanChainValidityEvents(args: {
       `Chain validity ingress is not configured for ${args.networkId}`
     );
   }
+  if (args.registryAddress) {
+    return scanIssuingRegistry(
+      network,
+      args.registryAddress.toLowerCase(),
+      args.fromBlock
+    );
+  }
+
   const registry = network.contracts.identityRegistry.toLowerCase();
-  const result = await scanRegistry(network, registry, args.fromBlock);
-  const oldScopes = await listActiveIssuanceRegistries(
-    network.id,
-    network.chainId
-  );
-  for (const { registryAddress } of oldScopes) {
-    if (registryAddress && registryAddress !== registry) {
-      await scanRegistry(network, registryAddress);
+  try {
+    return await scanIssuingRegistry(network, registry, args.fromBlock);
+  } finally {
+    const oldScopes = await listActiveIssuanceRegistries(
+      network.id,
+      network.chainId
+    );
+    for (const { registryAddress } of oldScopes) {
+      if (registryAddress && registryAddress !== registry) {
+        // scanIssuingRegistry records the failure against this scope before rejecting.
+        await scanIssuingRegistry(network, registryAddress).catch(
+          () => undefined
+        );
+      }
     }
   }
-  return result;
 }
 
 async function scanRegistry(
@@ -139,6 +162,7 @@ async function scanRegistry(
   skippedUnknownSubject: number;
   skippedUserAlreadyRevoked: number;
   attestationsConfirmed: number;
+  attestationsMarkedForRevocation: number;
   toBlock: number;
   transitionsCreated: number;
 }> {
@@ -183,12 +207,16 @@ async function scanRegistry(
   const toBlock = Math.min(currentBlock, fromBlock + MAX_BLOCK_RANGE - 1);
 
   if (toBlock < fromBlock) {
+    if (cursor?.scanFailedAt) {
+      await clearRegistryScanFailure(cursorKey);
+    }
     return {
       networkId: network.id,
       fromBlock,
       toBlock,
       eventsSeen: 0,
       attestationsConfirmed: 0,
+      attestationsMarkedForRevocation: 0,
       transitionsCreated: 0,
       skippedDuplicate: 0,
       skippedUnknownAttestation: 0,
@@ -215,6 +243,7 @@ async function scanRegistry(
   ]);
 
   let attestationsConfirmed = 0;
+  let attestationsMarkedForRevocation = 0;
   let transitionsCreated = 0;
   let skippedDuplicate = 0;
   let skippedUnknownAttestation = 0;
@@ -295,8 +324,8 @@ async function scanRegistry(
         blockNumber: receipt.blockNumber ?? Number(log.blockNumber),
         calldataDigest: call.calldataDigest,
         chainAttestationId,
-        commitment: call.commitment,
         deadline: call.deadline,
+        permitSignatureHash: call.permitSignatureHash,
         txHash: transactionHash,
       };
       observations.push({
@@ -399,12 +428,16 @@ async function scanRegistry(
         );
         if (result.status === "unmatched") {
           skippedUnknownAttestation += 1;
-        } else if (result.eventCreated) {
-          if (result.status === "confirmed") {
-            attestationsConfirmed += 1;
-          } else {
+        } else if (
+          result.status === "calldata_mismatch" ||
+          result.status === "revocation_pending"
+        ) {
+          attestationsMarkedForRevocation += 1;
+          if (result.eventCreated) {
             transitionsCreated += 1;
           }
+        } else if (result.eventCreated) {
+          attestationsConfirmed += 1;
         } else {
           skippedDuplicate += 1;
         }
@@ -444,6 +477,7 @@ async function scanRegistry(
     toBlock,
     eventsSeen: attestationLogs.length + revocationLogs.length,
     attestationsConfirmed,
+    attestationsMarkedForRevocation,
     transitionsCreated,
     skippedDuplicate,
     skippedUnknownAttestation,
@@ -466,8 +500,17 @@ async function applyRegistryRevocation(
   tx: DbExecutor
 ) {
   const attestation = await getRegistryIssuance(revocation, tx);
-  if (!(attestation?.chainAttestationId && attestation.issuedVerificationId)) {
+  if (
+    !(
+      attestation?.chainAttestationId &&
+      attestation.issuedVerificationId &&
+      attestation.userId
+    )
+  ) {
     return "unknown";
+  }
+  if (attestation.status === "calldata_mismatch") {
+    return "already_revoked";
   }
   const existing = await tx
     .select({ id: identityValidityEvents.id })

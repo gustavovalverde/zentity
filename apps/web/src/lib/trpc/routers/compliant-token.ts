@@ -18,7 +18,7 @@ import {
   compliantErc20Abi,
   identityRegistryAbi,
 } from "@zentity/contracts";
-import { maxUint64, parseAbiItem, parseUnits } from "viem";
+import { encodeFunctionData, maxUint64, parseAbiItem, parseUnits } from "viem";
 import { z } from "zod";
 
 import {
@@ -26,10 +26,15 @@ import {
   createProvider,
 } from "@/lib/blockchain/attestation/providers";
 import {
+  createRegistrarClient,
+  submitRegistrarCall,
+} from "@/lib/blockchain/attestation/registrar-transaction";
+import {
   createNetworkPublicClient,
   getEnabledNetworks,
   getExplorerTxUrl,
   getNetworkById,
+  getViemChain,
 } from "@/lib/blockchain/networks";
 import { getBlockchainAttestationByUserAndNetwork } from "@/lib/db/queries/attestation";
 import { createRateLimiter } from "@/lib/http/rate-limit";
@@ -203,7 +208,9 @@ export const compliantTokenRouter = router({
         });
       }
 
-      if (!canCreateProvider(input.networkId)) {
+      if (
+        !(canCreateProvider(input.networkId) && network.registrarPrivateKey)
+      ) {
         throw new TRPCError({
           code: "BAD_REQUEST",
           message: `Network ${input.networkId} is not configured`,
@@ -226,30 +233,48 @@ export const compliantTokenRouter = router({
         });
       }
 
-      // Mint tokens using provider's wallet (owner)
       try {
-        const provider = createProvider(input.networkId);
-        const walletClient = provider.getWalletClient();
-
-        const txHash = await walletClient.writeContract({
-          address: contractAddress as `0x${string}`,
-          abi: COMPLIANT_ERC20_ABI,
-          functionName: "mint",
-          args: [input.walletAddress as `0x${string}`, amount],
+        const registrar = createRegistrarClient(
+          getViemChain(network.chainId),
+          network.rpcUrl,
+          network.registrarPrivateKey
+        );
+        const block = await registrar.getBlock({
+          blockTag: network.id === "hardhat" ? "latest" : "finalized",
         });
+        const txHash = await submitRegistrarCall(
+          registrar,
+          input.walletAddress as `0x${string}`,
+          block.number,
+          {
+            to: contractAddress as `0x${string}`,
+            data: encodeFunctionData({
+              abi: COMPLIANT_ERC20_ABI,
+              functionName: "mint",
+              args: [input.walletAddress as `0x${string}`, amount],
+            }),
+          }
+        );
+        if (!txHash) {
+          throw new TRPCError({
+            code: "CONFLICT",
+            message:
+              "A registrar transaction for this wallet is still settling.",
+          });
+        }
 
-        // Wait for transaction confirmation before returning success
-        // This ensures logs are queryable and history shows the mint
-        await publicClient.waitForTransactionReceipt({
+        const receipt = await publicClient.waitForTransactionReceipt({
           hash: txHash,
           confirmations: 1,
         });
-
-        return {
-          success: true,
-          txHash,
-        };
+        if (receipt.status !== "success") {
+          throw new Error("Transaction reverted");
+        }
+        return { success: true, txHash: receipt.transactionHash };
       } catch (error) {
+        if (error instanceof TRPCError) {
+          throw error;
+        }
         throw new TRPCError({
           code: "INTERNAL_SERVER_ERROR",
           message: `Mint failed: ${error instanceof Error ? error.message : "Unknown error"}`,

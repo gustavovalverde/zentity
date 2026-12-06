@@ -182,16 +182,28 @@ export async function recordChainAttestationConfirmed(
   tx: DbExecutor
 ) {
   const { attestation } = args;
-  if (attestation.chainAttestationId || !attestation.issuedVerificationId) {
+  if (attestation.chainAttestationId) {
     return { status: "unmatched", eventCreated: false } as const;
   }
   const bound = await updateIssuanceBinding(attestation, args, tx);
   if (!bound) {
     return { status: "unmatched", eventCreated: false } as const;
   }
+  if (!(bound.userId && bound.issuedVerificationId)) {
+    return { status: "revocation_pending", eventCreated: false } as const;
+  }
+  if (bound.calldataDigest !== args.calldataDigest) {
+    await tx
+      .update(blockchainAttestations)
+      .set({ status: "calldata_mismatch" })
+      .where(eq(blockchainAttestations.id, bound.id))
+      .run();
+    return { status: "calldata_mismatch", eventCreated: false } as const;
+  }
   const result = await finishAttestationConfirmation(
     bound,
-    attestation.issuedVerificationId,
+    bound.userId,
+    bound.issuedVerificationId,
     tx,
     args.consent
   );
@@ -200,12 +212,13 @@ export async function recordChainAttestationConfirmed(
 
 async function finishAttestationConfirmation(
   issued: BlockchainAttestation,
+  userId: string,
   verificationId: string,
   tx: DbExecutor,
   consent?: OnChainConsentReceipt | null
 ) {
   const [snapshot, verification, link] = await Promise.all([
-    getIdentityValiditySnapshot(issued.userId, tx),
+    getIdentityValiditySnapshot(userId, tx),
     tx
       .select({
         status: identityVerifications.status,
@@ -219,7 +232,7 @@ async function finishAttestationConfirmation(
       .from(walletAddresses)
       .where(
         and(
-          eq(walletAddresses.userId, issued.userId),
+          eq(walletAddresses.userId, userId),
           eq(walletAddresses.address, getAddress(issued.walletAddress))
         )
       )
@@ -227,14 +240,14 @@ async function finishAttestationConfirmation(
   ]);
   if (!snapshot) {
     throw new Error(
-      `Cannot confirm attestation without a bundle snapshot for user ${issued.userId}`
+      `Cannot confirm attestation without a bundle snapshot for user ${userId}`
     );
   }
   const shouldRevoke =
     issued.status === "revocation_pending" ||
     snapshot.validityStatus === "revoked" ||
     verification?.status !== "verified" ||
-    verification.userId !== issued.userId ||
+    verification.userId !== userId ||
     !link;
   const status = shouldRevoke ? "revocation_pending" : "confirmed";
   await tx
@@ -252,7 +265,7 @@ async function finishAttestationConfirmation(
 
   const event = await recordValidityTransition({
     executor: tx,
-    userId: issued.userId,
+    userId,
     verificationId,
     eventKind: shouldRevoke ? "revoked" : "verified",
     source: "chain",

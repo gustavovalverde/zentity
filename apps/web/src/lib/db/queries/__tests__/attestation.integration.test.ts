@@ -4,7 +4,6 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { computeProofSetHash } from "@/lib/blockchain/attestation/proof-set-hash";
 import { db } from "@/lib/db/connection";
 import {
-  deleteBlockchainAttestationsByUserId,
   expireAttestationPermits,
   getAttestationEvidenceByUserAndVerification,
   getBlockchainAttestationByUserAndNetwork,
@@ -17,6 +16,7 @@ import {
 } from "@/lib/db/queries/attestation";
 import {
   createVerification,
+  deleteIdentityData,
   reconcileIdentityBundle,
 } from "@/lib/db/queries/identity";
 import { walletAddresses } from "@/lib/db/schema/auth";
@@ -24,6 +24,7 @@ import { blockchainAttestations } from "@/lib/db/schema/identity";
 import { createTestUser, resetDatabase } from "@/test-utils/db-test-utils";
 
 const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+const REGISTRY = "0x0000000000000000000000000000000000000001";
 const BACKDATED = "2000-01-01T00:00:00.000Z";
 
 function insertPendingPermit(userId: string, walletAddress: string) {
@@ -64,6 +65,10 @@ describe("attestation queries", () => {
       .update(blockchainAttestations)
       .set({
         status: "confirmed",
+        registryAddress: REGISTRY,
+        issuedCommitment: "0xcommitment",
+        issuedVerificationId: crypto.randomUUID(),
+        permitDeadline: 1_800_000_000,
         confirmingBlockHash: "0xblock",
         calldataDigest: "0xdigest",
         permitNonce: "0",
@@ -85,7 +90,7 @@ describe("attestation queries", () => {
       getCurrentBlockchainAttestations(userId)
     ).resolves.toMatchObject([{ id: replacement.id }]);
 
-    await deleteBlockchainAttestationsByUserId(userId);
+    await deleteIdentityData(userId);
     await expect(
       getCurrentBlockchainAttestations(userId)
     ).resolves.toHaveLength(0);
@@ -123,6 +128,10 @@ describe("attestation queries", () => {
       networkId: "sepolia",
       chainId: 11_155_111,
       permitNonce: "3",
+      registryAddress: REGISTRY,
+      issuedCommitment: "0xcommitment",
+      issuedVerificationId: crypto.randomUUID(),
+      permitDeadline: 1_800_000_000,
     };
     const [confirmed, submitted] = await db
       .insert(blockchainAttestations)
@@ -146,7 +155,7 @@ describe("attestation queries", () => {
       getBlockchainAttestationByUserAndNetwork(userId, "sepolia")
     ).resolves.toMatchObject({ id: confirmed?.id });
     await expect(
-      getOpenAttestationPermit(userId, "sepolia")
+      getOpenAttestationPermit(userId, sepolia)
     ).resolves.toMatchObject({ id: submitted?.id });
     await expect(hasConfirmedBlockchainAttestation(userId)).resolves.toBe(true);
     const current = await getCurrentBlockchainAttestations(userId);
@@ -229,18 +238,21 @@ describe("attestation queries", () => {
       registryAddress: "0x0000000000000000000000000000000000000001",
       commitment: "issued",
       nonce: 0n,
+      permitSignatureHash: "0xsignature",
       deadline: 1_800_000_000,
       calldataDigest: "calldata",
     };
     await expect(recordAttestationIssuance(permit)).resolves.toBe(true);
     await expect(
+      recordAttestationIssuance({ ...permit, id: crypto.randomUUID() })
+    ).resolves.toBe(false);
+    await expect(
       recordAttestationIssuance({
         ...permit,
         id: crypto.randomUUID(),
-        networkId: "hardhat",
-        chainId: 31_337,
+        registryAddress: "0x0000000000000000000000000000000000000002",
       })
-    ).resolves.toBe(false);
+    ).resolves.toBe(true);
     await upsertAttestationEvidence({
       userId,
       verificationId,

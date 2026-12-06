@@ -14,6 +14,7 @@ import type {
 import { and, asc, desc, eq, inArray, lte, ne } from "drizzle-orm";
 
 import { type DbExecutor, db } from "../connection";
+import { isoTimestampNow } from "../schema/auth";
 import {
   identityBundles,
   identityValidityDeliveries,
@@ -134,6 +135,7 @@ export async function upsertIdentityValiditySourceCursor(
     cursor: args.cursor ?? null,
     lastSeenBlockNumber: args.lastSeenBlockNumber ?? null,
     lastSeenBlockHash: args.lastSeenBlockHash ?? null,
+    scanFailedAt: null,
   };
 
   await executor
@@ -150,6 +152,38 @@ export async function upsertIdentityValiditySourceCursor(
       ],
       set: fields,
     })
+    .run();
+}
+
+export async function recordRegistryScanFailure(scope: string): Promise<void> {
+  const values = {
+    source: "chain" as const,
+    network: scope,
+    scanFailedAt: isoTimestampNow,
+  };
+  await db
+    .insert(identityValiditySourceCursors)
+    .values(values)
+    .onConflictDoUpdate({
+      target: [
+        identityValiditySourceCursors.source,
+        identityValiditySourceCursors.network,
+      ],
+      set: { scanFailedAt: values.scanFailedAt },
+    })
+    .run();
+}
+
+export async function clearRegistryScanFailure(scope: string): Promise<void> {
+  await db
+    .update(identityValiditySourceCursors)
+    .set({ scanFailedAt: null })
+    .where(
+      and(
+        eq(identityValiditySourceCursors.source, "chain"),
+        eq(identityValiditySourceCursors.network, scope)
+      )
+    )
     .run();
 }
 

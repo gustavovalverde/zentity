@@ -305,6 +305,7 @@ export const identityValiditySourceCursors = sqliteTable(
     cursor: text("cursor"),
     lastSeenBlockNumber: integer("last_seen_block_number"),
     lastSeenBlockHash: text("last_seen_block_hash"),
+    scanFailedAt: text("scan_failed_at"),
     createdAt: text("created_at").notNull().default(isoTimestampNow),
     updatedAt: text("updated_at")
       .notNull()
@@ -611,7 +612,8 @@ export type AttestationStatus =
   | "confirmed"
   | "expired"
   | "revoked"
-  | "revocation_pending";
+  | "revocation_pending"
+  | "calldata_mismatch";
 
 export function attestationDisplayOrder(
   status: SQLWrapper,
@@ -630,9 +632,7 @@ export const blockchainAttestations = sqliteTable(
     id: text("id")
       .primaryKey()
       .$defaultFn(() => crypto.randomUUID()),
-    userId: text("user_id")
-      .notNull()
-      .references(() => users.id, { onDelete: "cascade" }),
+    userId: text("user_id").references(() => users.id, { onDelete: "cascade" }),
     walletAddress: text("wallet_address").notNull(),
     networkId: text("network_id").notNull(),
     chainId: integer("chain_id").notNull(),
@@ -645,11 +645,13 @@ export const blockchainAttestations = sqliteTable(
         "expired",
         "revoked",
         "revocation_pending",
+        "calldata_mismatch",
       ],
     }).default("pending"),
     issuedCommitment: text("issued_commitment"),
     issuedVerificationId: text("issued_verification_id"),
     permitNonce: text("permit_nonce"),
+    permitSignatureHash: text("permit_signature_hash"),
     permitDeadline: integer("permit_deadline"),
     chainAttestationId: text("chain_attestation_id"),
     submissionHash: text("submission_hash"),
@@ -670,11 +672,13 @@ export const blockchainAttestations = sqliteTable(
   (table) => [
     check(
       "attestation_receipt_binding",
-      sql`(${table.chainAttestationId} is null) = (${table.txHash} is null)
+      sql`(${table.userId} is null or (${table.chainAttestationId} is null) = (${table.txHash} is null))
         and (${table.status} != 'confirmed' or (
-          ${table.txHash} is not null and ${table.blockNumber} is not null
+          ${table.userId} is not null and ${table.txHash} is not null and ${table.blockNumber} is not null
           and ${table.confirmingBlockHash} is not null and ${table.permitNonce} is not null
           and ${table.calldataDigest} is not null and ${table.chainAttestationId} is not null
+          and ${table.registryAddress} is not null and ${table.issuedCommitment} is not null
+          and ${table.issuedVerificationId} is not null and ${table.permitDeadline} is not null
         ))`
     ),
     index("idx_attestations_user_status").on(table.userId, table.status),
@@ -712,6 +716,7 @@ export const registrarTransactions = sqliteTable(
     registrar: text("registrar").notNull(),
     walletAddress: text("wallet_address").notNull(),
     nonce: integer("nonce").notNull(),
+    feeSetAtBlock: integer("fee_set_at_block").notNull(),
     signedTransaction: text("signed_transaction")
       .$type<`0x${string}`>()
       .notNull(),

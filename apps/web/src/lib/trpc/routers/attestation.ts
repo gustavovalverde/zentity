@@ -46,14 +46,16 @@ import {
   canCreateProvider,
   createProvider,
 } from "@/lib/blockchain/attestation/providers";
-import { toContractSignature } from "@/lib/blockchain/attestation/signature";
+import {
+  hashPermitSignature,
+  toContractSignature,
+} from "@/lib/blockchain/attestation/signature";
 import {
   getEnabledNetworks,
   getExplorerTxUrl,
   getNetworkById,
 } from "@/lib/blockchain/networks";
 import {
-  findExpiredAttestationPermit,
   getBlockchainAttestationById,
   getBlockchainAttestationByUserAndNetwork,
   getCurrentBlockchainAttestations,
@@ -114,9 +116,12 @@ function attestationRefreshState(attestation: BlockchainAttestation) {
   };
 }
 
-async function ingestAttestationNetwork(networkId: string) {
+async function ingestAttestationNetwork(
+  networkId: string,
+  registryAddress: string
+) {
   try {
-    await ingestChainValidityEvents({ networkId });
+    await ingestChainValidityEvents({ networkId, registryAddress });
   } catch (error) {
     logError(error, { path: "attestation.ingest", operation: networkId });
   }
@@ -146,7 +151,13 @@ export const attestationRouter = router({
         networks.map(({ id }) => id)
       ),
       Promise.all(
-        networks.map(({ id }) => getOpenAttestationPermit(ctx.userId, id))
+        networks.map((network) =>
+          getOpenAttestationPermit(ctx.userId, {
+            networkId: network.id,
+            chainId: network.chainId,
+            registryAddress: network.contracts.identityRegistry,
+          })
+        )
       ),
     ]);
     const attestationMap = new Map(
@@ -156,6 +167,9 @@ export const attestationRouter = router({
     return {
       networks: networks.map((network, index) => {
         const attestation = attestationMap.get(network.id);
+        const submissionExplorerUrl = attestation?.submissionHash
+          ? getExplorerTxUrl(network.id, attestation.submissionHash)
+          : undefined;
         const explorerUrl = attestation?.txHash
           ? getExplorerTxUrl(network.id, attestation.txHash)
           : undefined;
@@ -175,8 +189,11 @@ export const attestationRouter = router({
                 id: attestation.id,
                 status: attestation.status,
                 txHash: attestation.txHash,
+                submissionHash: attestation.submissionHash,
+                submissionExplorerUrl,
                 blockNumber: attestation.blockNumber,
                 confirmedAt: attestation.confirmedAt,
+                revokedAt: attestation.revokedAt,
                 errorMessage:
                   attestation.status === "expired"
                     ? EXPIRED_PERMIT_MESSAGE
@@ -279,8 +296,13 @@ export const attestationRouter = router({
         });
       }
 
-      // Recheck the chain cursor before using a previous confirmation or expiry.
-      await ingestChainValidityEvents({ networkId: input.networkId });
+      const issuingRegistry = {
+        networkId: input.networkId,
+        chainId: network.chainId,
+        registryAddress: network.contracts.identityRegistry,
+      };
+      // Recheck the issuing registry before using a previous confirmation or expiry.
+      await ingestChainValidityEvents(issuingRegistry);
 
       const provider = createProvider(input.networkId);
 
@@ -315,20 +337,14 @@ export const attestationRouter = router({
               : undefined,
           };
         }
-        const expired = await findExpiredAttestationPermit(scope);
-        if (
-          expired?.userId !== ctx.userId ||
-          expired.issuedVerificationId !== model.verificationId
-        ) {
-          throw new TRPCError({
-            code: "CONFLICT",
-            message:
-              "This wallet's on-chain attestation does not match your current verification.",
-          });
-        }
+        throw new TRPCError({
+          code: "CONFLICT",
+          message:
+            "This wallet's on-chain attestation does not match your current verification.",
+        });
       }
 
-      if (await getOpenAttestationPermit(ctx.userId)) {
+      if (await getOpenAttestationPermit(ctx.userId, issuingRegistry)) {
         throw new TRPCError({
           code: "CONFLICT",
           message:
@@ -474,6 +490,7 @@ export const attestationRouter = router({
           verificationId: model.verificationId,
           commitment: proofSetHash,
           nonce: chainStatus.nonce,
+          permitSignatureHash: hashPermitSignature(permit),
           deadline: permit.deadline,
           calldataDigest,
         }))
@@ -527,7 +544,12 @@ export const attestationRouter = router({
         });
       }
       await recordAttestationSubmissionHint(issuance.id, input.txHash);
-      await ingestAttestationNetwork(input.networkId);
+      if (issuance.registryAddress) {
+        await ingestAttestationNetwork(
+          input.networkId,
+          issuance.registryAddress
+        );
+      }
       return {
         status: "submitted" as const,
         txHash: input.txHash,
@@ -548,8 +570,14 @@ export const attestationRouter = router({
           message: "No attestation found for this network",
         });
       }
-      if (matchesIssuingRegistry(current, getNetworkById(input.networkId))) {
-        await ingestAttestationNetwork(input.networkId);
+      if (
+        current.registryAddress &&
+        matchesIssuingRegistry(current, getNetworkById(input.networkId))
+      ) {
+        await ingestAttestationNetwork(
+          input.networkId,
+          current.registryAddress
+        );
       }
       const refreshed = await getBlockchainAttestationByUserAndNetwork(
         ctx.userId,

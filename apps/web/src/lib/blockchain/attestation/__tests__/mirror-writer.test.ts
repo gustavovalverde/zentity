@@ -38,29 +38,20 @@ describe("Base mirror desired state", () => {
     });
   });
 
-  it("compares the old contract revision with its available view", async () => {
+  it("rejects a mirror without generation-guarded revocation", async () => {
+    const unavailable = new ContractFunctionRevertedError({
+      abi: identityRegistryMirrorAbi,
+      functionName: "currentComplianceGeneration",
+      data: "0x",
+    });
     const readContract = vi
       .fn()
-      .mockRejectedValueOnce(
-        new ContractFunctionRevertedError({
-          abi: identityRegistryMirrorAbi,
-          functionName: "currentComplianceGeneration",
-          data: "0x",
-        })
-      )
+      .mockRejectedValueOnce(unavailable)
       .mockResolvedValueOnce(true);
     const client = { readContract } as unknown as RegistrarClient;
-    const call = await compareMirrorState(
-      client,
-      REGISTRY,
-      WALLET,
-      BLOCK,
-      null
-    );
-    expect(
-      call &&
-        decodeFunctionData({ abi: identityRegistryMirrorAbi, data: call.data })
-    ).toEqual({ functionName: "revokeAttestation", args: [WALLET] });
+    await expect(
+      compareMirrorState(client, REGISTRY, WALLET, BLOCK, null)
+    ).rejects.toBe(unavailable);
   });
 
   it("leaves a failed contract read retryable", async () => {

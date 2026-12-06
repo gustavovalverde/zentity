@@ -22,7 +22,6 @@ const mockGetCurrentBlockchainAttestations = vi.fn();
 const mockGetBlockchainAttestationByUserAndNetwork = vi.fn();
 const mockGetOpenAttestationPermit = vi.fn();
 const mockGetRegistryIssuance = vi.fn();
-const mockFindExpiredAttestationPermit = vi.fn();
 const mockGetBlockchainAttestationById = vi.fn();
 const mockGetSessionWalletAddress = vi.fn();
 const mockRecordAttestationIssuance = vi.fn();
@@ -83,8 +82,6 @@ vi.mock(import("@/lib/db/queries/attestation"), async (importOriginal) => ({
     mockGetCurrentBlockchainAttestations(...args),
   getBlockchainAttestationByUserAndNetwork: (...args: unknown[]) =>
     mockGetBlockchainAttestationByUserAndNetwork(...args),
-  findExpiredAttestationPermit: (...args: unknown[]) =>
-    mockFindExpiredAttestationPermit(...args),
   getRegistryIssuance: (...args) => mockGetRegistryIssuance(...args),
   getOpenAttestationPermit: (...args) => mockGetOpenAttestationPermit(...args),
   getBlockchainAttestationById: (...args) =>
@@ -304,7 +301,6 @@ describe("attestation router", () => {
     mockRecordAttestationIssuance.mockResolvedValue(true);
     mockGetSessionWalletAddress.mockResolvedValue(null);
     mockGetRegistryIssuance.mockResolvedValue(null);
-    mockFindExpiredAttestationPermit.mockResolvedValue(undefined);
     mockGetBlockchainAttestationById.mockResolvedValue(null);
     mockVerifyTypedData.mockResolvedValue(true);
     // Default to Tier 2 + strong auth for most tests (attestation requirement)
@@ -381,6 +377,28 @@ describe("attestation router", () => {
 
     expect(result.networks).toHaveLength(1);
     expect(result.networks[0]?.id).toBe("confidential_sepolia");
+  });
+
+  it("returns a labeled explorer target for the reported submission before finality", async () => {
+    const id = "confidential_sepolia";
+    mockGetEnabledNetworks.mockReturnValue([
+      { id, chainId: 11_155_111, contracts: { identityRegistry: "0xabc" } },
+    ]);
+    mockGetCurrentBlockchainAttestations.mockResolvedValue([
+      {
+        networkId: id,
+        status: "submitted",
+        submissionHash: TX_HASH,
+        txHash: null,
+      },
+    ]);
+    const result = await (await createCaller(authedSession)).networks();
+    expect(result.networks[0]?.attestation).toMatchObject({
+      status: "submitted",
+      txHash: null,
+      submissionHash: TX_HASH,
+      submissionExplorerUrl: mockGetExplorerTxUrl(id, TX_HASH),
+    });
   });
 
   it("rejects submission when user lacks required tier", async () => {
@@ -478,6 +496,7 @@ describe("attestation router", () => {
       nonce: 7n,
       deadline: 1_700_000_000,
       calldataDigest: expect.stringMatching(CALLDATA_DIGEST_PATTERN),
+      permitSignatureHash: expect.stringMatching(CALLDATA_DIGEST_PATTERN),
     });
     expect(mockUpsertAttestationEvidence).toHaveBeenCalledExactlyOnceWith({
       userId: "test-user",
@@ -701,7 +720,7 @@ describe("attestation router", () => {
     }
   );
 
-  it("retries an expired permit that the wallet consumed with different calldata", async () => {
+  it("blocks a new permit while a mismatched issuance is still active", async () => {
     const provider = createProviderMock({
       getAttestationStatus: vi.fn().mockResolvedValue({
         isAttested: true,
@@ -713,9 +732,10 @@ describe("attestation router", () => {
       }),
     });
     mockCreateProvider.mockReturnValue(provider);
-    mockFindExpiredAttestationPermit.mockResolvedValue({
+    mockGetRegistryIssuance.mockResolvedValue({
       userId: authedSession.user.id,
       issuedVerificationId: "v-1",
+      status: "calldata_mismatch",
     });
     const caller = await createCaller(authedSession);
     await expect(
@@ -724,15 +744,8 @@ describe("attestation router", () => {
         networkId: "confidential_sepolia",
         walletAddress: WALLET_A,
       })
-    ).resolves.toHaveProperty("permit");
-    expect(mockVerifyTypedData).toHaveBeenCalledWith(
-      expect.objectContaining({
-        message: expect.objectContaining({ revision: 4n }),
-      })
-    );
-    expect(provider.signPermit).toHaveBeenCalledWith(
-      expect.objectContaining({ nonce: 8n })
-    );
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+    expect(provider.signPermit).not.toHaveBeenCalled();
   });
 
   it("verifies consent before signing", async () => {
@@ -777,6 +790,7 @@ describe("attestation router", () => {
     );
     expect(mockIngestChainValidityEvents).toHaveBeenCalledExactlyOnceWith({
       networkId: "confidential_sepolia",
+      registryAddress: IDENTITY_REGISTRY,
     });
     expect(mockUpsertAttestationEvidence).not.toHaveBeenCalled();
   });
@@ -826,6 +840,7 @@ describe("attestation router", () => {
     ).resolves.toMatchObject({ status: "expired" });
     expect(mockIngestChainValidityEvents).toHaveBeenCalledExactlyOnceWith({
       networkId: "confidential_sepolia",
+      registryAddress: IDENTITY_REGISTRY,
     });
   });
 });

@@ -74,6 +74,7 @@ vi.mock("@/lib/blockchain/networks", async () => {
   };
 });
 
+import { hashPermitSignature } from "@/lib/blockchain/attestation/signature";
 import { db } from "@/lib/db/connection";
 import {
   getCurrentBlockchainAttestations,
@@ -81,8 +82,10 @@ import {
 } from "@/lib/db/queries/attestation";
 import {
   createVerification,
+  deleteIdentityData,
   reconcileIdentityBundle,
 } from "@/lib/db/queries/identity";
+import { listIdentityValiditySourceCursors } from "@/lib/db/queries/identity-validity";
 import { walletAddresses } from "@/lib/db/schema/auth";
 import {
   blockchainAttestations,
@@ -101,6 +104,10 @@ const REVOCATION_EVENT_ID = `${mockNetwork.chainId}:${mockNetwork.contracts.iden
 const ISSUED_COMMITMENT = `0x${"a".repeat(64)}` as const;
 const ATTESTATION_TX =
   "0x00000000000000000000000000000000000000000000000000000000000000bb";
+
+function permitSignatureHash(commitment: string) {
+  return hashPermitSignature({ v: 27, r: commitment, s: zeroHash });
+}
 
 const SECOND_COMMITMENT = `0x${"b".repeat(64)}` as const;
 
@@ -139,6 +146,7 @@ async function seedIssuance(
       issuedCommitment: commitment,
       permitDeadline: 1_800_000_000,
       permitNonce: "0",
+      permitSignatureHash: permitSignatureHash(commitment),
       calldataDigest: chainAttestationId
         ? zeroHash
         : keccak256(attestationInput(commitment as `0x${string}`)),
@@ -174,7 +182,7 @@ function attestationInput(commitment: `0x${string}`, attributeMask = 12) {
         policyVersion: 1,
         deadline: 1_800_000_000n,
         v: 27,
-        r: zeroHash,
+        r: commitment,
         s: zeroHash,
       },
       27,
@@ -314,7 +322,7 @@ describe("ingestChainValidityEvents", () => {
       const sibling = await seedIssuance(
         userId,
         oldVerification,
-        "sibling",
+        `0x${"c".repeat(64)}`,
         "31"
       );
       const currentVerification = await seedIdentity(
@@ -619,7 +627,7 @@ describe("ingestChainValidityEvents", () => {
     }
   );
 
-  it("does not confirm a matching commitment with different consent calldata", async () => {
+  it("binds a consumed permit with different consent and marks it for revocation", async () => {
     const userId = await createTestUser();
     const issuance = await seedIssuance(
       userId,
@@ -635,7 +643,8 @@ describe("ingestChainValidityEvents", () => {
       ingestChainValidityEvents({ networkId: mockNetwork.id, fromBlock: 10 })
     ).resolves.toMatchObject({
       attestationsConfirmed: 0,
-      skippedUnknownAttestation: 1,
+      attestationsMarkedForRevocation: 1,
+      skippedUnknownAttestation: 0,
     });
     await expect(
       db
@@ -643,7 +652,12 @@ describe("ingestChainValidityEvents", () => {
         .from(blockchainAttestations)
         .where(eq(blockchainAttestations.id, issuance.id))
         .get()
-    ).resolves.toMatchObject({ status: "pending", chainAttestationId: null });
+    ).resolves.toMatchObject({
+      status: "calldata_mismatch",
+      chainAttestationId: "31",
+      txHash: ATTESTATION_TX,
+      consentReceipt: null,
+    });
   });
 
   it.each(["cancelled", "reverted", "unreported"])(
@@ -896,6 +910,151 @@ describe("ingestChainValidityEvents", () => {
     }
   });
 
+  it("revokes a permit consumed after its owner deleted the account", async () => {
+    const userId = await createTestUser();
+    const issuance = await seedIssuance(
+      userId,
+      await seedIdentity(userId),
+      ISSUED_COMMITMENT
+    );
+    await deleteIdentityData(userId);
+    setAttestationTransaction(ISSUED_COMMITMENT);
+    mockGetLogs
+      .mockResolvedValueOnce([log(ATTESTATION_TX, 0)])
+      .mockResolvedValueOnce([]);
+    await expect(
+      ingestChainValidityEvents({ networkId: mockNetwork.id, fromBlock: 10 })
+    ).resolves.toMatchObject({
+      attestationsConfirmed: 0,
+      skippedUnknownAttestation: 0,
+    });
+    await expect(
+      db
+        .select()
+        .from(blockchainAttestations)
+        .where(eq(blockchainAttestations.id, issuance.id))
+        .get()
+    ).resolves.toMatchObject({
+      userId: null,
+      status: "revocation_pending",
+      chainAttestationId: "31",
+      txHash: null,
+      permitDeadline: null,
+      permitSignatureHash: null,
+      consentReceipt: null,
+    });
+  });
+
+  it("continues ingestion on a registry when a retired registry is unavailable", async () => {
+    const userId = await createTestUser();
+    const initialAddress = mockNetwork.contracts.identityRegistry;
+    const retiredAddress = "0x0000000000000000000000000000000000000005";
+    mockNetwork.contracts.identityRegistry = retiredAddress;
+    await seedIssuance(userId, await seedIdentity(userId), SECOND_COMMITMENT);
+    mockNetwork.contracts.identityRegistry = initialAddress;
+    const current = await seedIssuance(
+      userId,
+      await seedIdentity(userId),
+      ISSUED_COMMITMENT
+    );
+    await seedLink(userId);
+    setAttestationTransaction(ISSUED_COMMITMENT);
+    try {
+      mockGetLogs.mockImplementation(({ address, event }) => {
+        if (address === retiredAddress) {
+          return Promise.reject(new Error("retired registry unavailable"));
+        }
+        return Promise.resolve(
+          event.name === "IdentityAttested" ? [log(ATTESTATION_TX, 0)] : []
+        );
+      });
+      await expect(
+        ingestChainValidityEvents({ networkId: mockNetwork.id, fromBlock: 10 })
+      ).resolves.toMatchObject({ attestationsConfirmed: 1 });
+      await expect(
+        db
+          .select()
+          .from(blockchainAttestations)
+          .where(eq(blockchainAttestations.id, current.id))
+          .get()
+      ).resolves.toMatchObject({ status: "confirmed" });
+      await expect(listIdentityValiditySourceCursors()).resolves.toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            network: expect.stringContaining(retiredAddress),
+            scanFailedAt: expect.any(String),
+          }),
+          expect.objectContaining({
+            network: expect.stringContaining(initialAddress),
+            lastSeenBlockHash: BLOCK_HASH,
+            scanFailedAt: null,
+          }),
+        ])
+      );
+    } finally {
+      mockGetLogs.mockReset();
+    }
+  });
+
+  it("expires a retired registry permit when the configured registry scan fails", async () => {
+    const userId = await createTestUser();
+    const permit = await seedIssuance(
+      userId,
+      await seedIdentity(userId),
+      ISSUED_COMMITMENT
+    );
+    const original = mockNetwork.contracts.identityRegistry;
+    mockNetwork.contracts.identityRegistry =
+      "0x0000000000000000000000000000000000000005";
+    try {
+      mockGetBlock.mockResolvedValue({
+        hash: BLOCK_HASH,
+        number: 10n,
+        timestamp: 1_800_000_001n,
+      });
+      mockGetLogs.mockImplementation(({ address }) =>
+        address === original
+          ? Promise.resolve([])
+          : Promise.reject(new Error("configured registry unavailable"))
+      );
+      await expect(
+        ingestChainValidityEvents({ networkId: mockNetwork.id })
+      ).rejects.toThrow("configured registry unavailable");
+      await expect(
+        db
+          .select()
+          .from(blockchainAttestations)
+          .where(eq(blockchainAttestations.id, permit.id))
+          .get()
+      ).resolves.toMatchObject({ status: "expired" });
+    } finally {
+      mockNetwork.contracts.identityRegistry = original;
+      mockGetLogs.mockReset();
+    }
+  });
+
+  it.each([
+    "registryAddress",
+    "issuedCommitment",
+    "issuedVerificationId",
+    "permitDeadline",
+  ] as const)("requires %s on a confirmed issuance", async (field) => {
+    const userId = await createTestUser();
+    const row = await seedIssuance(
+      userId,
+      await seedIdentity(userId),
+      ISSUED_COMMITMENT,
+      "30"
+    );
+    await expect(
+      db
+        .update(blockchainAttestations)
+        .set({ [field]: null })
+        .where(eq(blockchainAttestations.id, row.id))
+        .run()
+    ).rejects.toThrow();
+  });
+
   it("rejects a confirmed row with an incomplete receipt", async () => {
     const userId = await createTestUser();
     const row = await seedIssuance(
@@ -1080,6 +1239,7 @@ describe("atomic chain confirmation", () => {
       blockHash: BLOCK_HASH,
       calldataDigest: keccak256(attestationInput(ISSUED_COMMITMENT)),
       deadline: 1_800_000_000,
+      permitSignatureHash: permitSignatureHash(ISSUED_COMMITMENT),
       consent: null,
       chainAttestationId: "31",
       blockNumber: 10,
@@ -1143,6 +1303,7 @@ describe("atomic chain confirmation", () => {
       blockHash: BLOCK_HASH,
       calldataDigest: keccak256(attestationInput(ISSUED_COMMITMENT)),
       deadline: 1_800_000_000,
+      permitSignatureHash: permitSignatureHash(ISSUED_COMMITMENT),
       consent: null,
       chainAttestationId: "31",
       blockNumber: 10,

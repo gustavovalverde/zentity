@@ -50,6 +50,7 @@ import {
   signedClaims,
   zkChallenges,
 } from "../schema/privacy";
+import { detachAttestationsForRevocation } from "./attestation";
 import { retireHumanityCredentials } from "./humanity";
 
 export function isChipVerified(v: IdentityVerification | null): boolean {
@@ -222,6 +223,7 @@ export async function resolveDedupKeyForUser(args: {
 
 export async function deleteIdentityData(userId: string): Promise<void> {
   await db.transaction(async (tx) => {
+    await detachAttestationsForRevocation(userId, tx);
     await tx
       .delete(pushSubscriptions)
       .where(eq(pushSubscriptions.userId, userId))

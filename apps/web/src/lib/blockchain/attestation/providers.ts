@@ -23,9 +23,6 @@ import {
   identityRegistryAbi,
 } from "@zentity/contracts";
 import {
-  BaseError,
-  ContractFunctionRevertedError,
-  ContractFunctionZeroDataError,
   createWalletClient,
   decodeFunctionData,
   http,
@@ -57,7 +54,7 @@ import {
   AttestationEvidenceExpiryError,
   getAttestationPermitDeadline,
 } from "./permit-deadline";
-import { toContractSignature } from "./signature";
+import { hashPermitSignature, toContractSignature } from "./signature";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -108,6 +105,7 @@ interface AttestationCall {
   commitment: `0x${string}`;
   consent: OnChainConsentReceipt | null;
   deadline: number;
+  permitSignatureHash: `0x${string}`;
 }
 
 export function decodeAttestationCall(
@@ -141,6 +139,7 @@ export function decodeAttestationCall(
       calldataDigest: keccak256(tx.input),
       commitment: permit.proofSetHash,
       deadline: Number(permit.deadline),
+      permitSignatureHash: hashPermitSignature(permit),
       consent:
         consentV === 0
           ? null
@@ -169,7 +168,6 @@ export interface IAttestationProvider {
     userAddress: string,
     atBlock?: bigint | `0x${string}`
   ): Promise<AttestationStatus>;
-  getWalletClient(): ReturnType<AttestationProvider["getWalletClient"]>;
   readonly networkId: string;
   readonly networkName: string;
   signPermit(params: PermitInput): Promise<PermitResult>;
@@ -309,7 +307,7 @@ export class AttestationProvider implements IAttestationProvider {
   }
 
   /** Registrar wallet client (also exposes public read actions). */
-  getWalletClient() {
+  protected getWalletClient() {
     if (!this.registrarPrivateKey) {
       throw new Error(
         `Registrar private key is not configured for ${this.networkId}`
@@ -488,19 +486,6 @@ export class AttestationProvider implements IAttestationProvider {
       blockTimestamp: block.timestamp,
     };
   }
-}
-
-export function isMissingGuardedRevocation(error: unknown): boolean {
-  return (
-    error instanceof BaseError &&
-    Boolean(
-      error.walk(
-        (cause) =>
-          cause instanceof ContractFunctionZeroDataError ||
-          (cause instanceof ContractFunctionRevertedError && cause.raw === "0x")
-      )
-    )
-  );
 }
 
 // ---------------------------------------------------------------------------

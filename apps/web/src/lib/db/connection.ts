@@ -76,4 +76,7 @@ export const db: LibSQLDatabase<typeof schema> = drizzle(dbClient, {
 });
 
 /** A database handle or a transaction handle, for helpers that run in either. */
-export type DbExecutor = Pick<typeof db, "insert" | "select" | "update">;
+export type DbExecutor = Pick<
+  typeof db,
+  "delete" | "insert" | "select" | "update"
+>;

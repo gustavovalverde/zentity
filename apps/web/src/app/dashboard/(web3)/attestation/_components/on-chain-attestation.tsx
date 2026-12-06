@@ -195,8 +195,14 @@ export function OnChainAttestation({
   // The refresh mutation checks the actual blockchain and updates the DB
   useEffect(() => {
     const pendingNetworkIds =
-      networks?.filter((n) => n.hasSubmittedAttestations).map((n) => n.id) ??
-      [];
+      networks
+        ?.filter(
+          (n) =>
+            n.hasSubmittedAttestations ||
+            (n.attestation?.status === "calldata_mismatch" &&
+              !n.attestation.revokedAt)
+        )
+        .map((n) => n.id) ?? [];
     if (pendingNetworkIds.length === 0) {
       return;
     }
@@ -574,6 +580,12 @@ const STATUS_VARIANT: Record<
   confirmed: "success",
   revoked: "warning",
   revocation_pending: "warning",
+  calldata_mismatch: "destructive",
+};
+
+const STATUS_LABEL: Partial<Record<string, string>> = {
+  calldata_mismatch: "Calldata mismatch",
+  revocation_pending: "Revocation pending",
 };
 
 // Network type from tRPC may have slightly different status typing
@@ -587,10 +599,14 @@ interface ApiNetworkStatus {
       | "expired"
       | "revoked"
       | "revocation_pending"
+      | "calldata_mismatch"
       | null;
     txHash: string | null;
+    submissionHash: string | null;
+    submissionExplorerUrl?: string;
     blockNumber: number | null;
     confirmedAt: string | null;
+    revokedAt: string | null;
     errorMessage: string | null;
     explorerUrl?: string;
     walletAddress: string;
@@ -807,8 +823,7 @@ const NetworkCard = memo(function NetworkCard({
   onSelect: () => void;
 }>) {
   const status = network.attestation?.status ?? undefined;
-  const statusLabel =
-    status === "revocation_pending" ? "Revocation pending" : status;
+  const statusLabel = status && (STATUS_LABEL[status] ?? status);
   const statusIcon = getStatusIcon(status);
 
   return (
@@ -897,6 +912,18 @@ const NetworkActions = memo(function NetworkActions({
       </AlertDescription>
     </Alert>
   ) : null;
+
+  if (attestation?.status === "calldata_mismatch" && !attestation.revokedAt) {
+    return (
+      <Alert variant="warning">
+        <AlertTriangle className="size-5" />
+        <AlertTitle>Attestation did not match the permit</AlertTitle>
+        <AlertDescription>
+          The registry is revoking this attestation.
+        </AlertDescription>
+      </Alert>
+    );
+  }
 
   if (attestation?.status === "revocation_pending") {
     return (
@@ -1015,18 +1042,22 @@ const NetworkActions = memo(function NetworkActions({
         <Alert variant="info">
           <Spinner className="size-5" />
           <AlertTitle>
-            {attestation.status === "submitted"
+            {attestation.submissionHash
               ? "Submitted, waiting for finality"
               : "Attestation permit open"}
           </AlertTitle>
           <AlertDescription>
-            Your attestation is being confirmed on {network.name}
+            {attestation.submissionHash
+              ? `Waiting for finality on ${network.name}.`
+              : "Your wallet hasn’t sent the transaction yet."}
           </AlertDescription>
         </Alert>
-        {attestation.txHash ? (
+        {attestation.submissionHash ? (
           <div className="rounded-lg border bg-muted/50 p-2 font-mono text-xs">
-            <span className="text-muted-foreground">TX: </span>
-            <span className="break-all">{attestation.txHash}</span>
+            <span className="text-muted-foreground">
+              Reported transaction:{" "}
+            </span>
+            <span className="break-all">{attestation.submissionHash}</span>
           </div>
         ) : null}
         <div className="flex gap-2">
@@ -1043,14 +1074,14 @@ const NetworkActions = memo(function NetworkActions({
             )}
             Check Status
           </Button>
-          {attestation.explorerUrl ? (
+          {attestation.submissionExplorerUrl ? (
             <Button asChild size="sm" variant="outline">
               <a
-                href={attestation.explorerUrl}
+                href={attestation.submissionExplorerUrl}
                 rel="noopener noreferrer"
                 target="_blank"
               >
-                View on Explorer
+                View reported transaction
                 <ExternalLink className="ml-2 h-3 w-3" />
               </a>
             </Button>

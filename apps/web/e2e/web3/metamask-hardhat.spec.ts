@@ -207,6 +207,9 @@ test.describe("MetaMask wallet (Hardhat)", () => {
       result: { data: { status: "attested" } },
     });
 
+    let reported = false;
+    const reportedHash = `0x${"a".repeat(64)}`;
+    const reportedExplorerUrl = `https://explorer.example/tx/${reportedHash}`;
     await page.route(ATTESTATION_NETWORKS_REQUEST, async (route) => {
       const response = await route.fetch();
       const batch = (await response.json()) as NetworkResponse[];
@@ -215,14 +218,28 @@ test.describe("MetaMask wallet (Hardhat)", () => {
           ({ id }) => id === "hardhat"
         );
         if (network?.attestation) {
-          network.attestation.status = "submitted";
+          network.attestation.status = reported ? "submitted" : "pending";
+          network.attestation.submissionHash = reported ? reportedHash : null;
+          network.attestation.submissionExplorerUrl = reported
+            ? reportedExplorerUrl
+            : undefined;
         }
       }
       await route.fulfill({ response, json: batch });
     });
     try {
       await page.reload();
+      await expect(
+        page.getByText("Your wallet hasn’t sent the transaction yet.")
+      ).toBeVisible();
+      await expect(page.getByText(TRANSACTION_PENDING_TEXT)).toHaveCount(0);
+      reported = true;
+      await page.reload();
       await expect(page.getByText(TRANSACTION_PENDING_TEXT)).toBeVisible();
+      await expect(page.getByText(reportedHash, { exact: true })).toBeVisible();
+      await expect(
+        page.getByRole("link", { name: "View reported transaction" })
+      ).toHaveAttribute("href", reportedExplorerUrl);
       await expect(
         page.getByRole("button", { name: "Retry Attestation" })
       ).toHaveCount(0);
