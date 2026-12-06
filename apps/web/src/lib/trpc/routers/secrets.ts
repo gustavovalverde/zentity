@@ -18,13 +18,14 @@ import {
   notifyRecoveryFactorChange,
   type RecoveryFactorChange,
 } from "@/lib/auth/recovery-factors";
-import { clearIdentityBundleFheKey } from "@/lib/db/queries/identity";
+import { clearVaultFheRegistration } from "@/lib/db/queries/identity";
 import {
   deleteVaultSecrets,
   detachVaultCredential,
   getEncryptedSecretByUserAndType,
   getSecretWrappersBySecretId,
   getVaultEnrollment,
+  retireStoredSecretBlobs,
   updateEncryptedSecretMetadata,
   upsertCredentialBindingCommitment,
   upsertSecretWrapper,
@@ -211,6 +212,7 @@ export const secretsRouter = router({
       z.object({
         secretId: z.string().min(1),
         replaceVaultRootId: z.string().min(1).optional(),
+        vaultRootId: z.string().min(1).optional(),
         secretType: secretTypeSchema,
         blobRef: z.string().min(1),
         blobHash: sha256HexSchema,
@@ -270,8 +272,6 @@ export const secretsRouter = router({
           });
         }
         await requireRecoveryFactorChange(ctx, "vault_root");
-      } else if (!isRoot) {
-        await requireVaultRoot(ctx.userId);
       }
 
       const metadata = input.metadata ?? null;
@@ -299,6 +299,17 @@ export const secretsRouter = router({
           await discardPendingSecretUpload(tx, upload);
           return null;
         }
+        if (!isRoot) {
+          const root = await getEncryptedSecretByUserAndType(
+            ctx.userId,
+            VAULT_ROOT_SECRET_TYPE,
+            tx
+          );
+          if (!root || root.id !== input.vaultRootId) {
+            await discardPendingSecretUpload(tx, upload);
+            return null;
+          }
+        }
         const repeatsClaim =
           existing?.id === input.secretId &&
           existing.blobRef === expectedBlobRef &&
@@ -324,18 +335,17 @@ export const secretsRouter = router({
         if (existing && existing.id !== input.secretId) {
           if (isRoot) {
             // A new vault key orphans every secret wrapped under the old one.
+            await clearVaultFheRegistration(ctx.userId, tx);
             const retiredVault = await deleteVaultSecrets([ctx.userId], tx);
             retired = retiredVault.blobIds;
           } else {
+            const filter = eq(encryptedSecrets.id, existing.id);
+            retired = await retireStoredSecretBlobs(tx, filter);
             await tx
               .delete(secretWrappers)
               .where(eq(secretWrappers.secretId, existing.id))
               .run();
-            await tx
-              .delete(encryptedSecrets)
-              .where(eq(encryptedSecrets.id, existing.id))
-              .run();
-            retired = [existing.id];
+            await tx.delete(encryptedSecrets).where(filter).run();
           }
         }
 
@@ -599,7 +609,7 @@ export const secretsRouter = router({
 
     const { blobIds, hadSecrets } = await runSecretBlobTransaction(
       async (tx) => {
-        await clearIdentityBundleFheKey(ctx.userId, tx);
+        await clearVaultFheRegistration(ctx.userId, tx);
         return deleteVaultSecrets([ctx.userId], tx);
       }
     );

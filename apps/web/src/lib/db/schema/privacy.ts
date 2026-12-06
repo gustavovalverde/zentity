@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import {
   blob,
   index,
@@ -224,12 +225,14 @@ export const pendingSecretUploads = sqliteTable(
   "pending_secret_uploads",
   {
     secretId: text("secret_id").primaryKey(),
-    // Let the sweeper find reservations left behind after user deletion.
+    // Cleanup records must survive user deletion.
     userId: text("user_id").notNull(),
     uploadId: text("upload_id").notNull(),
     uploadedAt: integer("uploaded_at").notNull(),
     blobHash: text("blob_hash"),
     blobSize: integer("blob_size"),
+    // Drizzle Kit treats a literal false default as missing during schema push.
+    retired: integer("retired", { mode: "boolean" }).notNull().default(sql`0`),
   },
   (table) => [index("idx_pending_secret_uploads_age").on(table.uploadedAt)]
 );

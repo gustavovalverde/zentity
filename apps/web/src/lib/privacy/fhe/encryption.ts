@@ -6,7 +6,7 @@ import { after } from "next/server";
 
 import {
   getAccountIdentity,
-  getIdentityBundleByUserId,
+  loadIdentityBundleByUserId,
   updateIdentityBundleFheStatus,
 } from "@/lib/db/queries/identity";
 import {
@@ -21,6 +21,7 @@ import {
 import { getComplianceStatus } from "@/lib/identity/verification/read-model";
 import { logger } from "@/lib/logging/logger";
 import { hashIdentifier, withSpan } from "@/lib/observability/telemetry";
+import { runSecretBlobTransaction } from "@/lib/privacy/secrets/uploads.server";
 
 import { encryptBatchFhe, FheServiceError } from "./backend";
 
@@ -80,18 +81,9 @@ async function runFheEncryption(
       "fhe.reason": context?.reason,
     },
     async (span) => {
-      const bundle = await getIdentityBundleByUserId(userId);
+      const bundle = await loadIdentityBundleByUserId(userId);
       const keyId = bundle?.fheKeyId ?? null;
       if (!keyId) {
-        // Missing keyId is not a terminal error. It can happen if an encryption
-        // job is scheduled before enrollment status is persisted (or stale jobs
-        // run after sign-out). Mark as pending and let the preflight gate drive
-        // enrollment; do not bounce users back with an "error" state.
-        await updateIdentityBundleFheStatus({
-          userId,
-          fheStatus: "pending",
-          fheError: null,
-        });
         span.setAttribute("fhe.key_missing", true);
         return;
       }
@@ -171,12 +163,15 @@ async function runFheEncryption(
         return;
       }
 
-      await updateIdentityBundleFheStatus({
+      const started = await updateIdentityBundleFheStatus({
         userId,
         fheStatus: "pending",
         fheError: null,
         fheKeyId: keyId,
       });
+      if (!started) {
+        return;
+      }
 
       const startTime = Date.now();
       try {
@@ -192,85 +187,78 @@ async function runFheEncryption(
         });
         const durationMs = Date.now() - startTime;
 
-        const missingCiphertexts: string[] = [];
-
-        if (shouldEncryptDobDays) {
-          if (result.dobDaysCiphertext) {
-            await insertEncryptedAttribute({
-              id: crypto.randomUUID(),
-              userId,
-              source: "web2_tfhe",
-              attributeType: "dob_days",
-              ciphertext: Buffer.from(result.dobDaysCiphertext),
-              keyId,
-              encryptionTimeMs: durationMs,
-            });
-            transientDobDays.delete(userId);
-            clearTimeout(transientDobDaysTtl.get(userId));
-            transientDobDaysTtl.delete(userId);
-          } else {
-            missingCiphertexts.push("dob_days");
+        const savedDobDays = await runSecretBlobTransaction(async (tx) => {
+          const current = await loadIdentityBundleByUserId(userId, tx);
+          if (current?.fheKeyId !== keyId) {
+            return false;
           }
-        }
 
-        if (shouldEncryptLivenessScore) {
-          if (result.livenessScoreCiphertext) {
-            await insertEncryptedAttribute({
-              id: crypto.randomUUID(),
-              userId,
-              source: "web2_tfhe",
-              attributeType: "liveness_score",
-              ciphertext: Buffer.from(result.livenessScoreCiphertext),
-              keyId,
-              encryptionTimeMs: durationMs,
-            });
-          } else {
-            missingCiphertexts.push("liveness_score");
+          const attributes = [
+            ["dob_days", shouldEncryptDobDays, result.dobDaysCiphertext],
+            [
+              "liveness_score",
+              shouldEncryptLivenessScore,
+              result.livenessScoreCiphertext,
+            ],
+            [
+              "compliance_level",
+              shouldEncryptCompliance,
+              result.complianceLevelCiphertext,
+            ],
+          ] as const;
+          const missingCiphertexts: string[] = [];
+          for (const [attributeType, requested, ciphertext] of attributes) {
+            if (!requested) {
+              continue;
+            }
+            if (!ciphertext) {
+              missingCiphertexts.push(attributeType);
+              continue;
+            }
+            await insertEncryptedAttribute(
+              {
+                id: crypto.randomUUID(),
+                userId,
+                source: "web2_tfhe",
+                attributeType,
+                ciphertext: Buffer.from(ciphertext),
+                keyId,
+                encryptionTimeMs: durationMs,
+              },
+              tx
+            );
           }
-        }
 
-        if (shouldEncryptCompliance) {
-          if (result.complianceLevelCiphertext) {
-            await insertEncryptedAttribute({
-              id: crypto.randomUUID(),
-              userId,
-              source: "web2_tfhe",
-              attributeType: "compliance_level",
-              ciphertext: Buffer.from(result.complianceLevelCiphertext),
-              keyId,
-              encryptionTimeMs: durationMs,
-            });
-          } else {
-            missingCiphertexts.push("compliance_level");
-          }
-        }
-
-        if (missingCiphertexts.length > 0) {
-          await updateIdentityBundleFheStatus({
+          const incomplete = missingCiphertexts.length > 0;
+          const finalAttributeTypes = await getEncryptedAttributeTypesByUserId(
             userId,
-            fheStatus: "error",
-            fheError: "fhe_encryption_failed",
-            fheKeyId: keyId,
-          });
-          span.setAttribute("fhe.missing_ciphertexts", missingCiphertexts);
-          return;
-        }
-
-        // Re-check actual encrypted attributes to determine true completion
-        const finalAttributeTypes =
-          await getEncryptedAttributeTypesByUserId(userId);
-        const fheActuallyComplete = isFheComplete(finalAttributeTypes);
-
-        await updateIdentityBundleFheStatus({
-          userId,
-          fheStatus:
-            verificationStatus.identity.verified && fheActuallyComplete
+            tx
+          );
+          const completionStatus =
+            verificationStatus.identity.verified &&
+            isFheComplete(finalAttributeTypes)
               ? "complete"
-              : "pending",
-          fheError: null,
-          fheKeyId: keyId,
+              : "pending";
+          await updateIdentityBundleFheStatus(
+            {
+              userId,
+              fheStatus: incomplete ? "error" : completionStatus,
+              fheError: incomplete ? "fhe_encryption_failed" : null,
+              fheKeyId: keyId,
+            },
+            tx
+          );
+          if (incomplete) {
+            span.setAttribute("fhe.missing_ciphertexts", missingCiphertexts);
+          }
+          span.setAttribute("fhe.encryption_ms", durationMs);
+          return Boolean(shouldEncryptDobDays && result.dobDaysCiphertext);
         });
-        span.setAttribute("fhe.encryption_ms", durationMs);
+        if (savedDobDays) {
+          transientDobDays.delete(userId);
+          clearTimeout(transientDobDaysTtl.get(userId));
+          transientDobDaysTtl.delete(userId);
+        }
       } catch (error) {
         const isHttp =
           error instanceof FheServiceError && error.kind === "http";

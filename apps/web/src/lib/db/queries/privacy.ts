@@ -20,7 +20,9 @@ import {
   isNotNull,
   isNull,
   or,
+  type SQL,
   type SQLWrapper,
+  sql,
 } from "drizzle-orm";
 
 import { getCiphertextHmacKey } from "@/lib/privacy/primitives/derived-keys";
@@ -85,9 +87,10 @@ function ensureCiphertextIntegrity(params: {
 
 export async function getEncryptedSecretByUserAndType(
   userId: string,
-  secretType: string
+  secretType: string,
+  executor: DbExecutor = db
 ): Promise<EncryptedSecretRecord | null> {
-  const row = await db
+  const row = await executor
     .select()
     .from(encryptedSecrets)
     .where(
@@ -230,9 +233,36 @@ export async function detachVaultCredential(
   });
 }
 
+export async function retireStoredSecretBlobs(
+  tx: DbExecutor,
+  filter: SQL
+): Promise<string[]> {
+  const retired = await tx
+    .insert(pendingSecretUploads)
+    .select(
+      tx
+        .select({
+          secretId: encryptedSecrets.id,
+          userId: encryptedSecrets.userId,
+          uploadId: encryptedSecrets.id,
+          uploadedAt: sql<number>`${Date.now()}`.as("uploaded_at"),
+          blobHash: sql`null`.as("blob_hash"),
+          blobSize: sql`null`.as("blob_size"),
+          retired: sql<boolean>`1`.as("retired"),
+        })
+        .from(encryptedSecrets)
+        .where(filter)
+    )
+    .onConflictDoUpdate({
+      target: pendingSecretUploads.secretId,
+      set: { retired: true },
+    })
+    .returning({ id: pendingSecretUploads.secretId });
+  return retired.map(({ id }) => id);
+}
+
 /**
- * Delete each owner's vault and invalidate pending uploads in the same transaction.
- * The caller can remove the retired blobs once its transaction commits.
+ * Retire vault blobs and delete their secret records before the transaction commits.
  */
 export function deleteVaultSecrets(
   userIds: readonly string[] | SQLWrapper,
@@ -247,17 +277,17 @@ export function deleteVaultSecrets(
       .delete(secretWrappers)
       .where(inArray(secretWrappers.userId, userIds))
       .run();
-    const secrets = await tx
-      .delete(encryptedSecrets)
-      .where(inArray(encryptedSecrets.userId, userIds))
-      .returning({ id: encryptedSecrets.id });
     const uploads = await tx
-      .delete(pendingSecretUploads)
+      .update(pendingSecretUploads)
+      .set({ retired: true })
       .where(inArray(pendingSecretUploads.userId, userIds))
       .returning({ id: pendingSecretUploads.secretId });
+    const filter = inArray(encryptedSecrets.userId, userIds);
+    const secretIds = await retireStoredSecretBlobs(tx, filter);
+    await tx.delete(encryptedSecrets).where(filter).run();
     return {
-      blobIds: [...secrets, ...uploads].map(({ id }) => id),
-      hadSecrets: secrets.length > 0,
+      blobIds: [...new Set([...secretIds, ...uploads.map(({ id }) => id)])],
+      hadSecrets: secretIds.length > 0,
     };
   });
 }
@@ -340,9 +370,10 @@ export async function getProofTypesByUserVerificationAndSession(
 }
 
 export async function getEncryptedAttributeTypesByUserId(
-  userId: string
+  userId: string,
+  executor: DbExecutor = db
 ): Promise<string[]> {
-  const rows = await db
+  const rows = await executor
     .select({ attributeType: encryptedAttributes.attributeType })
     .from(encryptedAttributes)
     .where(eq(encryptedAttributes.userId, userId))
@@ -453,14 +484,15 @@ export async function insertProofArtifact(
 }
 
 export async function insertEncryptedAttribute(
-  data: Omit<NewEncryptedAttribute, "createdAt" | "ciphertextHash">
+  data: Omit<NewEncryptedAttribute, "createdAt" | "ciphertextHash">,
+  executor: DbExecutor = db
 ): Promise<void> {
   const ciphertextHash = computeCiphertextHash(
     data.ciphertext,
     data.userId,
     data.attributeType
   );
-  await db
+  await executor
     .insert(encryptedAttributes)
     .values({
       id: data.id,

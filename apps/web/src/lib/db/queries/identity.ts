@@ -131,7 +131,7 @@ function deriveBundleValidityStatusFromVerifications(
   return "pending";
 }
 
-async function loadIdentityBundleByUserId(
+export async function loadIdentityBundleByUserId(
   userId: string,
   executor: DbExecutor = db
 ): Promise<IdentityBundle | null> {
@@ -645,11 +645,11 @@ export async function updateIdentityVerificationJobStatus(args: {
     .run();
 }
 
-export async function clearIdentityBundleFheKey(
+export async function clearVaultFheRegistration(
   userId: string,
-  executor: DbExecutor = db
+  tx: Pick<typeof db, "delete" | "update">
 ): Promise<void> {
-  await executor
+  await tx
     .update(identityBundles)
     .set({
       fheKeyId: null,
@@ -657,6 +657,15 @@ export async function clearIdentityBundleFheKey(
       fheError: null,
     })
     .where(eq(identityBundles.userId, userId))
+    .run();
+  await tx
+    .delete(encryptedAttributes)
+    .where(
+      and(
+        eq(encryptedAttributes.userId, userId),
+        eq(encryptedAttributes.source, "web2_tfhe")
+      )
+    )
     .run();
 }
 
@@ -699,21 +708,32 @@ export async function upsertIdentityBundle(
     .run();
 }
 
-export async function updateIdentityBundleFheStatus(args: {
-  userId: string;
-  fheStatus: FheStatus | null;
-  fheError?: string | null;
-  fheKeyId?: string | null;
-}): Promise<void> {
-  await db
+export async function updateIdentityBundleFheStatus(
+  args: {
+    userId: string;
+    fheStatus: FheStatus | null;
+    fheError?: string | null;
+    fheKeyId: string | null;
+  },
+  executor: DbExecutor = db
+): Promise<boolean> {
+  const updated = await executor
     .update(identityBundles)
     .set({
       fheStatus: args.fheStatus ?? null,
       fheError: args.fheError ?? null,
-      fheKeyId: args.fheKeyId,
     })
-    .where(eq(identityBundles.userId, args.userId))
-    .run();
+    .where(
+      and(
+        eq(identityBundles.userId, args.userId),
+        args.fheKeyId === null
+          ? isNull(identityBundles.fheKeyId)
+          : eq(identityBundles.fheKeyId, args.fheKeyId)
+      )
+    )
+    .returning({ userId: identityBundles.userId })
+    .get();
+  return Boolean(updated);
 }
 
 export async function updateIdentityBundleAttestationState(args: {

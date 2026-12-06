@@ -517,6 +517,7 @@ export async function storeSecretWithCredential(params: {
   const secretId = crypto.randomUUID();
   const dek = generateDek();
 
+  let vaultRootId: string | undefined;
   let wrapper: {
     credentialId: string;
     kekSource: UnlockingKekSource | "vault";
@@ -540,6 +541,7 @@ export async function storeSecretWithCredential(params: {
     if (!vaultKey) {
       throw new Error("Set up your encryption keys before saving this data.");
     }
+    vaultRootId = vaultKey.secretId;
     const kek = await deriveKekFromVaultKey(vaultKey.key, userId);
     wrapper = {
       credentialId: VAULT_KEY_CREDENTIAL_ID,
@@ -573,6 +575,7 @@ export async function storeSecretWithCredential(params: {
     trpc.secrets.storeSecret.mutate({
       secretId,
       replaceVaultRootId: params.replaceVaultRootId,
+      vaultRootId,
       secretType: params.secretType,
       blobRef: blobMetadata.blobRef,
       blobHash: blobMetadata.blobHash,

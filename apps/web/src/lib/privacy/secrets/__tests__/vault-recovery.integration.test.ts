@@ -1,8 +1,10 @@
+import type { TRPCError } from "@trpc/server";
 import type { Session } from "@/lib/auth/auth-config";
 import type { EnrollmentCredential } from "@/lib/privacy/secrets/catalog";
 
 import crypto from "node:crypto";
 
+import { TRPCClientError } from "@trpc/client";
 import { eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -37,6 +39,7 @@ const state = vi.hoisted(() => ({
   userId: "",
   sessionId: "",
   signInPasskey: vi.fn(),
+  beforeUpload: vi.fn<() => Promise<void>>(),
 }));
 
 function caller() {
@@ -71,7 +74,16 @@ vi.mock("@/lib/trpc/client", () => ({
         ) =>
           caller()
             .storeSecret(input)
-            .catch((error: { cause?: { message?: string } }) => {
+            .catch((error: TRPCError) => {
+              if (error.code === "CONFLICT") {
+                throw TRPCClientError.from({
+                  error: {
+                    code: -32_009,
+                    data: { code: error.code },
+                    message: error.message,
+                  },
+                });
+              }
               throw Object.assign(error, {
                 data: { reason: error.cause?.message },
               });
@@ -107,6 +119,7 @@ vi.mock("@/lib/privacy/secrets/storage", () => ({
     secretId: string;
     payload: Uint8Array<ArrayBuffer>;
   }) => {
+    await state.beforeUpload();
     const upload = await receiveSecretBlob({
       secretId,
       userId: state.userId,
@@ -136,6 +149,7 @@ const {
   unlockVaultKey,
   verifyVaultCredential,
 } = await import("@/lib/privacy/secrets/vault");
+const { storeProfileSecret } = await import("@/lib/privacy/secrets/profile");
 
 const PROFILE = new TextEncoder().encode(
   JSON.stringify({ firstName: "Ada", updatedAt: "2026-01-01T00:00:00Z" })
@@ -464,5 +478,42 @@ describe("vault recovery", () => {
       code: "BAD_REQUEST",
       message: "Vault secrets must be wrapped under the vault key.",
     });
+  });
+
+  it("reloads the root and rewraps a profile when the vault changes before upload", async () => {
+    const password = opaqueMaterial();
+    const credential = {
+      type: "opaque" as const,
+      context: { userId: state.userId, exportKey: password.exportKey },
+    };
+    const root = {
+      secretType: "fhe_keys" as const,
+      plaintext: new Uint8Array(64),
+      credential,
+      envelopeFormat: "msgpack" as const,
+    };
+    const { secretId } = await storeSecretWithCredential(root);
+    state.beforeUpload.mockImplementationOnce(async () => {
+      await storeSecretWithCredential({
+        ...root,
+        replaceVaultRootId: secretId,
+      });
+    });
+
+    await storeProfileSecret({
+      extractedData: { extractedFirstName: "Ada" },
+      credential,
+    });
+
+    const profile = await loadSecretWithCredential({
+      secretType: "profile",
+      credential: password,
+      userId: state.userId,
+      expectedEnvelopeFormat: "json",
+    });
+    expect(profile).not.toBeNull();
+    expect(
+      JSON.parse(new TextDecoder().decode(profile?.plaintext))
+    ).toMatchObject({ firstName: "Ada" });
   });
 });

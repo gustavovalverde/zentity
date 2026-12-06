@@ -20,6 +20,7 @@ import {
   getIdentityVerificationJobById,
   getVerificationById,
   reconcileIdentityBundle,
+  updateIdentityBundleFheStatus,
   updateIdentityDraft,
   updateIdentityVerificationJobStatus,
   upsertIdentityBundle,
@@ -372,7 +373,7 @@ function processIdentityVerificationJob(jobId: string): Promise<void> {
         const countryCodeEncrypted = false;
         const livenessScoreEncrypted = false;
         const existingBundle = await getIdentityBundleByUserId(job.userId);
-        const effectiveFheKeyId = job.fheKeyId ?? existingBundle?.fheKeyId;
+        const effectiveFheKeyId = existingBundle?.fheKeyId;
         const fheStatus: FheStatus = "pending";
         if (!effectiveFheKeyId) {
           issues.push("fhe_key_missing");
@@ -479,14 +480,19 @@ function processIdentityVerificationJob(jobId: string): Promise<void> {
                   validityStatus: bundleStatus,
                   issuerId: ISSUER_ID,
                   policyVersion: POLICY_VERSION,
-                  fheStatus,
-                  fheError: null,
-                  ...(effectiveFheKeyId === undefined
-                    ? {}
-                    : { fheKeyId: effectiveFheKeyId }),
                 },
                 tx
               );
+              if (effectiveFheKeyId) {
+                await updateIdentityBundleFheStatus(
+                  {
+                    userId: job.userId,
+                    fheKeyId: effectiveFheKeyId,
+                    fheStatus,
+                  },
+                  tx
+                );
+              }
               const reconcileResult = await reconcileIdentityBundle(
                 job.userId,
                 tx
@@ -525,10 +531,14 @@ function processIdentityVerificationJob(jobId: string): Promise<void> {
             validityStatus: bundleStatus,
             issuerId: ISSUER_ID,
             policyVersion: POLICY_VERSION,
-            fheStatus,
-            fheError: null,
-            ...(effectiveFheKeyId ? { fheKeyId: effectiveFheKeyId } : {}),
           });
+          if (effectiveFheKeyId) {
+            await updateIdentityBundleFheStatus({
+              userId: job.userId,
+              fheKeyId: effectiveFheKeyId,
+              fheStatus,
+            });
+          }
         }
 
         invalidateVerificationCache(job.userId);

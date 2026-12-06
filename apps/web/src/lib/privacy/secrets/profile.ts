@@ -10,6 +10,8 @@
 import type { ApprovalAssertion } from "@/lib/auth/passkey/prf";
 import type { EnrollmentCredential, EnvelopeFormat } from "./catalog";
 
+import { TRPCClientError } from "@trpc/client";
+
 import { parseBirthYearFromDob } from "@/lib/identity/verification/birth-year";
 
 import { SECRET_TYPES } from "./catalog";
@@ -304,12 +306,26 @@ export async function storeProfileSecret(params: {
 
   const plaintext = new TextEncoder().encode(JSON.stringify(profile));
 
-  await storeSecretWithCredential({
-    secretType: SECRET_TYPES.PROFILE,
-    plaintext,
-    credential: params.credential,
-    envelopeFormat: PROFILE_ENVELOPE_FORMAT,
-  });
+  const save = () =>
+    storeSecretWithCredential({
+      secretType: SECRET_TYPES.PROFILE,
+      plaintext,
+      credential: params.credential,
+      envelopeFormat: PROFILE_ENVELOPE_FORMAT,
+    });
+  try {
+    await save();
+  } catch (error) {
+    if (
+      !(error instanceof TRPCClientError && error.data?.code === "CONFLICT")
+    ) {
+      throw error;
+    }
+    if (await hasUsableProfileSecret()) {
+      return;
+    }
+    await save();
+  }
 
   await assertProfileSecretStored();
   cacheProfile(profile);

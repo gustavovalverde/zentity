@@ -87,7 +87,8 @@ export async function receiveSecretBlob({
   const blobRef = computeSecretBlobRef(secretId);
   const reservation = and(
     eq(pendingSecretUploads.secretId, secretId),
-    eq(pendingSecretUploads.uploadId, uploadId)
+    eq(pendingSecretUploads.uploadId, uploadId),
+    eq(pendingSecretUploads.retired, false)
   );
   let file: FileHandle | undefined;
   try {
@@ -138,6 +139,7 @@ export async function claimSecretUpload(
       and(
         eq(pendingSecretUploads.secretId, upload.secretId),
         eq(pendingSecretUploads.userId, upload.userId),
+        eq(pendingSecretUploads.retired, false),
         eq(pendingSecretUploads.blobHash, upload.blobHash),
         eq(pendingSecretUploads.blobSize, upload.blobSize)
       )
@@ -155,8 +157,8 @@ export async function discardPendingSecretUpload(
   upload: UploadOwner & { uploadId?: string; uploadedBefore?: number }
 ): Promise<void> {
   const pending = await tx
-    .select({ secretId: pendingSecretUploads.secretId })
-    .from(pendingSecretUploads)
+    .update(pendingSecretUploads)
+    .set({ retired: true })
     .where(
       and(
         eq(pendingSecretUploads.secretId, upload.secretId),
@@ -166,16 +168,23 @@ export async function discardPendingSecretUpload(
           : undefined,
         upload.uploadedBefore === undefined
           ? undefined
-          : lt(pendingSecretUploads.uploadedAt, upload.uploadedBefore)
+          : or(
+              eq(pendingSecretUploads.retired, true),
+              lt(pendingSecretUploads.uploadedAt, upload.uploadedBefore)
+            )
       )
     )
+    .returning({ secretId: pendingSecretUploads.secretId })
     .get();
-  if (!pending) {
-    return;
+  if (pending) {
+    await unlinkRetiredSecretBlob(tx, pending.secretId);
   }
-  if (!(await isBlobReferenced(tx, upload.secretId))) {
+}
+
+async function unlinkRetiredSecretBlob(tx: Transaction, secretId: string) {
+  if (!(await isBlobReferenced(tx, secretId))) {
     try {
-      await deleteSecretBlob(computeSecretBlobRef(upload.secretId));
+      await deleteSecretBlob(computeSecretBlobRef(secretId));
     } catch (error) {
       logError(error, { path: "secrets.upload.unlink" });
       return;
@@ -183,7 +192,7 @@ export async function discardPendingSecretUpload(
   }
   await tx
     .delete(pendingSecretUploads)
-    .where(eq(pendingSecretUploads.secretId, upload.secretId))
+    .where(eq(pendingSecretUploads.secretId, secretId))
     .run();
 }
 
@@ -193,10 +202,15 @@ export async function deleteRetiredSecretBlob(secretId: string): Promise<void> {
       const pending = await tx
         .select({ secretId: pendingSecretUploads.secretId })
         .from(pendingSecretUploads)
-        .where(eq(pendingSecretUploads.secretId, secretId))
+        .where(
+          and(
+            eq(pendingSecretUploads.secretId, secretId),
+            eq(pendingSecretUploads.retired, true)
+          )
+        )
         .get();
-      if (!(pending || (await isBlobReferenced(tx, secretId)))) {
-        await deleteSecretBlob(computeSecretBlobRef(secretId));
+      if (pending) {
+        await unlinkRetiredSecretBlob(tx, secretId);
       }
     });
   } catch (error) {
@@ -213,7 +227,12 @@ export async function sweepUnclaimedSecretUploads(): Promise<void> {
       uploadId: pendingSecretUploads.uploadId,
     })
     .from(pendingSecretUploads)
-    .where(lt(pendingSecretUploads.uploadedAt, uploadedBefore))
+    .where(
+      or(
+        eq(pendingSecretUploads.retired, true),
+        lt(pendingSecretUploads.uploadedAt, uploadedBefore)
+      )
+    )
     .orderBy(pendingSecretUploads.uploadedAt)
     .limit(SWEEP_BATCH_SIZE)
     .all();
