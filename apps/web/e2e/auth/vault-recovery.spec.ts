@@ -572,7 +572,7 @@ test.describe("Vault recovery", () => {
       firstName: "Barbara",
     });
     await registerPasskeyForUser(page, credentials.password);
-    await authenticator.setUserVerified(false);
+    await authenticator.useAuthenticatorWithoutUserVerification();
 
     await page.context().clearCookies();
     await signInWithPassword(page, credentials, "/recovery/passkey");

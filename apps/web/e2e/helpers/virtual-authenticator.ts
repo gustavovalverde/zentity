@@ -12,6 +12,7 @@ export interface PrfAuthenticator {
   setUserVerified: (isUserVerified: boolean) => Promise<void>;
   /** Assertions signed so far, summed over the authenticator's passkeys. */
   signCount: () => Promise<number>;
+  useAuthenticatorWithoutUserVerification: () => Promise<void>;
 }
 
 /**
@@ -26,27 +27,41 @@ export async function addPrfAuthenticator(
 ): Promise<PrfAuthenticator> {
   const cdp = await page.context().newCDPSession(page);
   await cdp.send("WebAuthn.enable", { enableUI: false });
-  const { authenticatorId } = await cdp.send(
-    "WebAuthn.addVirtualAuthenticator",
-    {
+  const attach = (supportsUserVerification: boolean) =>
+    cdp.send("WebAuthn.addVirtualAuthenticator", {
       options: {
         protocol: "ctap2",
         ctap2Version: "ctap2_1",
         transport: "internal",
         hasResidentKey: true,
-        hasUserVerification: userVerification,
-        isUserVerified: userVerification,
+        hasUserVerification: supportsUserVerification,
+        isUserVerified: supportsUserVerification,
         automaticPresenceSimulation: true,
         hasPrf: true,
       },
-    }
-  );
+    });
+  let { authenticatorId } = await attach(userVerification);
 
   return {
     remove: async () => {
       await cdp.send("WebAuthn.removeVirtualAuthenticator", {
         authenticatorId,
       });
+    },
+    useAuthenticatorWithoutUserVerification: async () => {
+      const { credentials } = await cdp.send("WebAuthn.getCredentials", {
+        authenticatorId,
+      });
+      await cdp.send("WebAuthn.removeVirtualAuthenticator", {
+        authenticatorId,
+      });
+      ({ authenticatorId } = await attach(false));
+      for (const credential of credentials) {
+        await cdp.send("WebAuthn.addCredential", {
+          authenticatorId,
+          credential,
+        });
+      }
     },
     setUserVerified: async (isUserVerified) => {
       await cdp.send("WebAuthn.setUserVerified", {
