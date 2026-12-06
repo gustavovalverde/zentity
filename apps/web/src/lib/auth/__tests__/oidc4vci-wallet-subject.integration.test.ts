@@ -98,6 +98,7 @@ const PRE_AUTHORIZED_GRANT_TYPE =
   "urn:ietf:params:oauth:grant-type:pre-authorized_code";
 const CREDENTIAL_CONFIGURATION_ID = "identity_verification";
 const DEFERRED_CONFIGURATION_ID = "identity_verification_deferred";
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const supportsIssuanceContext =
   typeof Reflect.get(oidc4vciPlugin, "credentialIssuanceContext") === "symbol";
 
@@ -287,9 +288,10 @@ describe("OIDC4VCI wallet subjects", () => {
     return await ensureWalletClientExists();
   }
 
-  async function seedChipEvidence() {
+  async function seedChipEvidence(
+    expiresAt = new Date(Date.now() + 2 * MS_PER_DAY).toISOString()
+  ) {
     const verifiedAt = new Date().toISOString();
-    const expiresAt = new Date(Date.now() + 30_000).toISOString();
     const verificationId = crypto.randomUUID();
     await createVerification({
       id: verificationId,
@@ -525,11 +527,13 @@ describe("OIDC4VCI wallet subjects", () => {
   });
 
   it.each(["document", "humanity"])(
-    "caps the signed expiry at the %s evidence deadline before any sweep",
+    "caps each credential at the UTC day of the %s evidence deadline",
     async (evidence) => {
       vi.useFakeTimers({ toFake: ["Date"] });
       try {
-        const { expiresAt: documentExpiry } = await seedChipEvidence();
+        const { expiresAt: documentExpiry } = await seedChipEvidence(
+          new Date(Date.now() + 365 * MS_PER_DAY).toISOString()
+        );
         const expiresAt =
           evidence === "humanity"
             ? new Date(Date.parse(documentExpiry) - 5000).toISOString()
@@ -537,22 +541,74 @@ describe("OIDC4VCI wallet subjects", () => {
         if (evidence === "humanity") {
           await seedHumanity(expiresAt);
         }
-        const issued = await issueToWallet(await builtInWallet());
-        expect(issued.credentialClaims.exp).toBe(
-          Math.floor(Date.parse(expiresAt) / 1000)
+        const wallet = await builtInWallet();
+        const first = await issueToWallet(wallet);
+        vi.setSystemTime(Date.now() + 60_000);
+        const second = await issueToWallet(wallet);
+        const dayBoundary = new Date(expiresAt).setUTCHours(0, 0, 0, 0);
+        expect(first.credentialClaims.exp).toBe(dayBoundary / 1000);
+        expect(second.credentialClaims.exp).toBe(dayBoundary / 1000);
+        expect(second.credentialClaims.iat).not.toBe(
+          first.credentialClaims.iat
         );
-        expect(await publishedStatus(issued.credentialClaims)).toBe(0);
+        expect(second.credentialClaims.cnf).not.toEqual(
+          first.credentialClaims.cnf
+        );
+        expect(await publishedStatus(first.credentialClaims)).toBe(0);
+        expect(await publishedStatus(second.credentialClaims)).toBe(0);
       } finally {
         vi.useRealTimers();
       }
     }
   );
 
+  it("uses the normal credential lifetime when it ends before the evidence cap", async () => {
+    await seedChipEvidence(
+      new Date(Date.now() + 367 * MS_PER_DAY).toISOString()
+    );
+    const { credentialClaims } = await issueToWallet(await builtInWallet());
+    expect(credentialClaims.exp).toBe(
+      Number(credentialClaims.iat) + (365 * MS_PER_DAY) / 1000
+    );
+  });
+
+  it("refuses issuance in the final partial UTC day of the evidence", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const startOfFinalDay = new Date().setUTCHours(24, 0, 0, 0);
+      await seedChipEvidence(
+        new Date(startOfFinalDay + MS_PER_DAY / 2).toISOString()
+      );
+      const keyPair = await createTestDpopKeyPair();
+      const accessToken = await walletToken(await builtInWallet(), keyPair);
+      const bind = humanityQueries.bindCredentialEvidence;
+      vi.spyOn(
+        humanityQueries,
+        "bindCredentialEvidence"
+      ).mockImplementationOnce(async (input) => {
+        const bound = await bind(input);
+        expect(bound).toBe(true);
+        vi.setSystemTime(startOfFinalDay);
+        return bound;
+      });
+      const response = await requestCredential(accessToken, keyPair);
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({
+        error: "credential_request_denied",
+      });
+      expect(await db.select().from(oidc4vciIssuedCredentials).all()).toEqual(
+        []
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("uses the database clock to refuse expired evidence when the app clock lags", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
       vi.setSystemTime(Date.now() - 60_000);
-      await seedChipEvidence();
+      await seedChipEvidence(new Date(Date.now() + 30_000).toISOString());
       const keyPair = await createTestDpopKeyPair();
       const accessToken = await walletToken(await builtInWallet(), keyPair);
       const response = await requestCredential(accessToken, keyPair);
@@ -578,8 +634,10 @@ describe("OIDC4VCI wallet subjects", () => {
     async ({ deferred, timing }) => {
       vi.useFakeTimers({ toFake: ["Date"] });
       try {
-        const { expiresAt: documentExpiry } = await seedChipEvidence();
-        const deadline = new Date(Date.parse(documentExpiry) - 5000);
+        const deadline = new Date(new Date().setUTCHours(24, 0, 0, 0));
+        const appNow = Date.now() - 60_000;
+        vi.setSystemTime(appNow);
+        await seedChipEvidence();
         await seedHumanity(deadline.toISOString());
         const configurationId = deferred
           ? DEFERRED_CONFIGURATION_ID
@@ -602,6 +660,7 @@ describe("OIDC4VCI wallet subjects", () => {
           expect(transaction?.transaction_id).toEqual(expect.any(String));
         }
 
+        let signed = false;
         if (timing === "after binding") {
           const bind = humanityQueries.bindCredentialEvidence;
           vi.spyOn(
@@ -623,7 +682,10 @@ describe("OIDC4VCI wallet subjects", () => {
                 decodeProtectedHeader(`${new TextDecoder().decode(data)}.`)
                   .typ === "dc+sd-jwt"
               ) {
-                vi.setSystemTime(deadline);
+                signed = true;
+                vi.spyOn(db, "get").mockResolvedValueOnce({
+                  now: deadline.toISOString(),
+                });
               }
               return signature;
             }
@@ -637,7 +699,10 @@ describe("OIDC4VCI wallet subjects", () => {
               transaction.transaction_id
             )
           : await requestCredential(accessToken, keyPair, configurationId);
-        expect(Date.now()).toBe(deadline.getTime());
+        if (timing === "during signing") {
+          expect(signed).toBe(true);
+          expect(Date.now()).toBe(appNow);
+        }
         expect(response.status).toBe(400);
         expect(response.headers.get("cache-control")).toBe("no-store");
         expect(await response.json()).toMatchObject({
@@ -781,7 +846,7 @@ describe("OIDC4VCI wallet subjects", () => {
 
   it("revokes the credential status when the validity sweep finds expired humanity evidence", async () => {
     await seedChipEvidence();
-    const expiresAt = new Date(Date.now() + 15_000).toISOString();
+    const expiresAt = new Date(Date.now() + MS_PER_DAY).toISOString();
     await seedHumanity(expiresAt);
     const issued = await issueToWallet(await builtInWallet());
     expect(disclosedClaims(issued.credential).humanity_proven).toBe(true);
@@ -808,7 +873,7 @@ describe("OIDC4VCI wallet subjects", () => {
 
   it("keeps a document-only credential valid when humanity is detached", async () => {
     const { expiresAt } = await seedChipEvidence();
-    await seedHumanity(new Date(Date.now() + 15_000).toISOString());
+    await seedHumanity(new Date(Date.now() + MS_PER_DAY).toISOString());
     const legacy = await seedLegacyStatus();
     const wallet = await builtInWallet();
     const withHumanity = await issueToWallet(wallet);
