@@ -7,19 +7,25 @@ import type {
   ValidityTransitionSource,
 } from "@/lib/db/schema/identity";
 
+import { and, eq } from "drizzle-orm";
+
 import { type DbExecutor, db } from "@/lib/db/connection";
 import {
   appendIdentityValidityEvent,
   getIdentityValiditySnapshot,
   upsertIdentityValiditySnapshot,
 } from "@/lib/db/queries/identity-validity";
+import { oidc4vciIssuedCredentials } from "@/lib/db/schema/oidc-credentials";
 import { logError } from "@/lib/logging/error-logger";
 
 import {
   deliverPendingValidityDeliveries,
   scheduleValidityDeliveries,
 } from "./delivery";
-import { currentVerificationStatus } from "./freshness-deadline";
+import {
+  currentVerificationStatus,
+  resolveVerificationExpiry,
+} from "./freshness-deadline";
 
 interface ValiditySnapshotInput {
   effectiveVerificationId?: string | null;
@@ -75,7 +81,7 @@ async function writeValidityTransition(
     (currentSnapshot?.validityStatus !== "verified" ||
       currentSnapshot.effectiveVerificationId !==
         args.expectedVerification.id ||
-      currentSnapshot.verificationExpiresAt !==
+      resolveVerificationExpiry(currentSnapshot) !==
         args.expectedVerification.expiresAt)
   ) {
     return null;
@@ -126,6 +132,19 @@ async function writeValidityTransition(
       },
       executor
     );
+  }
+
+  if (event && args.eventKind === "stale" && validityStatus === "stale") {
+    await executor
+      .update(oidc4vciIssuedCredentials)
+      .set({ status: 1, revokedAt: new Date(event.createdAt) })
+      .where(
+        and(
+          eq(oidc4vciIssuedCredentials.userId, args.userId),
+          eq(oidc4vciIssuedCredentials.status, 0)
+        )
+      )
+      .run();
   }
 
   return event;

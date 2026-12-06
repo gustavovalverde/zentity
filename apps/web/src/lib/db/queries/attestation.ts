@@ -132,6 +132,8 @@ export async function getCurrentMirrorComplianceLevel(
       passed: verificationChecks.passed,
       validityStatus: identityBundles.validityStatus,
       verificationExpiresAt: identityBundles.verificationExpiresAt,
+      verifiedAt: identityVerifications.verifiedAt,
+      lastVerifiedAt: identityBundles.lastVerifiedAt,
     })
     .from(identityBundles)
     .leftJoin(

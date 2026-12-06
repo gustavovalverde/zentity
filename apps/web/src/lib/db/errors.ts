@@ -34,6 +34,9 @@ export function isSqliteWriteContention(error: unknown): boolean {
     return false;
   }
   if ("code" in error && typeof error.code === "string") {
+    if (error.code === "TRANSACTION_BUSY") {
+      return true;
+    }
     const [engine, code] = error.code.split("_");
     if (engine === "SQLITE" && (code === "BUSY" || code === "LOCKED")) {
       return true;

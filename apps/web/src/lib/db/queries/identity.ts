@@ -18,7 +18,7 @@ import { and, asc, desc, eq, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import { cache } from "react";
 
 import { POLICY_VERSION } from "@/lib/blockchain/attestation/policy";
-import { computeFreshnessDeadline } from "@/lib/identity/validity/freshness-deadline";
+import { resolveVerificationExpiry } from "@/lib/identity/validity/freshness-deadline";
 import { recordValidityTransition } from "@/lib/identity/validity/transition";
 import { computeDedupKey } from "@/lib/identity/verification/dedup";
 import { selectLatestCompleteOcrProofRows } from "@/lib/identity/verification/ocr-completeness";
@@ -843,7 +843,7 @@ async function resolveVerificationDeadline(
   if (!verification?.verifiedAt) {
     return null;
   }
-  const identityDeadline = computeFreshnessDeadline(verification.verifiedAt);
+  const identityDeadline = resolveVerificationExpiry(verification);
   if (verification.method === "nfc_chip") {
     const { verificationEvidence } = identityVerificationSessions;
     const session = await executor
@@ -886,7 +886,7 @@ async function resolveVerificationDeadline(
   let deadline = identityDeadline;
   for (const proof of selectLatestCompleteOcrProofRows(proofRows)) {
     const expiresAt = proof.verificationEvidence?.expiresAt;
-    if (expiresAt && expiresAt < deadline) {
+    if (expiresAt && deadline && expiresAt < deadline) {
       deadline = expiresAt;
     }
   }

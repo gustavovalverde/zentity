@@ -23,7 +23,10 @@ import {
   getLatestSignedClaimByUserTypeAndVerification,
 } from "@/lib/db/queries/privacy";
 import { proofArtifacts, verificationChecks } from "@/lib/db/schema/privacy";
-import { currentVerificationStatus } from "@/lib/identity/validity/freshness-deadline";
+import {
+  currentVerificationStatus,
+  resolveVerificationExpiry,
+} from "@/lib/identity/validity/freshness-deadline";
 
 import {
   type ComplianceResult,
@@ -200,15 +203,23 @@ async function checkNeedsReprocessing(
 
 type BundleData = Awaited<ReturnType<typeof getAccountIdentity>>["bundle"];
 
-function buildBundle(bundle: BundleData): VerificationReadModel["bundle"] {
+function buildBundle(
+  bundle: BundleData,
+  verifiedAt?: string | null
+): VerificationReadModel["bundle"] {
+  const snapshot = {
+    ...bundle,
+    verifiedAt,
+    validityStatus: bundle?.validityStatus ?? null,
+  };
   return {
     exists: bundle !== null,
     fheKeyId: bundle?.fheKeyId ?? null,
     policyVersion: bundle?.policyVersion ?? null,
     attestationExpiresAt: bundle?.attestationExpiresAt ?? null,
-    verificationExpiresAt: bundle?.verificationExpiresAt ?? null,
+    verificationExpiresAt: resolveVerificationExpiry(snapshot),
     updatedAt: bundle?.updatedAt ?? null,
-    validityStatus: currentVerificationStatus(bundle),
+    validityStatus: currentVerificationStatus(snapshot),
   };
 }
 
@@ -333,7 +344,7 @@ export const getVerificationReadModel = cache(
       [...secondBatch, reprocessPromise]
     );
 
-    const currentBundle = buildBundle(bundle);
+    const currentBundle = buildBundle(bundle, verification.verifiedAt);
     const isCurrent = currentBundle.validityStatus === "verified";
     const checks = isCurrent ? storedChecks : [];
     const compliance = deriveComplianceFromChecks(

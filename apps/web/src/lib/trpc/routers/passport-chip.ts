@@ -284,7 +284,10 @@ export const passportChipRouter = router({
 
         const hasCurrentChip =
           isChipVerified(existingVerification) &&
-          currentVerificationStatus(bundle) !== "stale";
+          currentVerificationStatus({
+            ...bundle,
+            verifiedAt: existingVerification?.verifiedAt,
+          }) !== "stale";
         // A current identity can reopen the vault with a fresh read of the same chip.
         const vaultVerification =
           hasCurrentChip &&

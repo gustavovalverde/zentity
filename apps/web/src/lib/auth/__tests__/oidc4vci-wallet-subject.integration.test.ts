@@ -1,7 +1,9 @@
+import { inflateSync } from "node:zlib";
+
 import { makeSignature } from "better-auth/crypto";
 import { eq } from "drizzle-orm";
 import { decodeJwt, exportJWK, generateKeyPair, SignJWT } from "jose";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { env } from "@/env";
 import { auth } from "@/lib/auth/auth-config";
@@ -10,8 +12,15 @@ import {
   ensureWalletClientExists,
 } from "@/lib/auth/oidc/wallet-dcr";
 import { db } from "@/lib/db/connection";
+import {
+  createVerification,
+  upsertIdentityBundle,
+} from "@/lib/db/queries/identity";
+import { insertSignedClaim } from "@/lib/db/queries/privacy";
 import { oauthClients } from "@/lib/db/schema/oauth-provider";
 import { oidc4vciIssuedCredentials } from "@/lib/db/schema/oidc-credentials";
+import { markDueIdentitiesStale } from "@/lib/identity/validity/freshness";
+import { materializeVerificationChecks } from "@/lib/identity/verification/materialize";
 import {
   createTestSession,
   createTestUser,
@@ -176,6 +185,68 @@ describe("OIDC4VCI wallet subjects", () => {
   async function builtInWallet(): Promise<string> {
     return await ensureWalletClientExists();
   }
+
+  it("publishes a newly issued credential as revoked once its evidence expires", async () => {
+    const verifiedAt = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + 30_000).toISOString();
+    const verificationId = crypto.randomUUID();
+    await createVerification({
+      id: verificationId,
+      userId,
+      method: "nfc_chip",
+      status: "verified",
+      chipNullifier: "test-wallet-chip",
+      nationalityCommitment: "test-wallet-nationality",
+      verifiedAt,
+    });
+    await insertSignedClaim({
+      id: crypto.randomUUID(),
+      userId,
+      verificationId,
+      claimType: "chip_verification",
+      claimPayload: "{}",
+      signature: "test-signature",
+      issuedAt: verifiedAt,
+    });
+    await upsertIdentityBundle({
+      userId,
+      effectiveVerificationId: verificationId,
+      validityStatus: "verified",
+      verificationExpiresAt: expiresAt,
+    });
+    await materializeVerificationChecks(userId, verificationId);
+    const issued = await issueToWallet(await builtInWallet());
+    const { idx, uri } = (
+      issued.credentialClaims.status as {
+        status_list: { idx: number; uri: string };
+      }
+    ).status_list;
+
+    async function publishedStatus() {
+      const response = await auth.handler(new Request(uri));
+      expect(response.status).toBe(200);
+      const { bits, lst } = decodeJwt(await response.text()).status_list as {
+        bits: number;
+        lst: string;
+      };
+      expect(bits).toBe(1);
+      const bytes = inflateSync(Buffer.from(lst, "base64url"));
+      const byte = bytes.readUInt8(Math.floor(idx / 8));
+      return Math.floor(byte / 2 ** (idx % 8)) % 2;
+    }
+
+    expect(await publishedStatus()).toBe(0);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date(expiresAt));
+      expect(await markDueIdentitiesStale()).toMatchObject({
+        staleTransitionsCreated: 1,
+      });
+      expect(await publishedStatus()).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it.each([
     ["a registered wallet", registerWallet],

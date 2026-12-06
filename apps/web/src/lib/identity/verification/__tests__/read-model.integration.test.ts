@@ -347,6 +347,56 @@ describe("verification read model", () => {
     }
   });
 
+  it.each([
+    ["legacy expired", "2000-01-01T00:00:00.000Z", null, "stale"],
+    ["legacy fresh", new Date().toISOString(), null, "verified"],
+    ["missing timestamps", null, null, "stale"],
+    ["invalid deadline", new Date().toISOString(), "invalid", "stale"],
+    ["invalid legacy timestamp", "invalid", null, "stale"],
+  ] as const)(
+    "reports and processes %s chip evidence",
+    async (_case, verifiedAt, verificationExpiresAt, expected) => {
+      const userId = await createTestUser();
+      const verificationId = crypto.randomUUID();
+      await createVerification({
+        id: verificationId,
+        userId,
+        method: "nfc_chip",
+        status: "verified",
+        chipNullifier: "legacy-chip",
+        verifiedAt,
+      });
+      await upsertIdentityBundle({
+        userId,
+        effectiveVerificationId: verificationId,
+        validityStatus: "verified",
+        verificationExpiresAt,
+      });
+      await materializeVerificationChecks(userId, verificationId);
+      const isCurrent = expected === "verified";
+      const claims = filterProofClaimsByScopes(
+        await buildProofClaims(userId),
+        ["proof:chip"],
+        "userinfo"
+      );
+      const mirrorTier = await getCurrentMirrorComplianceLevel(userId);
+      const transition = await markDueIdentitiesStale();
+      const storedStatus = (await getIdentityBundleByUserId(userId))
+        ?.validityStatus;
+      expect({
+        claim: claims.chip_verified,
+        mirrorTier,
+        transitions: transition.staleTransitionsCreated,
+        storedStatus,
+      }).toEqual({
+        claim: isCurrent,
+        mirrorTier: isCurrent ? 3 : 0,
+        transitions: isCurrent ? 0 : 1,
+        storedStatus: expected,
+      });
+    }
+  );
+
   it("enforces the complete OCR proof set's deadline in compliance and assurance", async () => {
     const userId = await createTestUser();
     const expiresAt = new Date(Date.now() + 60_000).toISOString();

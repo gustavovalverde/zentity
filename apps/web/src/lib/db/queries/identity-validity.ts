@@ -11,7 +11,12 @@ import type {
   ValidityTransitionSource,
 } from "../schema/identity";
 
-import { and, asc, desc, eq, inArray, lte } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
+
+import {
+  ISO_DATE_GLOB,
+  VERIFICATION_FRESHNESS_DAYS,
+} from "@/lib/identity/validity/freshness-deadline";
 
 import { type DbExecutor, db } from "../connection";
 import {
@@ -19,6 +24,7 @@ import {
   identityValidityDeliveries,
   identityValidityEvents,
   identityValiditySourceCursors,
+  identityVerifications,
 } from "../schema/identity";
 
 type IdentityValiditySnapshot = Pick<
@@ -35,11 +41,19 @@ type IdentityValiditySnapshot = Pick<
 export async function getIdentityValiditySnapshot(
   userId: string,
   executor: DbExecutor = db
-): Promise<IdentityValiditySnapshot | null> {
+): Promise<
+  | (IdentityValiditySnapshot & {
+      verifiedAt: string | null;
+      lastVerifiedAt: string | null;
+    })
+  | null
+> {
   const row = await executor
     .select({
       effectiveVerificationId: identityBundles.effectiveVerificationId,
       freshnessCheckedAt: identityBundles.freshnessCheckedAt,
+      verifiedAt: identityVerifications.verifiedAt,
+      lastVerifiedAt: identityBundles.lastVerifiedAt,
       verificationExpiresAt: identityBundles.verificationExpiresAt,
       userId: identityBundles.userId,
       validityStatus: identityBundles.validityStatus,
@@ -48,6 +62,10 @@ export async function getIdentityValiditySnapshot(
       revokedReason: identityBundles.revokedReason,
     })
     .from(identityBundles)
+    .leftJoin(
+      identityVerifications,
+      eq(identityVerifications.id, identityBundles.effectiveVerificationId)
+    )
     .where(eq(identityBundles.userId, userId))
     .limit(1)
     .get();
@@ -168,41 +186,29 @@ export async function listIdentityValiditySourceCursors(
 
 export async function listExpiredIdentityBundles(
   args: { limit?: number; now?: string } = {}
-): Promise<
-  Array<{
-    effectiveVerificationId: string | null;
-    lastVerifiedAt: string | null;
-    verificationExpiresAt: string;
-    userId: string;
-    validityStatus: ValidityStatus;
-  }>
-> {
+): Promise<Array<{ userId: string }>> {
   const now = args.now ?? new Date().toISOString();
+  const storedDate = sql`coalesce(${identityBundles.verificationExpiresAt}, ${identityVerifications.verifiedAt}, ${identityBundles.lastVerifiedAt})`;
+  const deadline = sql`case when ${storedDate} glob ${ISO_DATE_GLOB} then
+    julianday(${storedDate}) + case when ${identityBundles.verificationExpiresAt} is null then ${VERIFICATION_FRESHNESS_DAYS} else 0 end
+  end`;
 
-  return (await db
-    .select({
-      userId: identityBundles.userId,
-      effectiveVerificationId: identityBundles.effectiveVerificationId,
-      lastVerifiedAt: identityBundles.lastVerifiedAt,
-      verificationExpiresAt: identityBundles.verificationExpiresAt,
-      validityStatus: identityBundles.validityStatus,
-    })
+  return await db
+    .select({ userId: identityBundles.userId })
     .from(identityBundles)
+    .leftJoin(
+      identityVerifications,
+      eq(identityVerifications.id, identityBundles.effectiveVerificationId)
+    )
     .where(
       and(
         eq(identityBundles.validityStatus, "verified"),
-        lte(identityBundles.verificationExpiresAt, now)
+        or(isNull(deadline), lte(deadline, sql`julianday(${now})`))
       )
     )
-    .orderBy(asc(identityBundles.verificationExpiresAt))
+    .orderBy(asc(deadline), asc(identityBundles.userId))
     .limit(args.limit ?? 100)
-    .all()) as Array<{
-    effectiveVerificationId: string | null;
-    lastVerifiedAt: string | null;
-    verificationExpiresAt: string;
-    userId: string;
-    validityStatus: ValidityStatus;
-  }>;
+    .all();
 }
 
 export async function getLatestIdentityValidityEvent(userId: string) {

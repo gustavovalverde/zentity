@@ -316,6 +316,7 @@ describe("attestation router", () => {
       proofs: [],
       bundle: {
         exists: true,
+        validityStatus: "verified",
         fheKeyId: "k-1",
         policyVersion: "v1",
         attestationExpiresAt: null,
@@ -349,6 +350,31 @@ describe("attestation router", () => {
 
     expect(result.networks).toHaveLength(1);
     expect(result.networks[0]?.id).toBe("confidential_sepolia");
+  });
+
+  it("reports current compliance separately from an expired attestation's transaction", async () => {
+    mockGetVerificationReadModel.mockResolvedValue({
+      bundle: { validityStatus: "stale" },
+      compliance: { identity: { strength: "none" } },
+    });
+    mockGetBlockchainAttestationByUserAndNetwork.mockResolvedValue({
+      status: "confirmed",
+      txHash: TX_HASH,
+    });
+    const caller = await createCaller(authedSession);
+    await expect(caller.networks()).resolves.toMatchObject({
+      validityStatus: "stale",
+      complianceTier: 0,
+    });
+    await expect(
+      caller.status({ networkId: "confidential_sepolia" })
+    ).resolves.toMatchObject({
+      attested: false,
+      transactionConfirmed: true,
+      validityStatus: "stale",
+      complianceTier: 0,
+      attestation: { status: "confirmed", txHash: TX_HASH },
+    });
   });
 
   it("rejects submission when user lacks required tier", async () => {

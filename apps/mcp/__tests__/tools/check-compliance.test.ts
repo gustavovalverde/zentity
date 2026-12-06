@@ -35,6 +35,8 @@ describe("check_compliance", () => {
   });
 
   const NETWORKS_PAYLOAD = {
+    validityStatus: "verified",
+    complianceTier: 3,
     networks: [
       {
         id: "sepolia",
@@ -70,9 +72,9 @@ describe("check_compliance", () => {
     ],
   };
 
-  function mockNetworksResponse() {
+  function mockNetworksResponse(data = NETWORKS_PAYLOAD) {
     vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
-      new Response(JSON.stringify({ result: { data: NETWORKS_PAYLOAD } }), {
+      new Response(JSON.stringify({ result: { data } }), {
         status: 200,
       })
     );
@@ -90,12 +92,16 @@ describe("check_compliance", () => {
     expect(result.isError).toBeFalsy();
     expect(result.structuredContent).toEqual({
       attested: true,
+      transactionConfirmed: true,
+      validityStatus: "verified",
+      complianceTier: 3,
       lastAttestation: "2026-03-10T12:00:00.000Z",
       networks: [
         {
           id: "sepolia",
           name: "Sepolia",
           attested: true,
+          transactionConfirmed: true,
           status: "confirmed",
           explorerUrl: "https://sepolia.etherscan.io/tx/0xabc",
         },
@@ -103,6 +109,7 @@ describe("check_compliance", () => {
           id: "hardhat",
           name: "Hardhat",
           attested: false,
+          transactionConfirmed: false,
           status: null,
           explorerUrl: null,
         },
@@ -121,14 +128,46 @@ describe("check_compliance", () => {
 
     expect(result.structuredContent).toEqual({
       attested: false,
+      transactionConfirmed: false,
+      validityStatus: "verified",
+      complianceTier: 3,
       lastAttestation: null,
       networks: [
         {
           id: "hardhat",
           name: "Hardhat",
           attested: false,
+          transactionConfirmed: false,
           status: null,
           explorerUrl: null,
+        },
+      ],
+    });
+  });
+
+  it("reports expired compliance separately from the confirmed transaction", async () => {
+    mockNetworksResponse({
+      ...NETWORKS_PAYLOAD,
+      validityStatus: "stale",
+      complianceTier: 0,
+    });
+    const client = await connectClient({ auth: mockAuthContext });
+    const result = await client.callTool({
+      name: "check_compliance",
+      arguments: { network: "sepolia" },
+    });
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      attested: false,
+      transactionConfirmed: true,
+      validityStatus: "stale",
+      complianceTier: 0,
+      networks: [
+        {
+          id: "sepolia",
+          attested: false,
+          transactionConfirmed: true,
+          status: "confirmed",
         },
       ],
     });

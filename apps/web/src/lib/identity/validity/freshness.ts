@@ -5,7 +5,10 @@ import {
   listExpiredIdentityBundles,
 } from "@/lib/db/queries/identity-validity";
 
-import { currentVerificationStatus } from "./freshness-deadline";
+import {
+  currentVerificationStatus,
+  resolveVerificationExpiry,
+} from "./freshness-deadline";
 import { recordValidityTransition } from "./transition";
 
 export async function markDueIdentitiesStale(
@@ -40,10 +43,11 @@ export async function markDueIdentitiesStale(
       reason: "verification_freshness_expired",
       expectedVerification: {
         id: snapshot.effectiveVerificationId,
-        expiresAt: snapshot.verificationExpiresAt,
+        expiresAt: resolveVerificationExpiry(snapshot),
       },
       bundleSnapshot: {
         ...snapshot,
+        verificationExpiresAt: resolveVerificationExpiry(snapshot),
         freshnessCheckedAt: now,
         validityStatus: "stale",
       },

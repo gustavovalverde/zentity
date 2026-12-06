@@ -46,15 +46,27 @@ import { protectedProcedure, requireFeature, router } from "../server";
 
 const RATE_LIMIT_MAX_ATTEMPTS = 5;
 
+async function getAttestationCompliance(userId: string) {
+  const model = await getVerificationReadModel(userId);
+  return {
+    validityStatus: model.bundle.validityStatus,
+    complianceTier: complianceOnchainTier(model.compliance),
+  };
+}
+
 export const attestationRouter = router({
   networks: protectedProcedure.query(async ({ ctx }) => {
     const networks = getEnabledNetworks();
-    const attestations =
-      (await getBlockchainAttestationsByUserId(ctx.userId)) ?? [];
-
-    const attestationMap = new Map(attestations.map((a) => [a.networkId, a]));
+    const [attestations, compliance] = await Promise.all([
+      getBlockchainAttestationsByUserId(ctx.userId),
+      getAttestationCompliance(ctx.userId),
+    ]);
+    const attestationMap = new Map(
+      (attestations ?? []).map((a) => [a.networkId, a])
+    );
 
     return {
+      ...compliance,
       networks: networks.map((network) => {
         const attestation = attestationMap.get(network.id);
         const explorerUrl = attestation?.txHash
@@ -90,22 +102,23 @@ export const attestationRouter = router({
   status: protectedProcedure
     .input(z.object({ networkId: z.string() }))
     .query(async ({ ctx, input }) => {
-      const attestation = await getBlockchainAttestationByUserAndNetwork(
-        ctx.userId,
-        input.networkId
-      );
-
-      if (!attestation) {
-        return { attested: false, attestation: null };
-      }
-
-      const explorerUrl = attestation.txHash
+      const [attestation, compliance] = await Promise.all([
+        getBlockchainAttestationByUserAndNetwork(ctx.userId, input.networkId),
+        getAttestationCompliance(ctx.userId),
+      ]);
+      const transactionConfirmed = attestation?.status === "confirmed";
+      const explorerUrl = attestation?.txHash
         ? getExplorerTxUrl(input.networkId, attestation.txHash)
         : undefined;
 
       return {
-        attested: attestation.status === "confirmed",
-        attestation: { ...attestation, explorerUrl },
+        ...compliance,
+        attested:
+          transactionConfirmed &&
+          compliance.validityStatus === "verified" &&
+          compliance.complianceTier > 0,
+        transactionConfirmed,
+        attestation: attestation ? { ...attestation, explorerUrl } : null,
       };
     }),
 
