@@ -385,27 +385,37 @@ describe("OIDC4VCI wallet subjects", () => {
   });
 
   it("revokes a legacy status when humanity is detached and preserves the revocation on retry", async () => {
-    await seedHumanity();
-    const status = await seedLegacyStatus();
-    const loadStatus = () =>
+    const evidence = await seedHumanity();
+    const attachedAt = Date.parse(evidence.attachedAt);
+    const earlier = await seedLegacyStatus(new Date(attachedAt - 1), 1);
+    const status = await seedLegacyStatus(new Date(attachedAt));
+    const loadStatus = (id: string) =>
       db.query.oidc4vciIssuedCredentials.findFirst({
-        where: eq(oidc4vciIssuedCredentials.id, status.id),
+        where: eq(oidc4vciIssuedCredentials.id, id),
       });
 
     expect(await (await detachWorldId()).json()).toMatchObject({
       detached: true,
     });
-    const revoked = await loadStatus();
+    const revoked = await loadStatus(status.id);
     expect(revoked).toMatchObject({ status: 1, revokedAt: expect.any(Date) });
+    expect(await loadStatus(earlier.id)).toMatchObject({
+      status: 0,
+      revokedAt: null,
+    });
     expect(await (await detachWorldId()).json()).toMatchObject({
       detached: false,
     });
-    expect(await loadStatus()).toEqual(revoked);
+    expect(await loadStatus(status.id)).toEqual(revoked);
   });
 
   it("revokes pre-expiry legacy statuses once when humanity evidence expires", async () => {
     const expiry = new Date(Date.now() + 15_000);
-    await seedHumanity(expiry.toISOString());
+    const evidence = await seedHumanity(expiry.toISOString());
+    const earlier = await seedLegacyStatus(
+      new Date(Date.parse(evidence.attachedAt) - 1),
+      2
+    );
     const status = await seedLegacyStatus();
     const laterStatus = await seedLegacyStatus(
       new Date(expiry.getTime() + 1),
@@ -432,18 +442,46 @@ describe("OIDC4VCI wallet subjects", () => {
       status: 0,
       revokedAt: null,
     });
+    expect(await loadStatus(earlier.id)).toMatchObject({
+      status: 0,
+      revokedAt: null,
+    });
   });
 
-  it("revokes a credential from the vendored issuer when humanity is detached", {
+  it("keeps a credential issued before the user's first humanity attachment valid", async () => {
+    await seedChipEvidence();
+    const issued = await issueToWallet(await builtInWallet());
+    expect(disclosedClaims(issued.credential).humanity_proven).toBe(false);
+
+    await seedHumanity();
+    expect((await detachWorldId()).status).toBe(200);
+    expect(await publishedStatus(issued.credentialClaims)).toBe(0);
+  });
+
+  it("denies issuance when humanity is detached before vendored status allocation", {
     skip: supportsIssuanceContext,
   }, async () => {
     await seedChipEvidence();
     await seedHumanity();
-    const issued = await issueToWallet(await builtInWallet());
-    expect(disclosedClaims(issued.credential).humanity_proven).toBe(true);
+    const keyPair = await createTestDpopKeyPair();
+    const accessToken = await walletToken(await builtInWallet(), keyPair);
+    const loadReadModel = verificationReadModel.loadVerificationReadModel;
+    vi.spyOn(
+      verificationReadModel,
+      "loadVerificationReadModel"
+    ).mockImplementationOnce(async (id, activeHumanity) => {
+      const model = await loadReadModel(id, activeHumanity);
+      expect(model.compliance.humanity.proven).toBe(true);
+      expect((await detachWorldId()).status).toBe(200);
+      return model;
+    });
 
-    expect((await detachWorldId()).status).toBe(200);
-    expect(await publishedStatus(issued.credentialClaims)).toBe(1);
+    const response = await requestCredential(accessToken, keyPair);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({
+      error: "credential_request_denied",
+    });
+    expect(await db.select().from(oidc4vciIssuedCredentials).all()).toEqual([]);
   });
 
   it("caps the signed expiry at the evidence deadline before any sweep", async ({
@@ -577,21 +615,17 @@ describe("OIDC4VCI wallet subjects", () => {
     expect(await publishedStatus(issued.credentialClaims)).toBe(1);
   });
 
-  it("caps expiry at the humanity deadline and revokes its status during the sweep", async ({
-    skip,
-  }) => {
-    if (!supportsIssuanceContext) {
-      skip();
-      return;
-    }
+  it("revokes the credential status when the validity sweep finds expired humanity evidence", async () => {
     await seedChipEvidence();
     const expiresAt = new Date(Date.now() + 15_000).toISOString();
     await seedHumanity(expiresAt);
     const issued = await issueToWallet(await builtInWallet());
     expect(disclosedClaims(issued.credential).humanity_proven).toBe(true);
-    expect(issued.credentialClaims.exp).toBe(
-      Math.floor(Date.parse(expiresAt) / 1000)
-    );
+    if (supportsIssuanceContext) {
+      expect(issued.credentialClaims.exp).toBe(
+        Math.floor(Date.parse(expiresAt) / 1000)
+      );
+    }
     expect(await publishedStatus(issued.credentialClaims)).toBe(0);
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
@@ -608,13 +642,7 @@ describe("OIDC4VCI wallet subjects", () => {
     }
   });
 
-  it("keeps a document-only credential valid when humanity is detached", async ({
-    skip,
-  }) => {
-    if (!supportsIssuanceContext) {
-      skip();
-      return;
-    }
+  it("keeps a document-only credential valid when humanity is detached", async () => {
     const { expiresAt } = await seedChipEvidence();
     await seedHumanity(new Date(Date.now() + 15_000).toISOString());
     const legacy = await seedLegacyStatus();
@@ -625,9 +653,11 @@ describe("OIDC4VCI wallet subjects", () => {
     expect(disclosedClaims(withoutHumanity.credential)).toEqual({
       chip_verified: true,
     });
-    expect(withoutHumanity.credentialClaims.exp).toBe(
-      Math.floor(Date.parse(expiresAt) / 1000)
-    );
+    if (supportsIssuanceContext) {
+      expect(withoutHumanity.credentialClaims.exp).toBe(
+        Math.floor(Date.parse(expiresAt) / 1000)
+      );
+    }
     expect((await detachWorldId()).status).toBe(200);
     expect(await publishedStatus(withHumanity.credentialClaims)).toBe(1);
     expect(await publishedStatus(withoutHumanity.credentialClaims)).toBe(0);

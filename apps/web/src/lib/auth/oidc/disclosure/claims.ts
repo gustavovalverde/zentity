@@ -4,7 +4,7 @@
  *
  * - buildProofClaims / buildOidcVerifiedClaims: pull verification state into
  *   OIDC claim objects for id_token and userinfo.
- * - buildCredentialClaims: the same proof claims for an OID4VCI credential,
+ * - loadCredentialClaimsAndHumanity: proof claims for an OID4VCI credential,
  *   with day-rounded timestamps.
  * - parseClaimsParameter / filterClaimsByRequest: parse and apply the OIDC
  *   Core `claims` request parameter to selectively disclose per endpoint.
@@ -161,12 +161,6 @@ function startOfUtcDay(timestamp: string): string | undefined {
  * one user, so they still link those credentials; batch issuance or leaving
  * the claims out would remove that link.
  */
-export async function buildCredentialClaims(
-  userId: string
-): Promise<Record<string, unknown>> {
-  return credentialClaimsFromModel(await getVerificationReadModel(userId));
-}
-
 function credentialClaimsFromModel(
   model: VerificationReadModel
 ): VerificationClaims {
@@ -246,22 +240,32 @@ export async function resolveCredentialClaimEvidence(
   userId: string,
   requestedClaims?: ResolveClaimsInput["requestedClaims"]
 ) {
+  const { claims, model, humanityEvidence } =
+    await loadCredentialClaimsAndHumanity(userId, requestedClaims);
+  const identityEvidence = currentCredentialEvidence(model);
+  if (!identityEvidence || humanityEvidence === undefined) {
+    return { claims, issuanceContext: null };
+  }
+
+  return {
+    claims,
+    issuanceContext: { ...identityEvidence.context, humanityEvidence },
+  };
+}
+
+export async function loadCredentialClaimsAndHumanity(
+  userId: string,
+  requestedClaims: ResolveClaimsInput["requestedClaims"]
+) {
   const activeHumanity = listActiveHumanityCredentials(userId, db);
   const model = await loadVerificationReadModel(userId, activeHumanity);
   const claims = credentialClaimsFromModel(model);
-  const identityEvidence = currentCredentialEvidence(model);
-  if (!identityEvidence) {
-    return { claims, issuanceContext: null };
-  }
 
   const needsHumanity =
     claims.humanity_proven &&
     requestedClaimsRelyOnHumanity(model, claims, requestedClaims);
   if (!needsHumanity) {
-    return {
-      claims,
-      issuanceContext: { ...identityEvidence.context, humanityEvidence: null },
-    };
+    return { claims, model, humanityEvidence: null };
   }
 
   // Any one active provider can support the claim. Use the proof with the
@@ -276,16 +280,14 @@ export async function resolveCredentialClaimEvidence(
     return rightExpiry - leftExpiry || left.id.localeCompare(right.id);
   })[0];
   if (!humanityEvidence) {
-    return { claims, issuanceContext: null };
+    return { claims, model, humanityEvidence: undefined };
   }
 
   const { id, updatedAt, expiresAt } = humanityEvidence;
   return {
     claims,
-    issuanceContext: {
-      ...identityEvidence.context,
-      humanityEvidence: { id, updatedAt, expiresAt },
-    },
+    model,
+    humanityEvidence: { id, updatedAt, expiresAt },
   };
 }
 

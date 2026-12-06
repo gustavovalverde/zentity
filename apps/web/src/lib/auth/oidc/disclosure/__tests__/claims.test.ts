@@ -16,11 +16,11 @@ vi.doMock("@/lib/db/queries/humanity", () => ({
 }));
 
 const {
-  buildCredentialClaims,
   buildOidcVerifiedClaims,
   buildProofClaims,
   consentScopesMatchApproved,
   computeConsentReferenceId,
+  loadCredentialClaimsAndHumanity,
   resolveCredentialClaimEvidence,
 } = await import("../claims");
 
@@ -147,7 +147,7 @@ describe("oidc claim mapping", () => {
   });
 
   it("rounds a credential's timestamps down to the start of the UTC day", async () => {
-    mockGetVerificationReadModel.mockResolvedValueOnce(
+    mockLoadVerificationReadModel.mockResolvedValueOnce(
       makeModel({
         verifiedAt: "2026-01-02T17:45:12.345Z",
         bundle: {
@@ -160,7 +160,7 @@ describe("oidc claim mapping", () => {
       })
     );
 
-    const claims = await buildCredentialClaims("user-1");
+    const { claims } = await loadCredentialClaimsAndHumanity("user-1", null);
 
     expect(claims).toMatchObject({
       verified: true,
@@ -171,11 +171,11 @@ describe("oidc claim mapping", () => {
   });
 
   it("leaves out a credential timestamp that does not parse", async () => {
-    mockGetVerificationReadModel.mockResolvedValueOnce(
+    mockLoadVerificationReadModel.mockResolvedValueOnce(
       makeModel({ verifiedAt: "not a date" })
     );
 
-    const claims = await buildCredentialClaims("user-1");
+    const { claims } = await loadCredentialClaimsAndHumanity("user-1", null);
 
     expect(claims).not.toHaveProperty("verification_time");
     expect(claims).toHaveProperty("attestation_expires_at");

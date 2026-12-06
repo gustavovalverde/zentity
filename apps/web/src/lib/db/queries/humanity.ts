@@ -262,10 +262,9 @@ export async function revokeUnsupportedHumanityCredentialStatuses(
       )
     );
   const identityRevoked = exists(revokedIdentity(credential.userId, executor));
-  // Compare the status allocation time to the loss of evidence so later
-  // sweeps do not revoke new credentials over a past loss.
+  // An untracked status can depend on evidence only while it was attached.
   const issuedAt = sql`strftime('%Y-%m-%dT%H:%M:%fZ', ${credential.createdAt} / 1000.0, 'unixepoch')`;
-  const { expiresAt, revokedAt } = humanityCredentials;
+  const { attachedAt, expiresAt, revokedAt } = humanityCredentials;
   const lostAt = sql`coalesce(min(${expiresAt}, ${revokedAt}), ${expiresAt}, ${revokedAt})`;
   const lostEvidence = executor
     .select({ id: humanityCredentials.id })
@@ -273,7 +272,14 @@ export async function revokeUnsupportedHumanityCredentialStatuses(
     .where(
       and(
         eq(humanityCredentials.userId, credential.userId),
-        or(identityRevoked, and(lte(lostAt, now), lte(issuedAt, lostAt)))
+        or(
+          identityRevoked,
+          and(
+            lte(attachedAt, issuedAt),
+            lte(issuedAt, lostAt),
+            lte(lostAt, now)
+          )
+        )
       )
     );
 
@@ -300,8 +306,13 @@ export async function revokeUnsupportedHumanityCredentialStatuses(
     .run();
 }
 
+export type CredentialHumanityEvidence = Pick<
+  HumanityCredential,
+  "id" | "updatedAt" | "expiresAt"
+>;
+
 export async function recordCredentialHumanityDependency(args: {
-  evidence: Pick<HumanityCredential, "id" | "updatedAt" | "expiresAt"> | null;
+  evidence: CredentialHumanityEvidence | null;
   statusListId: string;
   statusListIndex: number;
   userId: string;

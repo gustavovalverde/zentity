@@ -98,7 +98,6 @@ import {
 } from "@/lib/auth/oidc/ciba";
 import { clientMetadataExtension } from "@/lib/auth/oidc/client-metadata";
 import {
-  buildCredentialClaims,
   buildProofClaims,
   computeConsentHmac,
   computeConsentReferenceId,
@@ -195,6 +194,10 @@ import {
 import { resolveSybilNullifier } from "@/lib/auth/oidc/sybil";
 import { tokenExchangePlugin } from "@/lib/auth/oidc/token-exchange";
 import { recordRevokedAccessToken } from "@/lib/auth/oidc/token-revocation";
+import {
+  bindVendoredCredentialStatus,
+  resolveVendoredCredentialClaims,
+} from "@/lib/auth/oidc/vendored-credential-issuance";
 import { BUILT_IN_WALLET_CLIENT_ID } from "@/lib/auth/oidc/wallet-dcr";
 import {
   discoveryMetadataExtension,
@@ -544,6 +547,10 @@ const credentialIssuanceContext: unknown = Reflect.get(
   oidc4vciPlugin,
   "credentialIssuanceContext"
 );
+const authAdapter = drizzleAdapter(db, {
+  provider: "sqlite",
+  schema: betterAuthSchema,
+});
 const oidc4vciEvidenceOptions =
   typeof credentialIssuanceContext === "symbol"
     ? {
@@ -558,10 +565,7 @@ const oidc4vciEvidenceOptions =
         resolveCredentialExpiry,
         resolvePublishedJwks: getPublishedJwks,
       }
-    : {
-        resolveClaims: ({ user }: { user: { id: string } }) =>
-          buildCredentialClaims(user.id),
-      };
+    : { resolveClaims: resolveVendoredCredentialClaims };
 
 const oidc4vciDeferredIssuance = isOidcE2e
   ? {
@@ -2090,10 +2094,11 @@ const cibaAuthorizationDetailsTypes = Object.fromEntries(
 );
 
 export const auth = betterAuth({
-  database: drizzleAdapter(db, {
-    provider: "sqlite",
-    schema: betterAuthSchema,
-  }),
+  database:
+    typeof credentialIssuanceContext === "symbol"
+      ? authAdapter
+      : (options: Parameters<typeof authAdapter>[0]) =>
+          bindVendoredCredentialStatus(authAdapter(options)),
   secret: env.BETTER_AUTH_SECRET,
   baseURL: authIssuer,
   trustedOrigins: getTrustedOrigins(),

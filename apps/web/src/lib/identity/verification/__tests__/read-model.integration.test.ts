@@ -5,9 +5,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { getAccountAssurance } from "@/lib/assurance/posture";
 import {
-  buildCredentialClaims,
   buildOidcVerifiedClaims,
   buildProofClaims,
+  loadCredentialClaimsAndHumanity,
 } from "@/lib/auth/oidc/disclosure/claims";
 import { filterProofClaimsByScopes } from "@/lib/auth/oidc/disclosure/registry";
 import { POLICY_VERSION } from "@/lib/blockchain/attestation/policy";
@@ -284,7 +284,8 @@ describe("verification read model", () => {
       const model = await getVerificationReadModel(userId);
       expect(await readChipClaim()).toEqual({ chip_verified: false });
       expect(await buildOidcVerifiedClaims(userId)).toBeNull();
-      expect(await buildCredentialClaims(userId)).toMatchObject({
+      const { claims } = await loadCredentialClaimsAndHumanity(userId, null);
+      expect(claims).toMatchObject({
         verification_level: "none",
         verified: false,
         chip_verified: false,
