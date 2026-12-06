@@ -1,6 +1,6 @@
 import type { ProofType } from "../../proof-types";
 
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 
 import {
   BackendType as BackendTypeV5,
@@ -91,7 +91,26 @@ describe("Noir verifier on Barretenberg 6", () => {
         publicInputs: proof.publicInputs,
       });
 
-      expect(result.isValid).toBe(true);
+      expect(result).toMatchObject({
+        isValid: true,
+        evidence: {
+          circuits: [
+            {
+              proofHash: createHash("sha256").update(proof.proof).digest("hex"),
+              publicInputsHash: createHash("sha256")
+                .update(
+                  Buffer.from(
+                    proof.publicInputs
+                      .map((input) => toFieldHex(BigInt(input)).slice(2))
+                      .join(""),
+                    "hex"
+                  )
+                )
+                .digest("hex"),
+            },
+          ],
+        },
+      });
       expect(result.bbVersion).toMatch(BB6_VERSION);
       expect(result.verificationKeyHash).toBe(
         VERIFICATION_KEY_SHA256.doc_validity

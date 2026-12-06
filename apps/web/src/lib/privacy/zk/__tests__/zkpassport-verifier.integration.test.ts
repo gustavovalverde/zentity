@@ -2,6 +2,7 @@ import type { ProofResult, QueryResult } from "@zkpassport/utils";
 
 import { createHash } from "node:crypto";
 
+import { getNumberOfPublicInputs } from "@zkpassport/utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import fixture from "./fixtures/zkpassport-outer-count-5-v0.22.0.json" with {
@@ -72,13 +73,14 @@ describe("ZKPassport verifier with a real outer proof", () => {
     "verifies a circuits 0.22.0 proof with Barretenberg 6",
     async () => {
       const result = await verify(fixture.proof as ProofResult);
-
+      const publicInputHexLength =
+        getNumberOfPublicInputs(fixture.proof.name, fixture.proof.version) * 64;
       expect(result.queryResultErrors).toBeUndefined();
       expect(result.verified).toBe(true);
       expect(result.chipNullifier).toBe(FIXTURE_NULLIFIER);
       expect(result).toMatchObject({
         evidence: {
-          version: 1,
+          version: 2,
           proofSystem: "UltraHonk",
           verifier: { library: "@aztec-foundation/bb.js", version: "6.0.0" },
           verifiedAt: new Date(fixture.nowTimestamp * 1000).toISOString(),
@@ -93,7 +95,20 @@ describe("ZKPassport verifier with a real outer proof", () => {
                 .update(Buffer.from(fixture.vkey, "base64"))
                 .digest("hex"),
               proofHash: createHash("sha256")
-                .update(fixture.proof.proof)
+                .update(
+                  Buffer.from(
+                    fixture.proof.proof.slice(publicInputHexLength),
+                    "hex"
+                  )
+                )
+                .digest("hex"),
+              publicInputsHash: createHash("sha256")
+                .update(
+                  Buffer.from(
+                    fixture.proof.proof.slice(0, publicInputHexLength),
+                    "hex"
+                  )
+                )
                 .digest("hex"),
             },
           ],
@@ -123,8 +138,11 @@ describe("ZKPassport verifier with a real outer proof", () => {
   it(
     "does not verify the same proof under Barretenberg 5",
     async () => {
-      // Claiming an older release routes the proof to the bb 5 verifier,
-      // which cannot verify a bb 6 proof
+      mockRegistryClient.getCircuitManifest.mockResolvedValueOnce({
+        version: "0.21.1",
+        root: fixture.manifestRoot,
+        circuits: { [fixture.proof.name]: { hash: fixture.circuitHash } },
+      });
       const result = await verify({
         ...(fixture.proof as ProofResult),
         version: "0.21.1",

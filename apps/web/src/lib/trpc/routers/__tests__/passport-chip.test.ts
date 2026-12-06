@@ -148,7 +148,7 @@ const mockProofs = [
 ];
 
 const chipEvidence = {
-  version: 1,
+  version: 2,
   proofSystem: "UltraHonk",
   verifiedAt: new Date().toISOString(),
   expiresAt: new Date(Date.now() + 365 * 86_400_000).toISOString(),
@@ -158,6 +158,7 @@ const chipEvidence = {
     circuitVersion: "0.23.0",
     verificationKeyHash: `key-hash-${index}`,
     proofHash: `proof-hash-${index}`,
+    publicInputsHash: `public-inputs-hash-${index}`,
   })),
 };
 const bundleWithFhe = { fheKeyId: "fhe-key-123", fheStatus: "complete" };
@@ -223,7 +224,7 @@ describe("passportChip.submitResult", () => {
       consumedAt: null,
       verificationId: null,
     });
-    mockConsumeIdentityVerificationSession.mockResolvedValue(undefined);
+    mockConsumeIdentityVerificationSession.mockResolvedValue(true);
     mockGetIdentityBundleByUserId.mockResolvedValue(bundleWithFhe);
     mockGetAccountIdentity.mockResolvedValue({
       bundle: bundleWithFhe,
@@ -523,6 +524,55 @@ describe("passportChip.submitResult", () => {
     });
   });
 
+  it.each(["verified", "stale"])(
+    "renews an expired chip with a %s stored bundle",
+    async (validityStatus) => {
+      mockGetAccountIdentity.mockResolvedValue({
+        bundle: {
+          ...bundleWithFhe,
+          validityStatus,
+          verificationExpiresAt: chipEvidence.verifiedAt,
+        },
+        effectiveVerification: {
+          id: "expired-verification",
+          method: "nfc_chip",
+          status: "verified",
+          chipNullifier: verifiedNullifier,
+        },
+        groupedCredentials: [],
+      });
+      const caller = await createCaller(authedSession);
+      const result = await caller.submitResult(validInput());
+
+      expect(result.verificationId).not.toBe("expired-verification");
+      expect(mockCreateVerification).toHaveBeenCalledWith(
+        expect.objectContaining({
+          id: result.verificationId,
+          chipNullifier: verifiedNullifier,
+        }),
+        expect.anything()
+      );
+      expect(mockConsumeIdentityVerificationSession).toHaveBeenCalledWith(
+        expect.objectContaining({
+          verificationId: result.verificationId,
+          verificationEvidence: chipEvidence,
+        }),
+        expect.anything()
+      );
+    }
+  );
+
+  it("returns conflict when another request consumed the session during verification", async () => {
+    mockConsumeIdentityVerificationSession.mockResolvedValueOnce(false);
+    const caller = await createCaller(authedSession);
+
+    await expect(caller.submitResult(validInput())).rejects.toMatchObject({
+      code: "CONFLICT",
+      message: "Passport chip verification session already used",
+    });
+    expect(mockCreateVerification).not.toHaveBeenCalled();
+  });
+
   it("rejects when nullifier belongs to another user", async () => {
     mockIsNullifierUsedByOtherUser.mockResolvedValue(true);
 
@@ -540,7 +590,8 @@ describe("passportChip.submitResult", () => {
     // The nullifier check and DB write must use the server-verified value
     expect(mockIsNullifierUsedByOtherUser).toHaveBeenCalledWith(
       verifiedNullifier,
-      authedSession.user.id
+      authedSession.user.id,
+      expect.anything()
     );
     expect(mockCreateVerification).toHaveBeenCalledWith(
       expect.objectContaining({ chipNullifier: verifiedNullifier }),
@@ -845,7 +896,8 @@ describe("passportChip.submitResult", () => {
       expect.objectContaining({
         verificationEvidence: chipEvidence,
         verificationId: result.verificationId,
-      })
+      }),
+      expect.anything()
     );
     // Should NOT create a new verification or signed claim
     expect(mockCreateVerification).not.toHaveBeenCalled();

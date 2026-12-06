@@ -269,6 +269,22 @@ describe("proof router replay and context binding", () => {
       verificationKeyHash: "vk",
       verificationKeyPoseidonHash: null,
       bbVersion: "6.0.0",
+      evidence: {
+        version: 2,
+        proofSystem: "UltraHonk",
+        verifiedAt: "2026-12-01T00:00:00.000Z",
+        expiresAt: "2027-12-01T00:00:00.000Z",
+        verifier: { library: "@aztec-foundation/bb.js", version: "6.0.0" },
+        circuits: [
+          {
+            circuitId: "ultrahonk:vk",
+            circuitVersion: "bytecode",
+            verificationKeyHash: "vk",
+            proofHash: "verified-proof-digest",
+            publicInputsHash: "verified-public-inputs-digest",
+          },
+        ],
+      },
     });
     mockGetProofSessionById.mockResolvedValue({
       id: proofSessionId,
@@ -748,7 +764,7 @@ describe("proof router replay and context binding", () => {
     expect(mockInsertProofArtifact).toHaveBeenCalledWith(
       expect.objectContaining({
         verificationEvidence: {
-          version: 1,
+          version: 2,
           proofSystem: "UltraHonk",
           verifiedAt: expect.any(String),
           expiresAt: expect.any(String),
@@ -758,7 +774,8 @@ describe("proof router replay and context binding", () => {
               circuitId: "ultrahonk:vk",
               circuitVersion: "bytecode",
               verificationKeyHash: "vk",
-              proofHash: expect.any(String),
+              proofHash: "verified-proof-digest",
+              publicInputsHash: "verified-public-inputs-digest",
             },
           ],
         },

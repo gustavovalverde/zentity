@@ -74,6 +74,7 @@ describe("identity queries", () => {
           circuitVersion: "0.21.1",
           verificationKeyHash: "key",
           proofHash: "proof",
+          publicInputsHash: "public-inputs",
         },
       ]
     );
@@ -83,10 +84,12 @@ describe("identity queries", () => {
       verificationId: "verification",
       verificationEvidence,
     };
-    await consumeIdentityVerificationSession(submission);
+    await expect(consumeIdentityVerificationSession(submission)).resolves.toBe(
+      true
+    );
     await expect(
       consumeIdentityVerificationSession({ ...submission, requestId: "retry" })
-    ).rejects.toThrow("already used");
+    ).resolves.toBe(false);
     expect(await getIdentityVerificationSessionById(session.id)).toMatchObject({
       requestId: "request",
       verificationId: "verification",

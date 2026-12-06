@@ -205,27 +205,6 @@ export async function listExpiredIdentityBundles(
   }>;
 }
 
-export async function recordIdentityFreshnessCheck(
-  args: {
-    freshnessCheckedAt: string;
-    verificationExpiresAt?: string | null;
-    userId: string;
-    validityStatus?: ValidityStatus;
-  },
-  executor: DbExecutor = db
-): Promise<void> {
-  await executor
-    .update(identityBundles)
-    .set({
-      freshnessCheckedAt: args.freshnessCheckedAt,
-      verificationExpiresAt: args.verificationExpiresAt,
-      validityStatus: args.validityStatus,
-      updatedAt: args.freshnessCheckedAt,
-    })
-    .where(eq(identityBundles.userId, args.userId))
-    .run();
-}
-
 export async function getLatestIdentityValidityEvent(userId: string) {
   const row = await db
     .select()

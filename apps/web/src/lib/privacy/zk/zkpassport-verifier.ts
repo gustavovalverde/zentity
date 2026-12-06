@@ -96,6 +96,7 @@ import { logger } from "@/lib/logging/logger";
 import { getBarretenberg } from "@/lib/privacy/primitives/barretenberg";
 
 import {
+  hashVerifierInputs,
   type ProofVerificationEvidence,
   recordProofVerification,
   type VerifiedCircuit,
@@ -167,6 +168,7 @@ interface ProofCoverage {
 // Module-scope singletons and caches
 // ---------------------------------------------------------------------------
 
+const HEX_PREFIX = /^0x/i;
 const DEFAULT_VALIDITY_SECONDS = 604_800; // 7 days
 // The prover chooses current_date; allow one day of clock and timezone skew
 const CURRENT_DATE_FUTURE_TOLERANCE_MS = 24 * 60 * 60 * 1000;
@@ -2679,7 +2681,6 @@ async function verifyProofCryptographic(
   proof: ProofResult,
   manifest: CircuitManifest,
   backend: ProofVerifier,
-  circuitVersion: string,
   chainId: number
 ): Promise<VerifiedCircuit | null> {
   const name = proof.name ?? "";
@@ -2687,7 +2688,7 @@ async function verifyProofCryptographic(
   try {
     const proofData = getProofData(
       proofHex,
-      getNumberOfPublicInputs(name, circuitVersion)
+      getNumberOfPublicInputs(name, manifest.version)
     );
     const vk = await getCachedVk(name, manifest, chainId);
     const proofBytes = Buffer.from(proofData.proof.join(""), "hex");
@@ -2699,8 +2700,8 @@ async function verifyProofCryptographic(
     return valid
       ? {
           circuitId: name,
-          circuitVersion,
-          proofHash: createHash("sha256").update(proofHex).digest("hex"),
+          circuitVersion: manifest.version,
+          ...hashVerifierInputs(proofBytes, proofData.publicInputs),
           verificationKeyHash: createHash("sha256").update(vk).digest("hex"),
         }
       : null;
@@ -2719,6 +2720,7 @@ async function verifyProofCryptographic(
 async function verifyOuterEvmProofOnChain(params: {
   devMode?: boolean;
   domain: string;
+  manifest: CircuitManifest;
   proof: ProofResult;
   scope?: string;
   validity?: number;
@@ -2762,6 +2764,15 @@ async function verifyOuterEvmProofOnChain(params: {
       solidityParams.devMode = params.devMode;
     }
     const verifierParams = sdk.getSolidityVerifierParameters(solidityParams);
+    const { vkeyHash, proof, publicInputs } =
+      verifierParams.proofVerificationData;
+    const circuit = params.manifest.circuits[params.proof.name ?? ""];
+    if (
+      !circuit ||
+      BigInt(vkeyHash) !== BigInt(`0x${circuit.hash.replace(HEX_PREFIX, "")}`)
+    ) {
+      return null;
+    }
     const block = await client.getBlock({ blockTag: "latest" });
     const result = await client.readContract({
       blockHash: block.hash,
@@ -2771,17 +2782,9 @@ async function verifyOuterEvmProofOnChain(params: {
       functionName,
       args: [verifierParams],
     });
-    if (
-      !(
-        Array.isArray(result) &&
-        result[0] === true &&
-        params.proof.version &&
-        params.proof.proof
-      )
-    ) {
+    if (!(Array.isArray(result) && result[0] === true)) {
       return null;
     }
-    const verificationKeyHash = verifierParams.proofVerificationData.vkeyHash;
     return recordProofVerification(
       {
         contract: address,
@@ -2790,12 +2793,13 @@ async function verifyOuterEvmProofOnChain(params: {
       },
       [
         {
-          circuitId: `outer_evm:${verificationKeyHash}`,
-          circuitVersion: params.proof.version,
-          proofHash: createHash("sha256")
-            .update(params.proof.proof)
-            .digest("hex"),
-          verificationKeyHash,
+          circuitId: `outer_evm:${vkeyHash}`,
+          circuitVersion: params.manifest.version,
+          ...hashVerifierInputs(
+            Buffer.from(proof.slice(2), "hex"),
+            publicInputs
+          ),
+          verificationKeyHash: vkeyHash,
         },
       ]
     );
@@ -2811,22 +2815,23 @@ async function verifyOuterEvmProofOnChain(params: {
   }
 }
 
-async function verifyProofsCryptographic(params: {
+function verifyProofsCryptographic(params: {
   chainId: number;
-  circuitVersion: string;
   devMode: boolean;
   domain: string;
+  manifest: CircuitManifest;
   proofs: ProofResult[];
   scope?: string;
   signal: AbortSignal;
   validity?: number;
 }): Promise<ProofVerificationEvidence | null> {
-  const { chainId, circuitVersion, proofs, signal } = params;
+  const { chainId, manifest, proofs, signal } = params;
   // An outer_evm proof always comes alone and is verified on-chain
   const [onlyProof] = proofs;
   if (proofs.length === 1 && onlyProof?.name?.startsWith("outer_evm")) {
     return verifyOuterEvmProofOnChain({
       proof: onlyProof,
+      manifest,
       domain: params.domain,
       devMode: params.devMode,
       ...(params.scope === undefined ? {} : { scope: params.scope }),
@@ -2834,8 +2839,7 @@ async function verifyProofsCryptographic(params: {
     });
   }
 
-  const manifest = await getCachedManifest(circuitVersion, chainId);
-  const generation = getBarretenbergGeneration(circuitVersion);
+  const generation = getBarretenbergGeneration(manifest.version);
   const library =
     generation === "v6" ? "@aztec-foundation/bb.js" : "@aztec/bb.js";
   const version = readInstalledVersion(library);
@@ -2852,7 +2856,6 @@ async function verifyProofsCryptographic(params: {
         proof,
         manifest,
         backend,
-        circuitVersion,
         chainId
       );
       if (!circuit) {
@@ -2985,14 +2988,33 @@ export async function verifyZkPassportProofs(
     }
 
     // Phase 2: Cryptographic proof verification (only if public inputs passed)
-    let verified = isCorrect;
-    if (verified) {
+    let evidence: ProofVerificationEvidence | null = null;
+    if (isCorrect) {
       const manifest = await getCachedManifest(circuitVersion, chainId);
       // Fast-mode proofs state no circuit root; the release's manifest supplies
       // their verification keys, so the registry must still accept its root
       const manifestRoot = BigInt(manifest.root).toString(16);
-      if (!(await validateRootOnChain("circuit", manifestRoot, chainId))) {
-        verified = false;
+      if (manifest.version !== circuitVersion) {
+        addStructuredError(
+          errors,
+          "proofs",
+          "version",
+          circuitVersion,
+          manifest.version,
+          "Circuit release does not match the registry manifest"
+        );
+      } else if (await validateRootOnChain("circuit", manifestRoot, chainId)) {
+        evidence = await verifyProofsCryptographic({
+          chainId,
+          manifest,
+          devMode,
+          domain,
+          proofs,
+          signal: controller.signal,
+          ...(scope === undefined ? {} : { scope }),
+          ...(validity === undefined ? {} : { validity }),
+        });
+      } else {
         addStructuredError(
           errors,
           "proofs",
@@ -3003,20 +3025,7 @@ export async function verifyZkPassportProofs(
         );
       }
     }
-    let evidence: ProofVerificationEvidence | null = null;
-    if (verified) {
-      evidence = await verifyProofsCryptographic({
-        chainId,
-        circuitVersion,
-        devMode,
-        domain,
-        proofs,
-        signal: controller.signal,
-        ...(scope === undefined ? {} : { scope }),
-        ...(validity === undefined ? {} : { validity }),
-      });
-    }
-    verified = evidence !== null;
+    const verified = evidence !== null;
     const queryResultErrors =
       Object.keys(errors).length > 0 ? errors : undefined;
 

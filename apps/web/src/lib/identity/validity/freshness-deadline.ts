@@ -6,3 +6,10 @@ export function computeFreshnessDeadline(verifiedAt: string): string {
     new Date(verifiedAt).getTime() + MAX_VERIFICATION_AGE_DAYS * MS_PER_DAY
   ).toISOString();
 }
+
+export function isVerificationExpired(
+  deadline: string | null | undefined,
+  now = Date.now()
+): boolean {
+  return Boolean(deadline && Date.parse(deadline) <= now);
+}

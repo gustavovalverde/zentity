@@ -274,7 +274,7 @@ The diagram above shows cardinality only. The Drizzle schema is the authoritativ
 Two tables carry security-critical binding state:
 
 - `credential_binding_commitments` stores credential-confirmed identity-binding commitments for FHE key secrets. These rows are consulted by identity proof verification; `secret_wrappers` are not.
-- `identity_verification_sessions` stores short-lived NFC proof sessions. Each row carries the expected provider/method, stable proof scope, one-time proof binding, query-profile hash, expiry, and consumption metadata. A consumed session keeps the verifier, circuit and key revisions, proof hashes, verification time, and evidence expiry.
+- `identity_verification_sessions` stores short-lived NFC proof sessions. Each row carries the expected provider/method, stable proof scope, one-time proof binding, query-profile hash, expiry, and consumption metadata. A consumed session keeps the verifier, circuit and key revisions, separate digests of the verified proof bytes and public inputs, verification time, and evidence expiry.
 
 ---
 
@@ -283,7 +283,7 @@ Two tables carry security-critical binding state:
 The evidence pack binds **policy + proof set** into a durable, auditable commitment.
 
 - **`policy_hash`**: hash of the active compliance policy inputs (age threshold, liveness thresholds, nationality group, etc.)
-- **`proof_hash`**: hash of each proof payload + public inputs + policy version
+- **`proof_hash`**: artifact hash. Noir includes the proof payload, public inputs, and policy version. ZKPassport hashes the submitted proof payload.
 - **`proof_set_hash`**: hash of sorted `proof_hashes` + `policy_hash`
 - **`consent_receipt`**: JSON consent receipt (RP + scope + timestamps)
 - **`consent_receipt_hash`**: hash of the receipt (computed when building disclosure payloads)

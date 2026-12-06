@@ -1,8 +1,9 @@
 import crypto from "node:crypto";
 
 import { and, eq } from "drizzle-orm";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { getAccountAssurance } from "@/lib/assurance/posture";
 import { POLICY_VERSION } from "@/lib/blockchain/attestation/policy";
 import { db } from "@/lib/db/connection";
 import {
@@ -10,25 +11,39 @@ import {
   detachHumanityCredential,
 } from "@/lib/db/queries/humanity";
 import {
+  consumeIdentityVerificationSession,
+  createIdentityVerificationSession,
   createVerification,
+  getIdentityBundleByUserId,
+  getIdentityVerificationSessionById,
+  isNullifierUsedByOtherUser,
   reconcileIdentityBundle,
   revokeIdentity,
   upsertIdentityBundle,
 } from "@/lib/db/queries/identity";
 import {
   createProofSession,
+  insertEncryptedAttribute,
   insertProofArtifact,
   insertSignedClaim,
 } from "@/lib/db/queries/privacy";
 import { verificationChecks } from "@/lib/db/schema/privacy";
+import { markDueIdentitiesStale } from "@/lib/identity/validity/freshness";
 import {
   materializeVerificationChecks,
   rematerializeAllUserVerifications,
 } from "@/lib/identity/verification/materialize";
 import { getVerificationReadModel } from "@/lib/identity/verification/read-model";
+import {
+  type ProofVerificationEvidence,
+  recordProofVerification,
+} from "@/lib/privacy/zk/verification-evidence";
 import { createTestUser, resetDatabase } from "@/test-utils/db-test-utils";
 
-async function seedFullOcrVerification(userId: string): Promise<string> {
+async function seedFullOcrVerification(
+  userId: string,
+  verificationEvidence?: ProofVerificationEvidence
+): Promise<string> {
   const verificationId = crypto.randomUUID();
   await createVerification({
     id: verificationId,
@@ -69,6 +84,7 @@ async function seedFullOcrVerification(userId: string): Promise<string> {
       proofType,
       proofHash: crypto.randomBytes(32).toString("hex"),
       proofPayload: crypto.randomBytes(64).toString("hex"),
+      ...(verificationEvidence && { verificationEvidence }),
       policyVersion: POLICY_VERSION,
       verified: true,
     });
@@ -153,6 +169,170 @@ describe("verification read model", () => {
         }),
       ])
     );
+  });
+
+  it("ends chip compliance at the evidence deadline before the freshness job runs", async () => {
+    const userId = await createTestUser();
+    const otherUserId = await createTestUser();
+    const chipNullifier = "test-chip";
+    const now = Date.now();
+    const expiresAt = new Date(now + 60_000).toISOString();
+    const verifier = {
+      library: "@aztec-foundation/bb.js",
+      version: "6.0.0",
+    } as const;
+    const evidence = {
+      ...recordProofVerification(verifier, []),
+      verifiedAt: new Date(now - 60_000).toISOString(),
+      expiresAt,
+    };
+
+    async function recordRead(
+      verificationId: string,
+      verificationEvidence: ProofVerificationEvidence
+    ) {
+      const session = await createIdentityVerificationSession({
+        userId,
+        method: "nfc_chip",
+        provider: "zkpassport",
+        proofScope: "scope",
+        proofBinding: "binding",
+        queryHash: "query",
+        createdAt: Date.now(),
+        expiresAt: Date.now() + 60_000,
+      });
+      await consumeIdentityVerificationSession({
+        id: session.id,
+        verificationId,
+        requestId: "request",
+        verificationEvidence,
+      });
+      return session.id;
+    }
+
+    async function seedVerification(
+      verificationEvidence: ProofVerificationEvidence
+    ) {
+      const id = crypto.randomUUID();
+      await createVerification({
+        id,
+        userId,
+        method: "nfc_chip",
+        status: "verified",
+        chipNullifier,
+        nationalityCommitment: "test-nationality-commitment",
+        verifiedAt: verificationEvidence.verifiedAt,
+      });
+      const sessionId = await recordRead(id, verificationEvidence);
+      await insertSignedClaim({
+        id: crypto.randomUUID(),
+        userId,
+        verificationId: id,
+        claimType: "chip_verification",
+        claimPayload: "{}",
+        signature: "test-signature",
+        issuedAt: verificationEvidence.verifiedAt,
+      });
+      await materializeVerificationChecks(userId, id);
+      await reconcileIdentityBundle(userId);
+      return { id, sessionId };
+    }
+
+    const original = await seedVerification(evidence);
+    await recordRead(original.id, recordProofVerification(verifier, []));
+    await reconcileIdentityBundle(userId);
+    expect(
+      (await getVerificationReadModel(userId)).compliance.identity.verified
+    ).toBe(true);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date(expiresAt));
+      expect((await getIdentityBundleByUserId(userId))?.validityStatus).toBe(
+        "verified"
+      );
+      const model = await getVerificationReadModel(userId);
+      expect(model.compliance.identity.verified).toBe(false);
+      expect(model.bundle).toMatchObject({
+        validityStatus: "stale",
+        verificationExpiresAt: expiresAt,
+      });
+      expect(await isNullifierUsedByOtherUser(chipNullifier, otherUserId)).toBe(
+        true
+      );
+      expect(await markDueIdentitiesStale()).toMatchObject({
+        staleTransitionsCreated: 1,
+      });
+      expect((await getIdentityBundleByUserId(userId))?.validityStatus).toBe(
+        "stale"
+      );
+
+      const renewalEvidence = recordProofVerification(verifier, []);
+      const renewed = await seedVerification(renewalEvidence);
+      const renewedModel = await getVerificationReadModel(userId);
+      expect(renewedModel.compliance.identity.verified).toBe(true);
+      expect(renewedModel.bundle.verificationExpiresAt).toBe(
+        renewalEvidence.expiresAt
+      );
+      expect(renewedModel.groupedIdentity.credentials).toContainEqual(
+        expect.objectContaining({
+          credentialId: original.id,
+          supersededByVerificationId: renewed.id,
+        })
+      );
+      expect(
+        (await getIdentityVerificationSessionById(original.sessionId))
+          ?.verificationEvidence
+      ).toEqual(evidence);
+      expect(await isNullifierUsedByOtherUser(chipNullifier, otherUserId)).toBe(
+        true
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("enforces the complete OCR proof set's deadline in compliance and assurance", async () => {
+    const userId = await createTestUser();
+    const expiresAt = new Date(Date.now() + 60_000).toISOString();
+    const verificationId = await seedFullOcrVerification(userId, {
+      ...recordProofVerification(
+        { library: "@aztec-foundation/bb.js", version: "6.0.0" },
+        []
+      ),
+      expiresAt,
+    });
+    await upsertIdentityBundle({ userId, fheKeyId: "test-key" });
+    for (const attributeType of ["dob_days", "liveness_score"]) {
+      await insertEncryptedAttribute({
+        userId,
+        attributeType,
+        source: "web2_tfhe",
+        ciphertext: Buffer.from("test-ciphertext"),
+      });
+    }
+    await attachHumanityCredential({
+      userId,
+      provider: "world_id_orb",
+      providerSubjectKind: "nullifier",
+      providerSubjectHash: "test-ocr-subject",
+    });
+    await materializeVerificationChecks(userId, verificationId);
+    await reconcileIdentityBundle(userId);
+    expect(
+      (await getVerificationReadModel(userId)).compliance.identity.verified
+    ).toBe(true);
+    expect((await getAccountAssurance(userId)).tier).toBe(2);
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date(expiresAt));
+      expect(
+        (await getVerificationReadModel(userId)).compliance.identity.verified
+      ).toBe(false);
+      expect((await getAccountAssurance(userId)).tier).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("flags humanity.proven for an account with only a humanity credential", async () => {

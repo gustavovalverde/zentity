@@ -1,5 +1,11 @@
-import type { ProofResult, QueryResult } from "@zkpassport/utils";
+import type {
+  CircuitManifest,
+  ProofResult,
+  QueryResult,
+} from "@zkpassport/utils";
 import type { Alpha3Code } from "i18n-iso-countries";
+
+import { createHash } from "node:crypto";
 
 import {
   formatBoundData,
@@ -85,7 +91,8 @@ vi.mock("@/lib/privacy/primitives/barretenberg", () => ({
   getBarretenberg: () => Promise.resolve({}),
 }));
 
-vi.mock("viem", () => ({
+vi.mock("viem", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("viem")>()),
   createPublicClient: vi.fn(() => ({
     readContract: mockReadContract,
     getBlock: async () => ({ hash: "0xblock" }),
@@ -122,6 +129,7 @@ interface VerifierTestApi {
   verifyOuterEvmProofOnChain: (params: {
     proof: unknown;
     domain: string;
+    manifest: CircuitManifest;
     scope?: string;
     validity?: number;
     devMode?: boolean;
@@ -220,7 +228,13 @@ describe("zkpassport-verifier root validation", () => {
       abi: [],
       functionName: "verify",
     });
-    const params = { proofVerificationData: { vkeyHash: "0xabc" } };
+    const params = {
+      proofVerificationData: {
+        vkeyHash: `0x${"abc".padStart(64, "0")}`,
+        proof: "0x0102",
+        publicInputs: [`0x${"3".padStart(64, "0")}`],
+      },
+    };
     mockGetSolidityVerifierParameters.mockReturnValue(params);
     mockReadContract.mockResolvedValue([true]);
 
@@ -233,9 +247,15 @@ describe("zkpassport-verifier root validation", () => {
       committedInputs: {},
     } as never;
 
+    const manifest = {
+      version: "1.0.0",
+      root: "0x1",
+      circuits: { outer_evm_v1: { hash: "0xabc", size: 2 } },
+    };
     await expect(
       testApi.verifyOuterEvmProofOnChain({
         proof,
+        manifest,
         domain: "localhost",
         scope: "passport-chip",
         validity: 600,
@@ -250,8 +270,14 @@ describe("zkpassport-verifier root validation", () => {
       circuits: [
         {
           circuitVersion: "1.0.0",
-          verificationKeyHash: "0xabc",
-          circuitId: "outer_evm:0xabc",
+          verificationKeyHash: params.proofVerificationData.vkeyHash,
+          circuitId: `outer_evm:${params.proofVerificationData.vkeyHash}`,
+          proofHash: createHash("sha256")
+            .update(Buffer.from([1, 2]))
+            .digest("hex"),
+          publicInputsHash: createHash("sha256")
+            .update(Buffer.from("03".padStart(64, "0"), "hex"))
+            .digest("hex"),
         },
       ],
     });
@@ -271,6 +297,19 @@ describe("zkpassport-verifier root validation", () => {
       blockHash: "0xblock",
       requireCanonical: true,
     });
+
+    mockReadContract.mockClear();
+    await expect(
+      testApi.verifyOuterEvmProofOnChain({
+        proof,
+        domain: "localhost",
+        manifest: {
+          ...manifest,
+          circuits: { outer_evm_v1: { hash: "0xdef", size: 2 } },
+        },
+      })
+    ).resolves.toBeNull();
+    expect(mockReadContract).not.toHaveBeenCalled();
   });
 });
 
@@ -527,6 +566,22 @@ describe("zkpassport-verifier proof sets", () => {
       undefined,
       { version: "0.23.0" }
     );
+  });
+
+  it("requires the registry manifest to match the release selected for a proof set", async () => {
+    const { proofs, queryResult } = await buildChipProofSet({
+      version: "0.23.0",
+    });
+    mockRegistryClient.getCircuitManifest.mockResolvedValue({
+      version: "0.22.0",
+      root: "0x1",
+      circuits: {},
+    });
+
+    const result = await verifyProofSet(proofs, queryResult);
+
+    expect(result.verified).toBe(false);
+    expect(mockVerifyProofV6).not.toHaveBeenCalled();
   });
 
   it("verifies a 0.21.1 chip proof set with Barretenberg 5", async () => {

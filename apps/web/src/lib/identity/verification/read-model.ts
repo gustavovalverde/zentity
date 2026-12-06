@@ -23,6 +23,7 @@ import {
   getLatestSignedClaimByUserTypeAndVerification,
 } from "@/lib/db/queries/privacy";
 import { proofArtifacts, verificationChecks } from "@/lib/db/schema/privacy";
+import { isVerificationExpired } from "@/lib/identity/validity/freshness-deadline";
 
 import {
   type ComplianceResult,
@@ -200,7 +201,8 @@ async function checkNeedsReprocessing(
 
 type BundleData = Awaited<ReturnType<typeof getAccountIdentity>>["bundle"];
 
-function buildBundle(bundle: BundleData) {
+function buildBundle(bundle: BundleData): VerificationReadModel["bundle"] {
+  const validityStatus = bundle?.validityStatus ?? "pending";
   return {
     exists: bundle !== null,
     fheKeyId: bundle?.fheKeyId ?? null,
@@ -208,7 +210,11 @@ function buildBundle(bundle: BundleData) {
     attestationExpiresAt: bundle?.attestationExpiresAt ?? null,
     verificationExpiresAt: bundle?.verificationExpiresAt ?? null,
     updatedAt: bundle?.updatedAt ?? null,
-    validityStatus: bundle?.validityStatus ?? "pending",
+    validityStatus:
+      validityStatus === "verified" &&
+      isVerificationExpired(bundle?.verificationExpiresAt)
+        ? "stale"
+        : validityStatus,
   };
 }
 
@@ -218,9 +224,9 @@ function isHumanityUsable(hasActive: boolean, bundle: BundleData): boolean {
 
 function gateVerifiedFlagByBundleValidity(
   compliance: ComplianceResult,
-  bundle: BundleData
+  bundle: VerificationReadModel["bundle"]
 ): ComplianceResult {
-  if (!bundle || bundle.validityStatus === "verified") {
+  if (!bundle.exists || bundle.validityStatus === "verified") {
     return compliance;
   }
 
@@ -354,6 +360,7 @@ export const getVerificationReadModel = cache(
       reprocessPromise,
     ]);
 
+    const currentBundle = buildBundle(bundle);
     const compliance = gateVerifiedFlagByBundleValidity(
       deriveComplianceFromChecks(
         checks,
@@ -361,7 +368,7 @@ export const getVerificationReadModel = cache(
         verification.birthYearOffset ?? null,
         humanityUsable
       ),
-      bundle
+      currentBundle
     );
 
     return {
@@ -372,7 +379,7 @@ export const getVerificationReadModel = cache(
       compliance,
       checks,
       proofs,
-      bundle: buildBundle(bundle),
+      bundle: currentBundle,
       fhe: { complete: isFheComplete(fheTypes), attributeTypes: fheTypes },
       vault: { hasProfileSecret: profileExists },
       onChainAttested: attested,

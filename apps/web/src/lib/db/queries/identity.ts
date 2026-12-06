@@ -12,7 +12,7 @@ import type {
   ValidityTransitionSource,
 } from "../schema/identity";
 
-import { and, desc, eq, isNull, ne } from "drizzle-orm";
+import { and, asc, desc, eq, isNotNull, isNull, ne, sql } from "drizzle-orm";
 // React.cache() is per-request memoization - NOT persistent across requests.
 // Safe for shared computers: each HTTP request gets isolated cache scope.
 import { cache } from "react";
@@ -21,6 +21,7 @@ import { POLICY_VERSION } from "@/lib/blockchain/attestation/policy";
 import { computeFreshnessDeadline } from "@/lib/identity/validity/freshness-deadline";
 import { recordValidityTransition } from "@/lib/identity/validity/transition";
 import { computeDedupKey } from "@/lib/identity/verification/dedup";
+import { selectLatestCompleteOcrProofRows } from "@/lib/identity/verification/ocr-completeness";
 import {
   computeSecretBlobRef,
   secretBlobExists,
@@ -96,7 +97,7 @@ export async function consumeIdentityVerificationSession(
     verificationId: string;
   },
   executor: DbExecutor = db
-): Promise<void> {
+): Promise<boolean> {
   const row = await executor
     .update(identityVerificationSessions)
     .set({
@@ -114,9 +115,7 @@ export async function consumeIdentityVerificationSession(
     )
     .returning({ id: identityVerificationSessions.id })
     .get();
-  if (!row) {
-    throw new Error("Passport chip verification session already used");
-  }
+  return Boolean(row);
 }
 
 function deriveBundleValidityStatusFromVerifications(
@@ -157,8 +156,11 @@ async function loadIdentityBundleByUserId(
  * Profile secret is the sole bridge between verified identity and deliverable
  * identity claims — without it, identity.* OAuth scopes cannot be fulfilled.
  */
-export async function hasProfileSecret(userId: string): Promise<boolean> {
-  const row = await db
+export async function hasProfileSecret(
+  userId: string,
+  executor: DbExecutor = db
+): Promise<boolean> {
+  const row = await executor
     .select({ blobRef: encryptedSecrets.blobRef, id: encryptedSecrets.id })
     .from(encryptedSecrets)
     .innerJoin(secretWrappers, eq(secretWrappers.secretId, encryptedSecrets.id))
@@ -477,11 +479,12 @@ function getEffectiveVerificationFromBundle(
 }
 
 export const getAccountIdentity = cache(async function getAccountIdentity(
-  userId: string
+  userId: string,
+  executor: DbExecutor = db
 ): Promise<AccountIdentity> {
   const [bundle, groupedCredentials] = await Promise.all([
-    loadIdentityBundleByUserId(userId),
-    getVerificationsByUserId(userId),
+    loadIdentityBundleByUserId(userId, executor),
+    getVerificationsByUserId(userId, executor),
   ]);
 
   if (!bundle && groupedCredentials.length === 0) {
@@ -833,6 +836,63 @@ async function markSupersededVerifications(
     .run();
 }
 
+async function resolveVerificationDeadline(
+  verification: IdentityVerification | null,
+  executor: DbExecutor
+): Promise<string | null> {
+  if (!verification?.verifiedAt) {
+    return null;
+  }
+  const identityDeadline = computeFreshnessDeadline(verification.verifiedAt);
+  if (verification.method === "nfc_chip") {
+    const { verificationEvidence } = identityVerificationSessions;
+    const session = await executor
+      .select({ verificationEvidence })
+      .from(identityVerificationSessions)
+      .where(
+        and(
+          eq(identityVerificationSessions.userId, verification.userId),
+          eq(identityVerificationSessions.verificationId, verification.id),
+          isNotNull(identityVerificationSessions.consumedAt),
+          // A vault recovery session cannot change the identity's deadline.
+          eq(
+            sql<string>`json_extract(${verificationEvidence}, '$.verifiedAt')`,
+            verification.verifiedAt
+          )
+        )
+      )
+      .orderBy(asc(identityVerificationSessions.consumedAt))
+      .get();
+    return session?.verificationEvidence?.expiresAt ?? identityDeadline;
+  }
+
+  const proofRows = await executor
+    .select({
+      createdAt: proofArtifacts.createdAt,
+      policyVersion: proofArtifacts.policyVersion,
+      proofSessionId: proofArtifacts.proofSessionId,
+      proofType: proofArtifacts.proofType,
+      verificationEvidence: proofArtifacts.verificationEvidence,
+    })
+    .from(proofArtifacts)
+    .where(
+      and(
+        eq(proofArtifacts.verificationId, verification.id),
+        eq(proofArtifacts.verified, true)
+      )
+    )
+    .all();
+  // New ZK proofs cannot extend the lifetime of the underlying OCR checks.
+  let deadline = identityDeadline;
+  for (const proof of selectLatestCompleteOcrProofRows(proofRows)) {
+    const expiresAt = proof.verificationEvidence?.expiresAt;
+    if (expiresAt && expiresAt < deadline) {
+      deadline = expiresAt;
+    }
+  }
+  return deadline;
+}
+
 export async function reconcileIdentityBundle(
   userId: string,
   executor: DbExecutor = db
@@ -883,9 +943,10 @@ export async function reconcileIdentityBundle(
     nextEffectiveVerificationId,
   });
   const nextLastVerifiedAt = effectiveVerification?.verifiedAt ?? null;
-  const nextVerificationExpiresAt = effectiveVerification?.verifiedAt
-    ? computeFreshnessDeadline(effectiveVerification.verifiedAt)
-    : null;
+  const nextVerificationExpiresAt = await resolveVerificationDeadline(
+    effectiveVerification,
+    executor
+  );
   const shouldRefreshFreshnessCheck =
     (bundle?.effectiveVerificationId ?? null) !== nextEffectiveVerificationId ||
     (bundle?.lastVerifiedAt ?? null) !== nextLastVerifiedAt ||
@@ -999,9 +1060,10 @@ export async function reconcileIdentityBundle(
  */
 export async function isNullifierUsedByOtherUser(
   chipNullifier: string,
-  userId: string
+  userId: string,
+  executor: DbExecutor = db
 ): Promise<boolean> {
-  const row = await db
+  const row = await executor
     .select({ id: identityVerifications.id })
     .from(identityVerifications)
     .where(

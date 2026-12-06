@@ -199,6 +199,7 @@ describe("crypto queries", () => {
           circuitVersion: "bytecode",
           verificationKeyHash: "key",
           proofHash: "proof",
+          publicInputsHash: "public-inputs",
         },
       ]
     );

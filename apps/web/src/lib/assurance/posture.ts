@@ -32,7 +32,10 @@ function toAccountAssuranceInput(
   const chipVerified =
     model.method === "nfc_chip" && model.compliance.identity.verified;
   const documentVerified =
-    chipVerified || (model.method === "ocr" && model.verifiedAt !== null);
+    chipVerified ||
+    (model.method === "ocr" &&
+      model.verifiedAt !== null &&
+      model.bundle.validityStatus !== "stale");
   const zkProofsComplete = hasRequiredOcrProofTypes(
     model.proofs.map((proof) => proof.proofType)
   );

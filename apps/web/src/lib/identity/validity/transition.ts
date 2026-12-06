@@ -34,6 +34,7 @@ interface ValidityTransitionArgs {
   bundleSnapshot?: ValiditySnapshotInput;
   eventKind: ValidityEventKind;
   executor?: DbExecutor;
+  expectedVerification?: { id: string | null; expiresAt: string | null };
   occurredAt?: string;
   reason?: string | null;
   source: ValidityTransitionSource;
@@ -68,6 +69,16 @@ async function writeValidityTransition(
     args.userId,
     executor
   );
+  if (
+    args.expectedVerification &&
+    (currentSnapshot?.validityStatus !== "verified" ||
+      currentSnapshot.effectiveVerificationId !==
+        args.expectedVerification.id ||
+      currentSnapshot.verificationExpiresAt !==
+        args.expectedVerification.expiresAt)
+  ) {
+    return null;
+  }
   const nextSnapshot = args.bundleSnapshot ?? currentSnapshot;
 
   if (!nextSnapshot) {
@@ -125,7 +136,10 @@ async function writeValidityTransition(
  * records.
  */
 export async function recordValidityTransition(
-  args: ValidityTransitionArgs & { sourceEventId?: null | undefined }
+  args: ValidityTransitionArgs & {
+    expectedVerification?: undefined;
+    sourceEventId?: null | undefined;
+  }
 ): Promise<ValidityTransitionResult>;
 export async function recordValidityTransition(
   args: ValidityTransitionArgs
