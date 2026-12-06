@@ -30,6 +30,7 @@ const SAVE_RECOVERY_KEY = /^save recovery key$/i;
 const RECOVERY_KEY_CREATED = /^Created /;
 const DATA_OPEN = /your encrypted data is open/i;
 const DATA_LOCKED = /your encrypted data can't be opened/i;
+const APPROVAL_EXPIRY = /^Expires in /;
 const RESET_LOCK_NOTICE = /Your encrypted data stays locked/;
 const RESET_NOTICE = /a new password restores sign-in/i;
 const EMAIL_LABEL = /^Email$/i;
@@ -239,6 +240,10 @@ async function approveWithPasskey(page: Page, request: APIRequestContext) {
   const { auth_req_id } = (await response.json()) as { auth_req_id: string };
 
   await page.goto(`/approve/${await findCibaRequestId(auth_req_id)}`);
+  // React can replace the server-rendered countdown before binding the button.
+  const expiry = page.getByText(APPROVAL_EXPIRY);
+  const initialExpiry = await expiry.textContent();
+  await expect(expiry).not.toHaveText(initialExpiry ?? "");
   await page.getByRole("button", { name: "Approve with passkey" }).click();
   await expect(page.getByText("Request Approved")).toBeVisible({
     timeout: 30_000,
