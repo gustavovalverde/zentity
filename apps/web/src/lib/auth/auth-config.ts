@@ -1,6 +1,9 @@
 import type { CibaNotification } from "@better-auth/ciba";
 import type { AuthContext, GenericEndpointContext } from "@better-auth/core";
-import type { Oidc4vciOptions } from "@better-auth/oidc4vci";
+import type {
+  Oidc4vciOptions,
+  ResolveClaimsInput,
+} from "@better-auth/oidc4vci";
 import type { LoginMethod } from "@zentity/sdk/protocol";
 
 import { CIBA_GRANT_TYPE, ciba } from "@better-auth/ciba";
@@ -544,12 +547,16 @@ const credentialIssuanceContext: unknown = Reflect.get(
 const oidc4vciEvidenceOptions =
   typeof credentialIssuanceContext === "symbol"
     ? {
-        resolveClaims: async ({ user }: { user: { id: string } }) => {
+        resolveClaims: async ({
+          user,
+          requestedClaims,
+        }: ResolveClaimsInput) => {
           const { claims, issuanceContext } =
-            await resolveCredentialClaimEvidence(user.id);
+            await resolveCredentialClaimEvidence(user.id, requestedClaims);
           return { ...claims, [credentialIssuanceContext]: issuanceContext };
         },
         resolveCredentialExpiry,
+        resolvePublishedJwks: getPublishedJwks,
       }
     : {
         resolveClaims: ({ user }: { user: { id: string } }) =>

@@ -15,6 +15,7 @@ import {
 } from "jose";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { POST as detachHumanity } from "@/app/api/humanity/[provider]/detach/route";
 import { env } from "@/env";
 import { auth } from "@/lib/auth/auth-config";
 import {
@@ -26,13 +27,18 @@ import {
   ensureWalletClientExists,
 } from "@/lib/auth/oidc/wallet-dcr";
 import { db } from "@/lib/db/connection";
+import { attachHumanityCredential } from "@/lib/db/queries/humanity";
 import {
   createVerification,
   getIdentityBundleByUserId,
+  revokeIdentity,
   upsertIdentityBundle,
 } from "@/lib/db/queries/identity";
 import { insertSignedClaim } from "@/lib/db/queries/privacy";
-import { identityValidityEvents } from "@/lib/db/schema/identity";
+import {
+  humanityCredentials,
+  identityValidityEvents,
+} from "@/lib/db/schema/identity";
 import { oauthClients } from "@/lib/db/schema/oauth-provider";
 import { oidc4vciIssuedCredentials } from "@/lib/db/schema/oidc-credentials";
 import { verificationChecks } from "@/lib/db/schema/privacy";
@@ -55,6 +61,15 @@ import {
   type DpopKeyPair,
   postTokenWithDpop,
 } from "@/test-utils/dpop-test-utils";
+
+vi.mock("@/lib/auth/oidc/disclosure/claims", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("@/lib/auth/oidc/disclosure/claims")>();
+  return {
+    ...actual,
+    resolveCredentialExpiry: vi.fn(actual.resolveCredentialExpiry),
+  };
+});
 
 vi.mock("@/lib/privacy/zk/zkpassport-verifier", () => ({
   verifyZkPassportProofs: vi.fn(),
@@ -114,10 +129,14 @@ describe("OIDC4VCI wallet subjects", () => {
     return body.client_id;
   }
 
-  async function preAuthorizedCode(clientId: string): Promise<string> {
+  async function preAuthorizedCode(
+    clientId: string,
+    claims?: string[]
+  ): Promise<string> {
     const response = await sessionRequest("/oidc4vci/credential-offer", {
       client_id: clientId,
       credential_configuration_id: CREDENTIAL_CONFIGURATION_ID,
+      ...(claims ? { claims: claims.map((name) => ({ path: [name] })) } : {}),
     });
     const body = (await response.json()) as {
       credential_offer?: {
@@ -136,12 +155,13 @@ describe("OIDC4VCI wallet subjects", () => {
 
   async function walletToken(
     clientId: string,
-    keyPair: DpopKeyPair
+    keyPair: DpopKeyPair,
+    claims?: string[]
   ): Promise<string> {
     const { status, json } = await postTokenWithDpop(
       {
         grant_type: PRE_AUTHORIZED_GRANT_TYPE,
-        "pre-authorized_code": await preAuthorizedCode(clientId),
+        "pre-authorized_code": await preAuthorizedCode(clientId, claims),
         client_id: clientId,
       },
       keyPair
@@ -192,14 +212,19 @@ describe("OIDC4VCI wallet subjects", () => {
   }
 
   /** Redeems an offer for the wallet and requests its credential. */
-  async function issueToWallet(clientId: string) {
+  async function issueToWallet(clientId: string, claims?: string[]) {
     const keyPair = await createTestDpopKeyPair();
-    const accessToken = await walletToken(clientId, keyPair);
+    const accessToken = await walletToken(clientId, keyPair, claims);
     const response = await requestCredential(accessToken, keyPair);
     const body = (await response.json()) as {
       credentials?: Array<{ credential: string }>;
     };
-    const credential = body.credentials?.[0]?.credential ?? "";
+    const credential = body.credentials?.[0]?.credential;
+    if (!credential) {
+      throw new Error(
+        `credential request failed (${response.status}): ${JSON.stringify(body)}`
+      );
+    }
     const [sdJwt] = credential.split("~");
     const records = await db
       .select({ userId: oidc4vciIssuedCredentials.userId })
@@ -251,6 +276,41 @@ describe("OIDC4VCI wallet subjects", () => {
     return { expiresAt, verificationId };
   }
 
+  async function seedHumanity(expiresAt: string | null = null) {
+    return await attachHumanityCredential({
+      userId,
+      provider: "world_id_orb",
+      providerSubjectKind: "nullifier",
+      providerSubjectHash: "test-wallet-humanity",
+      expiresAt,
+    });
+  }
+
+  function disclosedClaims(credential: string): Record<string, unknown> {
+    return Object.fromEntries(
+      credential
+        .split("~")
+        .slice(1)
+        .filter(Boolean)
+        .map((value) => {
+          const [, name, claim] = JSON.parse(
+            Buffer.from(value, "base64url").toString("utf8")
+          ) as [string, string, unknown];
+          return [name, claim];
+        })
+    );
+  }
+
+  async function detachWorldId() {
+    return await detachHumanity(
+      new Request(`${APP_URL}/api/humanity/world_id_orb/detach`, {
+        method: "POST",
+        headers: { cookie: sessionCookie, Origin: APP_URL },
+      }),
+      { params: Promise.resolve({ provider: "world_id_orb" }) }
+    );
+  }
+
   async function issueBeforeChipExpiry() {
     const { expiresAt, verificationId } = await seedChipEvidence();
     const wallet = await builtInWallet();
@@ -286,7 +346,13 @@ describe("OIDC4VCI wallet subjects", () => {
       await resolveCredentialClaimEvidence(userId);
     expect(claims).toMatchObject({ chip_verified: true, verified: true });
     expect(issuanceContext).toMatchObject({ verificationId });
-    const check = () => resolveCredentialExpiry({ userId, issuanceContext });
+    const check = () =>
+      resolveCredentialExpiry({
+        userId,
+        issuanceContext,
+        statusListId: "unused",
+        statusListIndex: 0,
+      });
     await expect(check()).resolves.toEqual(new Date(expiresAt));
 
     await db
@@ -365,6 +431,141 @@ describe("OIDC4VCI wallet subjects", () => {
       }
     });
   }
+
+  it("denies issuance when the humanity evidence is revised before the expiry hook", async ({
+    skip,
+  }) => {
+    if (!supportsIssuanceContext) {
+      skip();
+      return;
+    }
+    await seedChipEvidence();
+    const evidence = await seedHumanity();
+    const keyPair = await createTestDpopKeyPair();
+    const accessToken = await walletToken(await builtInWallet(), keyPair);
+    const expiryHook = vi.mocked(resolveCredentialExpiry);
+    const resolveExpiry = expiryHook.getMockImplementation();
+    if (!resolveExpiry) {
+      throw new Error("Missing expiry hook");
+    }
+    expiryHook.mockImplementationOnce(async (input) => {
+      await db
+        .update(humanityCredentials)
+        .set({
+          updatedAt: new Date(Date.parse(evidence.updatedAt) + 1).toISOString(),
+        })
+        .where(eq(humanityCredentials.id, evidence.id))
+        .run();
+      return await resolveExpiry(input);
+    });
+
+    const response = await requestCredential(accessToken, keyPair);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({
+      error: "credential_request_denied",
+    });
+    expect(await db.select().from(oidc4vciIssuedCredentials).all()).toEqual([]);
+  });
+
+  it("revokes a positive humanity claim when its evidence is detached after the expiry hook", async ({
+    skip,
+  }) => {
+    if (!supportsIssuanceContext) {
+      skip();
+      return;
+    }
+    await seedChipEvidence();
+    await seedHumanity();
+    const wallet = await builtInWallet();
+    const expiryHook = vi.mocked(resolveCredentialExpiry);
+    const resolveExpiry = expiryHook.getMockImplementation();
+    if (!resolveExpiry) {
+      throw new Error("Missing expiry hook");
+    }
+    expiryHook.mockImplementationOnce(async (input) => {
+      const expiry = await resolveExpiry(input);
+      const response = await detachWorldId();
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ detached: true });
+      return expiry;
+    });
+
+    const issued = await issueToWallet(wallet);
+    expect(disclosedClaims(issued.credential).humanity_proven).toBe(true);
+    expect(await publishedStatus(issued.credentialClaims)).toBe(1);
+  });
+
+  it("caps expiry at the humanity deadline and revokes its status during the sweep", async ({
+    skip,
+  }) => {
+    if (!supportsIssuanceContext) {
+      skip();
+      return;
+    }
+    await seedChipEvidence();
+    const expiresAt = new Date(Date.now() + 15_000).toISOString();
+    await seedHumanity(expiresAt);
+    const issued = await issueToWallet(await builtInWallet());
+    expect(disclosedClaims(issued.credential).humanity_proven).toBe(true);
+    expect(issued.credentialClaims.exp).toBe(
+      Math.floor(Date.parse(expiresAt) / 1000)
+    );
+    expect(await publishedStatus(issued.credentialClaims)).toBe(0);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date(expiresAt));
+      expect(await markDueIdentitiesStale()).toMatchObject({
+        staleTransitionsCreated: 0,
+      });
+      expect(await publishedStatus(issued.credentialClaims)).toBe(1);
+      expect((await getIdentityBundleByUserId(userId))?.validityStatus).toBe(
+        "verified"
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a document-only credential valid when humanity is detached", async ({
+    skip,
+  }) => {
+    if (!supportsIssuanceContext) {
+      skip();
+      return;
+    }
+    const { expiresAt } = await seedChipEvidence();
+    await seedHumanity(new Date(Date.now() + 15_000).toISOString());
+    const wallet = await builtInWallet();
+    const withHumanity = await issueToWallet(wallet);
+    const withoutHumanity = await issueToWallet(wallet, ["chip_verified"]);
+    expect(disclosedClaims(withHumanity.credential).humanity_proven).toBe(true);
+    expect(disclosedClaims(withoutHumanity.credential)).toEqual({
+      chip_verified: true,
+    });
+    expect(withoutHumanity.credentialClaims.exp).toBe(
+      Math.floor(Date.parse(expiresAt) / 1000)
+    );
+    expect((await detachWorldId()).status).toBe(200);
+    expect(await publishedStatus(withHumanity.credentialClaims)).toBe(1);
+    expect(await publishedStatus(withoutHumanity.credentialClaims)).toBe(0);
+  });
+
+  it("revokes a humanity-backed credential as part of identity revocation", async ({
+    skip,
+  }) => {
+    if (!supportsIssuanceContext) {
+      skip();
+      return;
+    }
+    await seedChipEvidence();
+    await seedHumanity();
+    const issued = await issueToWallet(await builtInWallet());
+    expect(await publishedStatus(issued.credentialClaims)).toBe(0);
+
+    const result = await revokeIdentity(userId, "admin", "fraud", "admin");
+    expect(result.scheduledDeliveries).toBe(0);
+    expect(await publishedStatus(issued.credentialClaims)).toBe(1);
+  });
 
   it("publishes the issued credential as revoked after the freshness sweep", async () => {
     const { expiresAt, issued } = await issueBeforeChipExpiry();

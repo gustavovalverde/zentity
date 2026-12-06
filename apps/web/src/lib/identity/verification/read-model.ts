@@ -12,7 +12,7 @@ import { cache } from "react";
 
 import { db } from "@/lib/db/connection";
 import { getBlockchainAttestationsByUserId } from "@/lib/db/queries/attestation";
-import { getActiveHumanityCredentials } from "@/lib/db/queries/humanity";
+import { listActiveHumanityCredentials } from "@/lib/db/queries/humanity";
 import {
   hasProfileSecret,
   isChipVerified,
@@ -284,7 +284,8 @@ function buildGroupedIdentity(
 // ─── Main read function ─────────────────────────────────────────────
 
 export async function loadVerificationReadModel(
-  userId: string
+  userId: string,
+  activeHumanity = listActiveHumanityCredentials(userId, db)
 ): Promise<VerificationReadModel> {
   // Batch 1: independent queries
   const [accountIdentity, fheTypes, profileExists, attested, humanityRows] =
@@ -293,7 +294,7 @@ export async function loadVerificationReadModel(
       getEncryptedAttributeTypesByUserId(userId),
       hasProfileSecret(userId),
       hasConfirmedAttestation(userId),
-      getActiveHumanityCredentials(userId),
+      activeHumanity,
     ]);
 
   const verification = accountIdentity.effectiveVerification;
@@ -347,7 +348,15 @@ export async function loadVerificationReadModel(
     accountIdentity.verificationExpiresAt
   );
   const isCurrent = currentBundle.validityStatus === "verified";
-  const checks = isCurrent ? storedChecks : [];
+  const checks = isCurrent
+    ? storedChecks.map((check) =>
+        check.checkType === "sybil_resistant" &&
+        check.source === "humanity_signal" &&
+        !humanityUsable
+          ? { ...check, passed: false }
+          : check
+      )
+    : [];
   const compliance = deriveComplianceFromChecks(
     checks,
     isCurrent ? method : null,
@@ -374,7 +383,9 @@ export async function loadVerificationReadModel(
   };
 }
 
-export const getVerificationReadModel = cache(loadVerificationReadModel);
+export const getVerificationReadModel = cache((userId: string) =>
+  loadVerificationReadModel(userId)
+);
 
 export function currentIdentityStrength(
   model: VerificationReadModel

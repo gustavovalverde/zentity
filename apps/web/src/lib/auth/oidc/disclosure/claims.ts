@@ -13,12 +13,20 @@
  * - computeConsentReferenceId: the keyed reference a consent is stored under.
  */
 
+import type { ResolveClaimsInput } from "@better-auth/oidc4vci";
 import type { ComplianceResult } from "@/lib/identity/verification/compliance";
 import type { VerificationReadModel } from "@/lib/identity/verification/read-model";
 
 import { createHash, createHmac } from "node:crypto";
 
+import { z } from "zod";
+
 import { NATIONALITY_GROUP } from "@/lib/blockchain/attestation/policy";
+import { db } from "@/lib/db/connection";
+import {
+  bindCredentialStatusToHumanityEvidence,
+  listActiveHumanityCredentials,
+} from "@/lib/db/queries/humanity";
 import {
   getVerificationReadModel,
   loadVerificationReadModel,
@@ -177,6 +185,18 @@ function credentialClaimsFromModel(
   return claims;
 }
 
+const credentialIssuanceContextSchema = z.object({
+  verificationId: z.string(),
+  evidenceRevision: z.string(),
+  humanityEvidence: z
+    .object({
+      id: z.string(),
+      updatedAt: z.string(),
+      expiresAt: z.iso.datetime().nullable(),
+    })
+    .nullable(),
+});
+
 function currentCredentialEvidence(model: VerificationReadModel) {
   const { verificationId, bundle } = model;
   if (
@@ -187,12 +207,30 @@ function currentCredentialEvidence(model: VerificationReadModel) {
     return null;
   }
 
+  const { humanity_proven: _humanity, ...documentClaims } =
+    proofClaimsFromModel(model);
+  const checks = model.checks.map((check) => {
+    if (check.checkType !== "sybil_resistant") {
+      return check;
+    }
+    if (check.source === "document_and_humanity") {
+      return {
+        ...check,
+        source: "document_signal",
+        evidenceRef: verificationId,
+      };
+    }
+    return check.source === "humanity_signal"
+      ? { ...check, evidenceRef: null }
+      : check;
+  });
+
   const evidenceRevision = createHash("sha256")
     .update(
       JSON.stringify([
         bundle.verificationExpiresAt,
-        proofClaimsFromModel(model),
-        model.checks.map((check) => JSON.stringify(check)).sort(),
+        documentClaims,
+        checks.map((check) => JSON.stringify(check)).sort(),
         model.proofs.map((proof) => JSON.stringify(proof)).sort(),
       ])
     )
@@ -203,38 +241,115 @@ function currentCredentialEvidence(model: VerificationReadModel) {
   };
 }
 
-export async function resolveCredentialClaimEvidence(userId: string) {
-  const model = await loadVerificationReadModel(userId);
+export async function resolveCredentialClaimEvidence(
+  userId: string,
+  requestedClaims?: ResolveClaimsInput["requestedClaims"]
+) {
+  const activeHumanity = listActiveHumanityCredentials(userId, db);
+  const model = await loadVerificationReadModel(userId, activeHumanity);
+  const claims = credentialClaimsFromModel(model);
+  const identityEvidence = currentCredentialEvidence(model);
+  if (!identityEvidence) {
+    return { claims, issuanceContext: null };
+  }
+
+  const includesClaim = (name: string) =>
+    !requestedClaims || requestedClaims.some((claim) => claim.name === name);
+  const hasDocumentSybilSignal = model.checks.some(
+    (check) =>
+      check.checkType === "sybil_resistant" &&
+      (check.source === "document_signal" ||
+        check.source === "document_and_humanity")
+  );
+  const needsHumanity =
+    claims.humanity_proven &&
+    (includesClaim("humanity_proven") ||
+      (!hasDocumentSybilSignal &&
+        (includesClaim("sybil_resistant") ||
+          includesClaim("verification_level") ||
+          includesClaim("verified"))));
+  if (!needsHumanity) {
+    return {
+      claims,
+      issuanceContext: { ...identityEvidence.context, humanityEvidence: null },
+    };
+  }
+
+  // Any one active provider can support the claim. Use the proof with the
+  // longest remaining validity and bind the status entry to that exact proof.
+  const humanityEvidence = (await activeHumanity).toSorted((left, right) => {
+    const leftExpiry = left.expiresAt
+      ? Date.parse(left.expiresAt)
+      : Number.POSITIVE_INFINITY;
+    const rightExpiry = right.expiresAt
+      ? Date.parse(right.expiresAt)
+      : Number.POSITIVE_INFINITY;
+    return rightExpiry - leftExpiry || left.id.localeCompare(right.id);
+  })[0];
+  if (!humanityEvidence) {
+    return { claims, issuanceContext: null };
+  }
+
+  const { id, updatedAt, expiresAt } = humanityEvidence;
   return {
-    claims: credentialClaimsFromModel(model),
-    issuanceContext: currentCredentialEvidence(model)?.context ?? null,
+    claims,
+    issuanceContext: {
+      ...identityEvidence.context,
+      humanityEvidence: { id, updatedAt, expiresAt },
+    },
   };
 }
 
 export async function resolveCredentialExpiry({
   userId,
   issuanceContext,
+  statusListId,
+  statusListIndex,
 }: {
   userId: string;
   issuanceContext: unknown;
+  statusListId: string;
+  statusListIndex: number;
 }): Promise<Date> {
-  if (
-    typeof issuanceContext !== "object" ||
-    issuanceContext === null ||
-    !("verificationId" in issuanceContext) ||
-    !("evidenceRevision" in issuanceContext)
-  ) {
+  const parsed = credentialIssuanceContextSchema.safeParse(issuanceContext);
+  if (!parsed.success) {
     return new Date(0);
   }
 
+  const context = parsed.data;
   const evidence = currentCredentialEvidence(
     await loadVerificationReadModel(userId)
   );
-  return evidence &&
-    evidence.context.verificationId === issuanceContext.verificationId &&
-    evidence.context.evidenceRevision === issuanceContext.evidenceRevision
-    ? new Date(evidence.expiresAt)
-    : new Date(0);
+  if (
+    !evidence ||
+    evidence.context.verificationId !== context.verificationId ||
+    evidence.context.evidenceRevision !== context.evidenceRevision
+  ) {
+    return new Date(0);
+  }
+  if (!context.humanityEvidence) {
+    return new Date(evidence.expiresAt);
+  }
+
+  const isBound = await bindCredentialStatusToHumanityEvidence({
+    userId,
+    evidence: context.humanityEvidence,
+    statusListId,
+    statusListIndex,
+  });
+  if (!isBound) {
+    return new Date(0);
+  }
+
+  const humanityExpiry = context.humanityEvidence.expiresAt;
+  return new Date(
+    Math.min(
+      Date.parse(evidence.expiresAt),
+      humanityExpiry === null
+        ? Number.POSITIVE_INFINITY
+        : Date.parse(humanityExpiry)
+    )
+  );
 }
 
 export async function buildOidcVerifiedClaims(userId: string): Promise<{

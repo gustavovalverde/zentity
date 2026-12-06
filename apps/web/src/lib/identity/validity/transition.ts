@@ -10,6 +10,7 @@ import type {
 import { and, eq } from "drizzle-orm";
 
 import { type DbExecutor, db } from "@/lib/db/connection";
+import { revokeUnsupportedHumanityCredentialStatuses } from "@/lib/db/queries/humanity";
 import {
   appendIdentityValidityEvent,
   getIdentityValiditySnapshot,
@@ -148,6 +149,14 @@ async function writeValidityTransition(
         )
       )
       .run();
+  }
+
+  if (event && args.eventKind === "revoked") {
+    await revokeUnsupportedHumanityCredentialStatuses(
+      event.createdAt,
+      executor,
+      args.userId
+    );
   }
 
   return event;

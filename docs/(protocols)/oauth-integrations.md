@@ -808,6 +808,8 @@ The credential endpoint answers `{ "credentials": [{ "credential": "<SD-JWT VC>"
 
 **Credential contents**: the SD-JWT VC carries `iss`, `vct`, `iat`, `exp`, `status`, and the holder's public key as `cnf.jwk`. It carries no `sub`: holder binding is `cnf.jwk`, and a subject would let every verifier that receives the credential link its holder. The status list index is drawn at random from a list of 131,072 entries (HAIP 1.0 §6.1), and the status list always publishes every entry. Once random draws stop finding free indices in a list, at around three quarters full, credentials go to a new list (`default-2`, then `default-3`), so the list a credential names reveals roughly when it was issued. A user holds at most 100 valid credentials of one configuration: a credential counts until it is revoked or a year after its issuance, and a request beyond the limit answers `credential_request_denied`. Zentity stores the status entry of each credential it issues, not the credential itself.
 
+With an issuer plugin that supports evidence expiry, the credential expires by its document verification deadline. If a signed claim relies on proof of humanity, the expiry also respects the deadline of the humanity credential that supports it. Detaching or revoking that evidence invalidates the dependent credential's status entry. The validity sweep marks status entries for expired humanity evidence as revoked.
+
 **Deferred issuance**: When verification is pending, the issuer answers 202 with a `transaction_id` and a polling `interval`. The wallet polls `POST /api/auth/oidc4vci/credential/deferred` until ready.
 
 Credentials contain only derived claims (e.g., `verified`, `verification_level`, `age_verified`), never raw PII.

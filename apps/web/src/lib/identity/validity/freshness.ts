@@ -1,5 +1,6 @@
 import "server-only";
 
+import { revokeUnsupportedHumanityCredentialStatuses } from "@/lib/db/queries/humanity";
 import {
   getIdentityValiditySnapshot,
   listExpiredIdentityBundles,
@@ -18,6 +19,7 @@ export async function markDueIdentitiesStale(
   staleTransitionsCreated: number;
 }> {
   const now = args.now ?? new Date().toISOString();
+  await revokeUnsupportedHumanityCredentialStatuses(now);
   const dueBundles = await listExpiredIdentityBundles({
     ...(args.limit === undefined ? {} : { limit: args.limit }),
     now,

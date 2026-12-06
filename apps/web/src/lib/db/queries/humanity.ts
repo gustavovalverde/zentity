@@ -1,15 +1,28 @@
 import "server-only";
 
-import { and, eq, gt, isNull, or, type SQL } from "drizzle-orm";
+import {
+  and,
+  eq,
+  exists,
+  gt,
+  isNotNull,
+  isNull,
+  notExists,
+  or,
+  type SQL,
+  type SQLWrapper,
+} from "drizzle-orm";
 import { cache } from "react";
 
-import { db } from "../connection";
+import { type DbExecutor, db } from "../connection";
 import {
   type HumanityChallenge,
   type HumanityCredential,
   humanityChallenges,
   humanityCredentials,
+  identityBundles,
 } from "../schema/identity";
+import { oidc4vciIssuedCredentials } from "../schema/oidc-credentials";
 
 // ─── Errors ──────────────────────────────────────────────────────────
 
@@ -29,12 +42,18 @@ type Executor = Pick<typeof db, "select">;
 function activeHumanityCredentialsFilter(userId: string, now: string): SQL {
   return and(
     eq(humanityCredentials.userId, userId),
+    activeHumanityEvidence(now)
+  ) as SQL;
+}
+
+function activeHumanityEvidence(now: string) {
+  return and(
     isNull(humanityCredentials.revokedAt),
     or(
       isNull(humanityCredentials.expiresAt),
       gt(humanityCredentials.expiresAt, now)
     )
-  ) as SQL;
+  );
 }
 
 async function selectActiveHumanityCredentials(
@@ -191,18 +210,109 @@ export async function detachHumanityCredential(args: {
   provider: string;
   userId: string;
 }): Promise<number> {
-  const now = new Date().toISOString();
-  const result = await db
-    .update(humanityCredentials)
-    .set({ revokedAt: now, updatedAt: now })
+  return await db.transaction(async (tx) => {
+    const now = new Date().toISOString();
+    const result = await tx
+      .update(humanityCredentials)
+      .set({ revokedAt: now, updatedAt: now })
+      .where(
+        and(
+          eq(humanityCredentials.userId, args.userId),
+          eq(humanityCredentials.provider, args.provider),
+          isNull(humanityCredentials.revokedAt)
+        )
+      )
+      .run();
+
+    if (result.rowsAffected > 0) {
+      await revokeUnsupportedHumanityCredentialStatuses(now, tx, args.userId);
+    }
+    return result.rowsAffected;
+  });
+}
+
+function revokedIdentity(userId: SQLWrapper | string, executor: DbExecutor) {
+  return executor
+    .select({ userId: identityBundles.userId })
+    .from(identityBundles)
     .where(
       and(
-        eq(humanityCredentials.userId, args.userId),
-        eq(humanityCredentials.provider, args.provider),
-        isNull(humanityCredentials.revokedAt)
+        eq(identityBundles.userId, userId),
+        eq(identityBundles.validityStatus, "revoked")
+      )
+    );
+}
+
+export async function revokeUnsupportedHumanityCredentialStatuses(
+  now: string,
+  executor: DbExecutor = db,
+  userId?: string
+): Promise<void> {
+  const credential = oidc4vciIssuedCredentials;
+  const activeEvidence = executor
+    .select({ id: humanityCredentials.id })
+    .from(humanityCredentials)
+    .where(
+      and(
+        eq(humanityCredentials.id, credential.humanityEvidenceId),
+        activeHumanityEvidence(now)
+      )
+    );
+
+  await executor
+    .update(credential)
+    .set({ status: 1, revokedAt: new Date(now) })
+    .where(
+      and(
+        eq(credential.status, 0),
+        isNotNull(credential.humanityEvidenceId),
+        userId === undefined ? undefined : eq(credential.userId, userId),
+        or(
+          notExists(activeEvidence),
+          exists(revokedIdentity(credential.userId, executor))
+        )
       )
     )
     .run();
+}
 
-  return result.rowsAffected;
+export async function bindCredentialStatusToHumanityEvidence(args: {
+  evidence: Pick<HumanityCredential, "id" | "updatedAt" | "expiresAt">;
+  statusListId: string;
+  statusListIndex: number;
+  userId: string;
+}): Promise<boolean> {
+  const { evidence, userId, statusListId, statusListIndex } = args;
+  const credential = oidc4vciIssuedCredentials;
+  const currentEvidence = db
+    .select({ id: humanityCredentials.id })
+    .from(humanityCredentials)
+    .where(
+      and(
+        eq(humanityCredentials.id, evidence.id),
+        eq(humanityCredentials.updatedAt, evidence.updatedAt),
+        evidence.expiresAt === null
+          ? isNull(humanityCredentials.expiresAt)
+          : eq(humanityCredentials.expiresAt, evidence.expiresAt),
+        activeHumanityCredentialsFilter(userId, new Date().toISOString())
+      )
+    );
+
+  // Recheck the revision and bind the status in one write so a concurrent
+  // detach either denies issuance or revokes the already-linked entry.
+  const result = await db
+    .update(credential)
+    .set({ humanityEvidenceId: evidence.id })
+    .where(
+      and(
+        eq(credential.userId, userId),
+        eq(credential.statusListId, statusListId),
+        eq(credential.statusListIndex, statusListIndex),
+        eq(credential.status, 0),
+        exists(currentEvidence),
+        notExists(revokedIdentity(userId, db))
+      )
+    )
+    .run();
+  return result.rowsAffected === 1;
 }
