@@ -5,7 +5,13 @@ import type { FlowStage } from "./status-display";
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useRef,
+  useState,
+} from "react";
 import { toast } from "sonner";
 
 import { env } from "@/env";
@@ -77,9 +83,7 @@ export function ZkPassportFlow({ onComplete }: Readonly<ZkPassportFlowProps>) {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [proofsGenerated, setProofsGenerated] = useState(0);
   const [proofsTotal, setProofsTotal] = useState(0);
-  const errorsRef = useRef<string[]>([]);
-  const timeoutRef = useRef<ReturnType<typeof setTimeout>>(null);
-  const startedRef = useRef(false);
+  const [scanAttempt, setScanAttempt] = useState(0);
   const vaultSkippedRef = useRef(false);
 
   // Vault storage state
@@ -301,7 +305,11 @@ export function ZkPassportFlow({ onComplete }: Readonly<ZkPassportFlowProps>) {
     })
   );
 
-  const fheStatusQuery = useQuery(
+  const {
+    data: fheStatus,
+    dataUpdatedAt,
+    errorUpdatedAt,
+  } = useQuery(
     trpc.passportChip.status.queryOptions(undefined, {
       enabled: stage === "finalizing",
       refetchInterval: (query) => {
@@ -315,20 +323,13 @@ export function ZkPassportFlow({ onComplete }: Readonly<ZkPassportFlowProps>) {
       refetchIntervalInBackground: true,
     })
   );
-  const fheStatusQueryState = queryClient.getQueryState(
-    trpc.passportChip.status.queryKey()
-  );
-  const fhePollAttempts =
-    (fheStatusQueryState?.dataUpdateCount ?? 0) +
-    (fheStatusQueryState?.errorUpdateCount ?? 0);
 
   useEffect(() => {
-    const status = fheStatusQuery.data;
     if (stage !== "finalizing") {
       return;
     }
 
-    if (status?.fheError) {
+    if (fheStatus?.fheError) {
       setErrorMessage(
         "We couldn’t finish encrypting your verification data. Try again with the same passport."
       );
@@ -336,171 +337,206 @@ export function ZkPassportFlow({ onComplete }: Readonly<ZkPassportFlowProps>) {
       return;
     }
 
-    if (status) {
-      if (!(status.profileSecretStored || vaultSkippedRef.current)) {
+    if (fheStatus) {
+      if (!(fheStatus.profileSecretStored || vaultSkippedRef.current)) {
         setStage("vault_pending");
         return;
       }
 
-      if (status.fheComplete) {
+      if (fheStatus.fheComplete) {
         setStage("success");
         return;
       }
     }
 
-    if (fhePollAttempts >= FHE_POLL_MAX_ATTEMPTS) {
-      setStage("finalization_timeout");
-    }
-  }, [fheStatusQuery.data, fhePollAttempts, stage]);
-
-  const startFlow = useCallback(async () => {
-    setStage("connecting");
-    setErrorMessage(null);
-    setProofsGenerated(0);
-    setProofsTotal(0);
-    errorsRef.current = [];
-    disclosedRef.current = null;
-    vaultSkippedRef.current = false;
-    setBindingAuthOpen(false);
-
-    try {
-      const verificationSession =
-        await trpcClient.passportChip.createSession.mutate();
-      const { NullifierType, VerificationMethod, ZKPassport } = await import(
-        "@zkpassport/sdk"
-      );
-      const zkpassport = new ZKPassport(
-        typeof window === "undefined" ? undefined : window.location.hostname
-      );
-      bypassClientProofVerification(zkpassport);
-
-      const isDevMode =
-        env.NEXT_PUBLIC_APP_ENV === "development" ||
-        env.NEXT_PUBLIC_APP_ENV === "test";
-
-      const qb = await zkpassport.request({
-        name: "Zentity",
-        logo: `${env.NEXT_PUBLIC_APP_URL}/icon.png`,
-        purpose:
-          "Verify your document for the highest level of identity assurance",
-        scope: verificationSession.proofScope,
-        devMode: isDevMode,
-        // The chip path accepts only documents read from their NFC chip; the
-        // server rejects every other verification method too.
-        allowedVerificationMethods: [VerificationMethod.ICAO_CHIP],
-        // Sybil checks need a nullifier only the passport determines; the
-        // server rejects salted (OPRF) nullifiers.
-        uniqueIdentifierType: NullifierType.NON_SALTED,
-      });
-
-      let builder = qb
-        .gte("age", 18)
-        .disclose("birthdate")
-        .disclose("nationality")
-        .disclose("fullname")
-        .disclose("document_type")
-        .disclose("issuing_country")
-        .bind("custom_data", verificationSession.proofBinding)
-        .sanctions("all", "all");
-
-      try {
-        builder = builder.facematch("strict");
-      } catch {
-        // Face match not available for this document — continue without it
-      }
-
-      const request = builder.done();
-
-      setUrl(request.url);
-
-      timeoutRef.current = setTimeout(() => {
-        setStage("timeout");
-      }, TIMEOUT_MS);
-
-      request.onRequestReceived(() => {
-        setStage("scanning");
-      });
-
-      request.onGeneratingProof(() => {
-        setStage("generating");
-      });
-
-      request.onProofGenerated((proof: ProofResult) => {
-        setProofsGenerated((prev) => prev + 1);
-        if (proof.total) {
-          setProofsTotal(proof.total);
-        }
-      });
-
-      // The proofs are unverified here; passportChip.submitResult verifies
-      // them server-side before anything is recorded.
-      request.onSuccess(
-        (response: { proofs: ProofResult[]; result: QueryResult }) => {
-          if (timeoutRef.current) {
-            clearTimeout(timeoutRef.current);
-          }
-
-          if (response.proofs.length === 0) {
-            const detail =
-              errorsRef.current.length > 0
-                ? `Mobile app errors: ${errorsRef.current.join("; ")}`
-                : "Verification failed. The app returned no proofs.";
-            setErrorMessage(detail);
-            setStage("error");
-            return false;
-          }
-
-          setStage("verifying");
-
-          submitResult.mutate({
-            verificationSessionId: verificationSession.verificationSessionId,
-            requestId: request.requestId,
-            proofs: response.proofs as unknown as Record<string, unknown>[],
-            result: response.result as unknown as Record<string, unknown>,
-          });
-          return true;
-        }
-      );
-
-      request.onReject(() => {
-        if (timeoutRef.current) {
-          clearTimeout(timeoutRef.current);
-        }
-        setErrorMessage("Request was rejected in the ZKPassport app.");
-        setStage("error");
-      });
-
-      // Non-fatal: collect errors and let onSuccess report the full picture.
-      request.onError((error: string) => {
-        console.warn("[zkpassport-bridge] onError (non-fatal)", error);
-        errorsRef.current.push(error);
-      });
-    } catch (error) {
-      setErrorMessage(
-        error instanceof Error
-          ? error.message
-          : "Something went wrong loading the verification app. Please refresh and try again."
-      );
-      setStage("error");
-    }
-  }, [setBindingAuthOpen, submitResult]);
-
-  // Auto-start on mount — prerequisites are shown on the verify page
-  useEffect(() => {
-    if (startedRef.current) {
+    // Update timestamps also change when structural sharing preserves the data.
+    if (!(dataUpdatedAt || errorUpdatedAt)) {
       return;
     }
-    startedRef.current = true;
-    startFlow().catch(reportRejection);
-  }, [startFlow]);
+    const { dataUpdateCount = 0, errorUpdateCount = 0 } =
+      queryClient.getQueryState(trpc.passportChip.status.queryKey()) ?? {};
+    if (dataUpdateCount + errorUpdateCount >= FHE_POLL_MAX_ATTEMPTS) {
+      setStage("finalization_timeout");
+    }
+  }, [dataUpdatedAt, errorUpdatedAt, fheStatus, queryClient, stage, trpc]);
+
+  const startFlow = useEffectEvent(
+    async (controller: AbortController, isRetry: boolean) => {
+      const { signal } = controller;
+      if (isRetry) {
+        setStage("connecting");
+        setUrl(null);
+        setErrorMessage(null);
+        setProofsGenerated(0);
+        setProofsTotal(0);
+        disclosedRef.current = null;
+        vaultSkippedRef.current = false;
+        setBindingAuthOpen(false);
+      }
+
+      try {
+        const { NullifierType, VerificationMethod, ZKPassport } = await import(
+          "@zkpassport/sdk"
+        );
+        if (signal.aborted) {
+          return;
+        }
+        const verificationSession =
+          await trpcClient.passportChip.createSession.mutate(undefined, {
+            signal,
+          });
+        if (signal.aborted) {
+          return;
+        }
+        const zkpassport = new ZKPassport(
+          typeof window === "undefined" ? undefined : window.location.hostname
+        );
+        bypassClientProofVerification(zkpassport);
+        signal.addEventListener("abort", () => zkpassport.clearAllRequests(), {
+          once: true,
+        });
+
+        const isDevMode =
+          env.NEXT_PUBLIC_APP_ENV === "development" ||
+          env.NEXT_PUBLIC_APP_ENV === "test";
+
+        const qb = await zkpassport.request({
+          name: "Zentity",
+          logo: `${env.NEXT_PUBLIC_APP_URL}/icon.png`,
+          purpose:
+            "Verify your document for the highest level of identity assurance",
+          scope: verificationSession.proofScope,
+          devMode: isDevMode,
+          // The chip path accepts only documents read from their NFC chip; the
+          // server rejects every other verification method too.
+          allowedVerificationMethods: [VerificationMethod.ICAO_CHIP],
+          // Sybil checks need a nullifier only the passport determines; the
+          // server rejects salted (OPRF) nullifiers.
+          uniqueIdentifierType: NullifierType.NON_SALTED,
+        });
+        if (signal.aborted) {
+          zkpassport.clearAllRequests();
+          return;
+        }
+
+        let builder = qb
+          .gte("age", 18)
+          .disclose("birthdate")
+          .disclose("nationality")
+          .disclose("fullname")
+          .disclose("document_type")
+          .disclose("issuing_country")
+          .bind("custom_data", verificationSession.proofBinding)
+          .sanctions("all", "all");
+
+        try {
+          builder = builder.facematch("strict");
+        } catch {
+          // Face match not available for this document — continue without it
+        }
+
+        const request = builder.done();
+
+        setUrl(request.url);
+
+        const errors: string[] = [];
+        const timeout = setTimeout(() => {
+          controller.abort();
+          setStage("timeout");
+        }, TIMEOUT_MS);
+        signal.addEventListener("abort", () => clearTimeout(timeout), {
+          once: true,
+        });
+
+        request.onRequestReceived(() => {
+          if (!signal.aborted) {
+            setStage("scanning");
+          }
+        });
+
+        request.onGeneratingProof(() => {
+          if (!signal.aborted) {
+            setStage("generating");
+          }
+        });
+
+        request.onProofGenerated((proof: ProofResult) => {
+          if (signal.aborted) {
+            return;
+          }
+          setProofsGenerated((prev) => prev + 1);
+          if (proof.total) {
+            setProofsTotal(proof.total);
+          }
+        });
+
+        // The proofs are unverified here; passportChip.submitResult verifies
+        // them server-side before anything is recorded.
+        request.onSuccess(
+          (response: { proofs: ProofResult[]; result: QueryResult }) => {
+            if (signal.aborted) {
+              return false;
+            }
+            controller.abort();
+
+            if (response.proofs.length === 0) {
+              const detail =
+                errors.length > 0
+                  ? `Mobile app errors: ${errors.join("; ")}`
+                  : "Verification failed. The app returned no proofs.";
+              setErrorMessage(detail);
+              setStage("error");
+              return false;
+            }
+
+            setStage("verifying");
+
+            submitResult.mutate({
+              verificationSessionId: verificationSession.verificationSessionId,
+              requestId: request.requestId,
+              proofs: response.proofs as unknown as Record<string, unknown>[],
+              result: response.result as unknown as Record<string, unknown>,
+            });
+            return true;
+          }
+        );
+
+        request.onReject(() => {
+          if (signal.aborted) {
+            return;
+          }
+          controller.abort();
+          setErrorMessage("Request was rejected in the ZKPassport app.");
+          setStage("error");
+        });
+
+        // Non-fatal: collect errors and let onSuccess report the full picture.
+        request.onError((error: string) => {
+          if (!signal.aborted) {
+            console.warn("[zkpassport-bridge] onError (non-fatal)", error);
+            errors.push(error);
+          }
+        });
+      } catch (error) {
+        if (signal.aborted) {
+          return;
+        }
+        controller.abort();
+        setErrorMessage(
+          error instanceof Error
+            ? error.message
+            : "Something went wrong loading the verification app. Please refresh and try again."
+        );
+        setStage("error");
+      }
+    }
+  );
 
   useEffect(() => {
-    return () => {
-      if (timeoutRef.current) {
-        clearTimeout(timeoutRef.current);
-      }
-    };
-  }, []);
+    const controller = new AbortController();
+    startFlow(controller, scanAttempt > 0).catch(reportRejection);
+    return () => controller.abort();
+  }, [scanAttempt]);
 
   const userId = session?.user?.id;
 
@@ -548,12 +584,7 @@ export function ZkPassportFlow({ onComplete }: Readonly<ZkPassportFlowProps>) {
     return (
       <StatusDisplay
         errorMessage={errorMessage}
-        onRetry={() => {
-          startedRef.current = false;
-          setUrl(null);
-          setErrorMessage(null);
-          startFlow().catch(reportRejection);
-        }}
+        onRetry={() => setScanAttempt((attempt) => attempt + 1)}
         stage={stage}
       />
     );
