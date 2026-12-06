@@ -6,7 +6,7 @@
  *
  * Key flows:
  * - Get token info (name, symbol, decimals, totalSupply)
- * - Mint tokens to attested users (server-side, owner-only)
+ * - Mint tokens to attested users through the registrar
  * - Check attestation status for addresses
  * - Get transfer event history
  */

@@ -2,7 +2,10 @@ import "server-only";
 
 import type { Address, Chain, Hex } from "viem";
 
-import { identityRegistryMirrorAbi } from "@zentity/contracts";
+import {
+  compliantErc20Abi,
+  identityRegistryMirrorAbi,
+} from "@zentity/contracts";
 import { and, eq, isNull, max } from "drizzle-orm";
 import {
   BaseError,
@@ -11,6 +14,7 @@ import {
   keccak256,
   parseTransaction,
   publicActions,
+  stringToHex,
   TransactionNotFoundError,
   TransactionReceiptNotFoundError,
 } from "viem";
@@ -295,6 +299,54 @@ async function settledReceipt(
   return null;
 }
 
+type MintReservation = typeof registrarMintReservations.$inferSelect;
+
+export function mintIdForReservation(id: string): Hex {
+  return keccak256(stringToHex(id));
+}
+
+function getMintReservation(id: string) {
+  return db
+    .select()
+    .from(registrarMintReservations)
+    .where(eq(registrarMintReservations.id, id))
+    .get();
+}
+
+async function mintWasProcessed(
+  client: RegistrarClient,
+  mint: MintReservation,
+  height: bigint
+) {
+  return (
+    (await client.readContract({
+      address: mint.tokenAddress,
+      abi: compliantErc20Abi,
+      functionName: "processedMints",
+      args: [mintIdForReservation(mint.id)],
+      blockNumber: height,
+    })) === true
+  );
+}
+
+function recordMintOutcome(
+  tx: DbExecutor,
+  id: string,
+  status: "succeeded" | "reverted",
+  minedHash: Hex | null
+) {
+  return tx
+    .update(registrarMintReservations)
+    .set({ status, minedHash })
+    .where(
+      and(
+        eq(registrarMintReservations.id, id),
+        eq(registrarMintReservations.status, "pending")
+      )
+    )
+    .run();
+}
+
 async function settleReservation(
   client: RegistrarClient,
   pending: Reservation,
@@ -302,6 +354,13 @@ async function settleReservation(
 ) {
   const receipt = await settledReceipt(client, pending, height);
   const outcome = receipt?.status ?? "externally_consumed";
+  const mint = pending.mintReservationId
+    ? await getMintReservation(pending.mintReservationId)
+    : null;
+  const mintSucceeded =
+    mint?.status === "pending" &&
+    (receipt?.status === "success" ||
+      (await mintWasProcessed(client, mint, height)));
   let generation: string | null = null;
   if (pending.mirrorIssuanceId && receipt?.status === "success") {
     const original = pending.variants[0];
@@ -342,23 +401,15 @@ async function settleReservation(
     if (!settled.rowsAffected) {
       return;
     }
-    if (pending.mintReservationId) {
-      await tx
-        .update(registrarMintReservations)
-        .set(
-          receipt
-            ? {
-                minedHash: receipt.transactionHash,
-                status: receipt.status === "success" ? "succeeded" : "reverted",
-              }
-            : {
-                status: "failed",
-                failureReason:
-                  "Another transaction consumed the registrar nonce.",
-              }
-        )
-        .where(eq(registrarMintReservations.id, pending.mintReservationId))
-        .run();
+    if (mintSucceeded && mint) {
+      await recordMintOutcome(
+        tx,
+        mint.id,
+        "succeeded",
+        receipt?.status === "success" ? receipt.transactionHash : null
+      );
+    } else if (mint && receipt?.status === "reverted") {
+      await recordMintOutcome(tx, mint.id, "reverted", receipt.transactionHash);
     }
     if (pending.mirrorIssuanceId && generation !== null) {
       await tx
@@ -472,6 +523,19 @@ export async function reconcileRegistrarAccount(
   const call = await compare();
   if (!call) {
     return null;
+  }
+  if (call.mintReservationId) {
+    const mint = await getMintReservation(call.mintReservationId);
+    if (mint?.status !== "pending") {
+      return null;
+    }
+    if (await mintWasProcessed(client, mint, height)) {
+      await db.transaction(async (tx) => {
+        await assertFinalizedHead(client.chain.id, height, tx);
+        await recordMintOutcome(tx, mint.id, "succeeded", null);
+      });
+      return null;
+    }
   }
   const request = await prepareRegistrarCall(client, call);
   const reserved = await db.transaction(async (tx) => {

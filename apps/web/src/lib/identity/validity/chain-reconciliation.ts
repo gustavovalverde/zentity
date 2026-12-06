@@ -22,6 +22,7 @@ import {
 } from "@/lib/blockchain/attestation/mirror-writer";
 import {
   createRegistrarClient,
+  mintIdForReservation,
   type RegistrarClient,
   reconcileRegistrarAccount,
   submitRegistrarCall,
@@ -437,7 +438,11 @@ async function reconcileMints(
           data: encodeFunctionData({
             abi: compliantErc20Abi,
             functionName: "mint",
-            args: [mint.walletAddress as Address, BigInt(mint.amount)],
+            args: [
+              mintIdForReservation(mint.id),
+              mint.walletAddress as Address,
+              BigInt(mint.amount),
+            ],
           }),
           mintReservationId: mint.id,
         }

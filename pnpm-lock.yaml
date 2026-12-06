@@ -235,8 +235,8 @@ importers:
         specifier: ^2.31.0
         version: 2.31.0(typescript@7.0.2)
       '@zentity/contracts':
-        specifier: file:../web/vendor/zentity-contracts-3378f14.tgz
-        version: file:apps/web/vendor/zentity-contracts-3378f14.tgz(viem@2.58.0(typescript@7.0.2)(zod@4.6.7))
+        specifier: file:../web/vendor/zentity-contracts-c9d4795.tgz
+        version: file:apps/web/vendor/zentity-contracts-c9d4795.tgz(viem@2.58.0(typescript@7.0.2)(zod@4.6.7))
       '@zentity/sdk':
         specifier: workspace:*
         version: link:../../packages/sdk
@@ -667,8 +667,8 @@ importers:
         specifier: 3.8.0
         version: 3.8.0(@tanstack/query-core@5.107.2)(ethers@6.17.0)(typescript@7.0.2)(viem@2.58.0(typescript@7.0.2)(zod@4.6.7))
       '@zentity/contracts':
-        specifier: file:vendor/zentity-contracts-3378f14.tgz
-        version: file:apps/web/vendor/zentity-contracts-3378f14.tgz(viem@2.58.0(typescript@7.0.2)(zod@4.6.7))
+        specifier: file:vendor/zentity-contracts-c9d4795.tgz
+        version: file:apps/web/vendor/zentity-contracts-c9d4795.tgz(viem@2.58.0(typescript@7.0.2)(zod@4.6.7))
       '@zentity/sdk':
         specifier: workspace:*
         version: link:../../packages/sdk
@@ -6326,8 +6326,8 @@ packages:
       viem:
         optional: true
 
-  '@zentity/contracts@file:apps/web/vendor/zentity-contracts-3378f14.tgz':
-    resolution: {integrity: sha512-rt0OB0XPK0okL1IcMq+MTZRmYd6GSIHR3XutsZ2727tQhef7yff+TGKwd3YhBogrvvAspElc3SNZmzkCe9sbVA==, tarball: file:apps/web/vendor/zentity-contracts-3378f14.tgz}
+  '@zentity/contracts@file:apps/web/vendor/zentity-contracts-c9d4795.tgz':
+    resolution: {integrity: sha512-X4bpwYaV3lVK1EiLvYFUR8DVP7qcUfTcKBTefL3kMQKFkoP8ye3JXaiCRj9hhSsyUVE34TLXLQvlsdRtFVsEbA==, tarball: file:apps/web/vendor/zentity-contracts-c9d4795.tgz}
     version: 0.9.0
     engines: {node: '>=22.12.0'}
     peerDependencies:
@@ -16992,7 +16992,7 @@ snapshots:
     transitivePeerDependencies:
       - typescript
 
-  '@zentity/contracts@file:apps/web/vendor/zentity-contracts-3378f14.tgz(viem@2.58.0(typescript@7.0.2)(zod@4.6.7))':
+  '@zentity/contracts@file:apps/web/vendor/zentity-contracts-c9d4795.tgz(viem@2.58.0(typescript@7.0.2)(zod@4.6.7))':
     dependencies:
       '@fhevm/solidity': 0.13.4
       viem: 2.58.0(typescript@7.0.2)(zod@4.6.7)
