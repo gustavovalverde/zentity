@@ -12,11 +12,15 @@ import { getCachedSession } from "@/lib/auth/session";
 
 import { VaultRecovery } from "../_components/vault-recovery";
 
-export default async function RecoverVaultPage() {
+export default async function RecoverVaultPage({
+  searchParams,
+}: Readonly<{ searchParams: Promise<{ intent?: string }> }>) {
   const session = await getCachedSession(await headers());
   if (!session) {
     redirect("/sign-in?callbackURL=/recovery/vault");
   }
+
+  const { intent } = await searchParams;
 
   return (
     <Card className="w-full max-w-md">
@@ -28,7 +32,7 @@ export default async function RecoverVaultPage() {
         </CardDescription>
       </CardHeader>
       <CardContent>
-        <VaultRecovery />
+        <VaultRecovery resetRequested={intent === "reset"} />
       </CardContent>
     </Card>
   );

@@ -119,7 +119,7 @@ export function PasskeyManagementSection({
 }: Readonly<{ access: VaultAccess | null }>) {
   const router = useRouter();
   const { dialog: vaultKeyDialog, requestVaultKey } = useVaultKeyPrompt();
-  const [passkeys, setPasskeys] = useState<PasskeyCredential[]>([]);
+  const [passkeys, setPasskeys] = useState<PasskeyCredential[] | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [isAdding, setIsAdding] = useState(false);
@@ -133,7 +133,7 @@ export function PasskeyManagementSection({
 
   // Optimistic state for instant feedback on delete and rename
   const [optimisticPasskeys, applyOptimistic] = useOptimistic(
-    passkeys,
+    passkeys ?? [],
     (currentPasskeys, action: OptimisticAction) => {
       if (action.type === "delete") {
         return currentPasskeys.filter((p) => p.id !== action.id);
@@ -155,6 +155,7 @@ export function PasskeyManagementSection({
       }
       setPasskeys(result.data);
     } catch (err) {
+      setPasskeys(null);
       setError(err instanceof Error ? err.message : "Failed to load passkeys");
     } finally {
       setIsLoading(false);
@@ -348,7 +349,7 @@ export function PasskeyManagementSection({
     // Close dialog immediately for instant feedback
     setDeleteConfirm(null);
 
-    const credentialId = passkeys.find((p) => p.id === id)?.credentialID ?? "";
+    const credentialId = passkeys?.find((p) => p.id === id)?.credentialID ?? "";
     const opensVault = Boolean(
       credentialId &&
         access?.passkeys.some(
@@ -562,7 +563,7 @@ export function PasskeyManagementSection({
         {/* Add passkey button */}
         <Button
           className="w-full"
-          disabled={isAdding || prfSupported !== true}
+          disabled={isAdding || isLoading || !passkeys || prfSupported !== true}
           onClick={asyncHandler(handleAddPasskey)}
           variant="outline"
         >

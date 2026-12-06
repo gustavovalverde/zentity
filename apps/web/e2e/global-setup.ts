@@ -4,16 +4,27 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { BackendType, Barretenberg } from "@aztec-foundation/bb.js";
 import { createClient } from "@libsql/client";
-import { encode } from "@msgpack/msgpack";
+import { decode, encode } from "@msgpack/msgpack";
 import { type APIResponse, request } from "@playwright/test";
+import { bytesToHex, numberToBytes } from "viem";
 
 import { loginMethodToAmr } from "../src/lib/assurance/oidc-claims";
+import {
+  deriveBindingSecret,
+  prepareBindingProofInputs,
+} from "../src/lib/privacy/zk/binding-secret";
+import {
+  HASH_TO_FIELD_INFO,
+  hashToFieldHexFromHex,
+} from "../src/lib/privacy/zk/hash-to-field";
+import { AuthMode } from "../src/lib/privacy/zk/proof-types";
 import {
   deriveOpaqueExportKey,
   ensureOpaquePasswordRegistration,
 } from "./helpers/opaque-account";
-import { createE2EVaultSecret } from "./vault-secret-seed";
+import { storeVaultSecret } from "./helpers/vault-user";
 
 const currentDir =
   typeof import.meta.dirname === "string"
@@ -24,7 +35,6 @@ const AUTH_SEED_PATH = join(currentDir, ".auth", "seed.json");
 const CURRENT_POLICY_VERSION = "compliance-policy-2025-12-28";
 const E2E_DB_PATH =
   process.env.E2E_DATABASE_PATH ?? join(currentDir, ".data", "e2e.db");
-const DEFAULT_APP_DB_PATH = join(currentDir, "..", ".data", "dev.db");
 const SELECT_QUERY_REGEX = /^select\s/i;
 const WHITESPACE_REGEX = /\s+/;
 const IS_OIDC_ONLY = process.env.E2E_OIDC_ONLY === "true";
@@ -120,8 +130,6 @@ function getFilePathFromUrl(dbUrl: string): string | null {
 }
 
 const E2E_DB_URL = process.env.E2E_TURSO_DATABASE_URL ?? toFileUrl(E2E_DB_PATH);
-const DEFAULT_APP_DB_URL =
-  process.env.TURSO_DATABASE_URL ?? toFileUrl(DEFAULT_APP_DB_PATH);
 
 function runDrizzlePush(dbUrl: string) {
   const result = spawnSync("npx", ["drizzle-kit", "push", "--force"], {
@@ -147,14 +155,6 @@ function ensureE2EDatabaseInitialized() {
     mkdirSync(dirname(filePath), { recursive: true });
   }
   runDrizzlePush(E2E_DB_URL);
-}
-
-function ensureDatabaseInitialized(dbUrl: string) {
-  const filePath = getFilePathFromUrl(dbUrl);
-  if (filePath) {
-    mkdirSync(dirname(filePath), { recursive: true });
-  }
-  runDrizzlePush(dbUrl);
 }
 
 async function runSql(dbUrl: string, sql: string) {
@@ -321,153 +321,157 @@ function buildProfileSecretPayload(name: string) {
   };
 }
 
-function buildFheKeySecretPayload(publicKey: Uint8Array, createdAt: string) {
-  return encode({
-    clientKey: randomBytes(32),
-    publicKey,
-    serverKey: randomBytes(32),
-    createdAt,
-  });
+const TFHE_SERIALIZED_SIZE_LIMIT = 256n * 1024n * 1024n;
+
+async function buildSeedFheKeys() {
+  if (!SHOULD_PROMOTE_WEB3_AUTH) {
+    // Verified identity fixtures outside the Hardhat project can run without FHE.
+    return {
+      clientKey: randomBytes(32),
+      publicKey: randomBytes(32),
+      serverKey: randomBytes(32),
+    };
+  }
+
+  const { default: tfhe } = await import("node-tfhe");
+  const config = tfhe.TfheConfigBuilder.default().build();
+  const clientKey = tfhe.TfheClientKey.generate(config);
+  const publicKey = tfhe.TfheCompressedPublicKey.new(clientKey);
+  const serverKey = tfhe.TfheCompressedServerKey.new(clientKey);
+  try {
+    return {
+      clientKey: clientKey.safe_serialize(TFHE_SERIALIZED_SIZE_LIMIT),
+      publicKey: publicKey.safe_serialize(TFHE_SERIALIZED_SIZE_LIMIT),
+      serverKey: serverKey.safe_serialize(TFHE_SERIALIZED_SIZE_LIMIT),
+    };
+  } finally {
+    serverKey.free();
+    publicKey.free();
+    clientKey.free();
+  }
 }
 
-async function seedVaultSecret(
+async function seedVaultBinding(
   api: ApiContext,
-  dbUrl: string,
+  vaultKey: Uint8Array,
   userId: string,
-  params: {
-    envelopeFormat: "json" | "msgpack";
-    publicKeyFingerprint?: string;
-    plaintext: Uint8Array;
-    secretId?: string;
-    secretType: "fhe_keys" | "profile";
-    wrapWith:
-      | { type: "opaque"; exportKey: Uint8Array }
-      | { type: "vault"; vaultKey: Uint8Array };
-  }
-): Promise<Uint8Array> {
-  const secretId = params.secretId ?? randomUUID();
-  const { dek, envelope, wrapper } = await createE2EVaultSecret({
-    secretId,
-    userId,
-    wrapWith: params.wrapWith,
-    secretType: params.secretType,
-    plaintext: params.plaintext,
-    envelopeFormat: params.envelopeFormat,
-  });
-
-  const blobResponse = await api.post("/api/secrets/blob", {
-    data: Buffer.from(envelope.encryptedBlob),
-    headers: {
-      "Content-Type": "application/octet-stream",
-      "X-Secret-Id": secretId,
-      "X-Secret-Type": params.secretType,
-    },
-  });
-
-  if (!blobResponse.ok()) {
-    throw new Error(
-      `${params.secretType} blob upload failed: ${await blobResponse.text()}`
-    );
-  }
-
-  const blobBody = (await blobResponse.json()) as { blobRef?: string };
-  if (!blobBody.blobRef) {
-    throw new Error(`${params.secretType} blob upload response was invalid.`);
-  }
-
-  const blobHash = sha256Hex(envelope.encryptedBlob);
-  const metadata = escapeSqlString(
-    JSON.stringify({
-      envelopeFormat: envelope.envelopeFormat,
+  secretId: string
+) {
+  const inputs = prepareBindingProofInputs(
+    await deriveBindingSecret({
+      authMode: AuthMode.VAULT,
+      vaultKey,
+      userId,
+      documentHash: "0x00",
     })
   );
-
-  await runSql(
-    dbUrl,
-    `INSERT INTO encrypted_secrets (
-      id,
-      user_id,
-      secret_type,
-      blob_ref,
-      blob_hash,
-      blob_size,
-      fhe_public_key_fingerprint,
-      metadata
-    ) VALUES (
-      '${escapeSqlString(secretId)}',
-      '${escapeSqlString(userId)}',
-      '${escapeSqlString(params.secretType)}',
-      '${escapeSqlString(blobBody.blobRef)}',
-      '${blobHash}',
-      ${envelope.encryptedBlob.byteLength},
-      ${params.publicKeyFingerprint ? `'${escapeSqlString(params.publicKeyFingerprint)}'` : "NULL"},
-      '${metadata}'
-    );`
-  );
-
-  await runSql(
-    dbUrl,
-    `INSERT INTO secret_wrappers (
-      id,
-      secret_id,
-      user_id,
-      credential_id,
-      wrapped_dek,
-      prf_salt,
-      kek_source
-    ) VALUES (
-      '${randomUUID()}',
-      '${escapeSqlString(secretId)}',
-      '${escapeSqlString(userId)}',
-      '${escapeSqlString(wrapper.credentialId)}',
-      '${escapeSqlString(wrapper.wrappedDek)}',
-      NULL,
-      '${escapeSqlString(wrapper.kekSource)}'
-    );`
-  );
-
-  return dek;
-}
-
-async function seedProfileSecret(
-  api: ApiContext,
-  dbUrl: string,
-  userId: string,
-  vaultKey: Uint8Array,
-  name: string
-) {
-  const payload = buildProfileSecretPayload(name);
-  await seedVaultSecret(api, dbUrl, userId, {
-    envelopeFormat: "json",
-    plaintext: new TextEncoder().encode(JSON.stringify(payload)),
-    secretType: "profile",
-    wrapWith: { type: "vault", vaultKey },
+  const [secret, subject] = await Promise.all([
+    hashToFieldHexFromHex(
+      inputs.bindingSecretField,
+      HASH_TO_FIELD_INFO.IDENTITY_BINDING_SECRET
+    ),
+    hashToFieldHexFromHex(
+      inputs.userIdHashField,
+      HASH_TO_FIELD_INFO.IDENTITY_USER_ID_HASH
+    ),
+  ]);
+  const bb = await Barretenberg.new({
+    backend: BackendType.Wasm,
+    crsPath: process.env.BB_CRS_PATH ?? "/tmp/.bb-crs",
   });
+  let commitment: string;
+  try {
+    const { hash } = await bb.poseidon2Hash({
+      inputs: [secret, subject].map((value) =>
+        numberToBytes(BigInt(value), { size: 32 })
+      ),
+    });
+    commitment = bytesToHex(hash);
+  } finally {
+    await bb.destroy();
+  }
+  const response = await postWithRetries(
+    api,
+    "/api/trpc/credentialBindings.register",
+    {
+      secretId,
+      credentialKind: "opaque",
+      credentialId: "opaque",
+      credentialBindingCommitment: commitment,
+    }
+  );
+  if (!response.ok()) {
+    throw new Error(
+      `Seed vault binding failed: ${response.status()} ${await response.text()}`
+    );
+  }
 }
 
 async function seedFheKeySecret(
   api: ApiContext,
   dbUrl: string,
   userId: string,
-  password: string,
-  keyId: string
-): Promise<Uint8Array> {
+  password: string
+) {
   const exportKey = await deriveOpaqueExportKey(api, password);
-  const publicKey = randomBytes(32);
-  const vaultKey = await seedVaultSecret(api, dbUrl, userId, {
+  const keys = await buildSeedFheKeys();
+  const vaultRootId = randomUUID();
+  const vaultKey = await storeVaultSecret(api, {
     envelopeFormat: "msgpack",
-    publicKeyFingerprint: sha256Hex(publicKey),
-    plaintext: buildFheKeySecretPayload(publicKey, new Date().toISOString()),
-    secretId: keyId,
+    publicKeyFingerprint: sha256Hex(keys.publicKey),
+    plaintext: encode({ ...keys, createdAt: new Date().toISOString() }),
+    secretId: vaultRootId,
     secretType: "fhe_keys",
+    userId,
     wrapWith: { type: "opaque", exportKey },
   });
+
+  if (SHOULD_PROMOTE_WEB3_AUTH) {
+    await seedVaultBinding(api, vaultKey, userId, vaultRootId);
+    const response = await api.post("/api/fhe/keys/register", {
+      data: Buffer.from(
+        encode({
+          secretId: vaultRootId,
+          publicKey: keys.publicKey,
+          serverKey: keys.serverKey,
+        })
+      ),
+      headers: { "Content-Type": "application/msgpack" },
+      timeout: 120_000,
+    });
+    if (!response.ok()) {
+      throw new Error(
+        `Seed FHE key registration failed: ${response.status()} ${await response.text()}`
+      );
+    }
+    const { keyId } = decode(await response.body()) as { keyId: string };
+    const finalized = await postWithRetries(
+      api,
+      "/api/trpc/identity.setFheStatus",
+      {
+        secretId: vaultRootId,
+        fheKeyId: keyId,
+        fheStatus: "complete",
+      }
+    );
+    if (!finalized.ok()) {
+      throw new Error(
+        `Seed FHE enrollment failed: ${finalized.status()} ${await finalized.text()}`
+      );
+    }
+    return { fheKeyId: keyId, vaultKey, vaultRootId };
+  }
+
+  const rootFilter = `id = '${escapeSqlString(vaultRootId)}'`;
   await runSql(
     dbUrl,
-    `UPDATE encrypted_secrets SET registered_fhe_key_id = '${escapeSqlString(keyId)}'
-     WHERE id = '${escapeSqlString(keyId)}';`
+    `UPDATE encrypted_secrets SET registered_fhe_key_id = fhe_registration_id WHERE ${rootFilter};`
   );
-  return vaultKey;
+  const fheKeyId = await runSql(
+    dbUrl,
+    `SELECT registered_fhe_key_id FROM encrypted_secrets WHERE ${rootFilter};`
+  );
+  return { fheKeyId, vaultKey, vaultRootId };
 }
 
 async function seedIncompleteVerificationState(dbUrl: string, userId: string) {
@@ -666,7 +670,12 @@ async function seedVerifiedWithProfileState(
   const nowEpochMs = Date.now();
   const proofSessionId = randomUUID();
   const verificationId = randomUUID();
-  const fheKeyId = `fhe_${randomUUID().replaceAll("-", "")}`;
+  const { fheKeyId, vaultKey, vaultRootId } = await seedFheKeySecret(
+    api,
+    dbUrl,
+    userId,
+    password
+  );
   const dedupKey = `dedup_${randomUUID().replaceAll("-", "")}`;
   const docHash = `doc_${randomUUID().replaceAll("-", "")}`;
   const nameCommitment = `name_${randomUUID().replaceAll("-", "")}`;
@@ -960,14 +969,17 @@ async function seedVerifiedWithProfileState(
   await runSql(dbUrl, proofArtifactsSql);
   await runSql(dbUrl, encryptedAttributesSql);
   await runSql(dbUrl, verificationChecksSql);
-  const vaultKey = await seedFheKeySecret(
-    api,
-    dbUrl,
+  await storeVaultSecret(api, {
+    envelopeFormat: "json",
+    plaintext: new TextEncoder().encode(
+      JSON.stringify(buildProfileSecretPayload(name))
+    ),
+    secretId: randomUUID(),
+    secretType: "profile",
     userId,
-    password,
-    fheKeyId
-  );
-  await seedProfileSecret(api, dbUrl, userId, vaultKey, name);
+    vaultRootId,
+    wrapWith: { type: "vault", vaultKey },
+  });
 }
 
 async function seedIdentityState(params: {
@@ -987,6 +999,19 @@ async function seedIdentityState(params: {
     throw new Error(
       `E2E seed user not found and could not be created for ${params.email}`
     );
+  }
+
+  const savedVaultId = await runSql(
+    params.dbUrl,
+    `SELECT id FROM encrypted_secrets WHERE user_id = '${escapeSqlString(userId)}' AND secret_type = 'fhe_keys';`
+  );
+  if (savedVaultId) {
+    const reset = await params.api.post("/api/trpc/secrets.resetVault");
+    if (!reset.ok()) {
+      throw new Error(
+        `Resetting the seeded vault failed: ${reset.status()} ${await reset.text()}`
+      );
+    }
   }
 
   await clearSeededIdentityState(params.dbUrl, userId);
@@ -1080,7 +1105,6 @@ export default async function globalSetup(config: GlobalSetupConfig) {
 
   console.log("[global-setup] Starting E2E global setup");
   console.log("[global-setup] E2E_DB_URL:", E2E_DB_URL);
-  console.log("[global-setup] DEFAULT_APP_DB_URL:", DEFAULT_APP_DB_URL);
   console.log("[global-setup] identitySeedVariant:", identitySeedVariant);
 
   mkdirSync(dirname(AUTH_STATE_PATH), { recursive: true });
@@ -1096,11 +1120,6 @@ export default async function globalSetup(config: GlobalSetupConfig) {
   await waitForServer(api);
   ensureE2EDatabaseInitialized();
   await resetBlockchainState(E2E_DB_URL);
-
-  if (DEFAULT_APP_DB_URL !== E2E_DB_URL) {
-    ensureDatabaseInitialized(DEFAULT_APP_DB_URL);
-    await resetBlockchainState(DEFAULT_APP_DB_URL);
-  }
 
   if (IS_OIDC_ONLY) {
     const signInResponse = await postWithRetries(
@@ -1164,23 +1183,10 @@ export default async function globalSetup(config: GlobalSetupConfig) {
     password,
     variant: identitySeedVariant,
   });
-  if (DEFAULT_APP_DB_URL !== E2E_DB_URL) {
-    await seedIdentityState({
-      api,
-      dbUrl: DEFAULT_APP_DB_URL,
-      email,
-      name,
-      password,
-      variant: identitySeedVariant,
-    });
-  }
 
   const storageState = await api.storageState();
   if (SHOULD_PROMOTE_WEB3_AUTH) {
     await promoteLatestSessionToPasskeyAuth(E2E_DB_URL, email);
-    if (DEFAULT_APP_DB_URL !== E2E_DB_URL) {
-      await promoteLatestSessionToPasskeyAuth(DEFAULT_APP_DB_URL, email);
-    }
     // The cached session cookie still carries the password login context.
     storageState.cookies = storageState.cookies.filter(
       (cookie) => !cookie.name.includes("session_data")

@@ -110,11 +110,13 @@ export function VaultRecovery({
   openedVault,
   offerRecoveryKey = false,
   passkeyInUse = false,
+  resetRequested = false,
 }: Readonly<{
   newPasskey?: PasskeyMaterial | undefined;
   openedVault?: VaultKey | null | undefined;
   offerRecoveryKey?: boolean;
   passkeyInUse?: boolean;
+  resetRequested?: boolean;
 }>) {
   const lostPasskey = newPasskey !== undefined;
   const assumeLost = lostPasskey && !passkeyInUse;
@@ -172,6 +174,10 @@ export function VaultRecovery({
           return;
         }
         setAccess(result);
+        if (resetRequested && result) {
+          setPhase({ name: "fresh_start" });
+          return;
+        }
         const needsConnecting =
           lostPasskey ||
           (result !== null &&
@@ -204,7 +210,7 @@ export function VaultRecovery({
     return () => {
       active = false;
     };
-  }, [assumeLost, connectNewPasskey, lostPasskey, openedVault]);
+  }, [assumeLost, connectNewPasskey, lostPasskey, openedVault, resetRequested]);
 
   const lostCandidates = (unlockedWith: string | null): AccessPasskey[] =>
     (access?.passkeys ?? []).filter(
@@ -324,8 +330,7 @@ export function VaultRecovery({
             <LockKeyhole />
             <AlertTitle>Your encrypted data can't be opened</AlertTitle>
             <AlertDescription>
-              Your account is back, but your encryption keys and verified
-              profile were locked with a sign-in method you no longer have.
+              Your encryption keys and verified profile are still locked.
               Zentity can't open them for you.
             </AlertDescription>
           </Alert>

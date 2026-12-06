@@ -349,6 +349,14 @@ describe("lost passkey recovery", () => {
     });
   });
 
+  it("shows reset confirmation when requested even if the vault still has a passkey", async () => {
+    render(<VaultRecovery resetRequested />);
+    expect(
+      await screen.findByRole("button", { name: START_OVER_LABEL })
+    ).toBeDefined();
+    expect(trpcMocks.resetVault).not.toHaveBeenCalled();
+  });
+
   describe("connecting the new passkey", () => {
     it("retires the only other passkey when no passkey was used", async () => {
       render(<VaultRecovery newPasskey={newPasskey} />);

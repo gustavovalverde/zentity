@@ -7,6 +7,7 @@ import type { VaultAccess } from "@/lib/privacy/secrets/vault-access";
 import { TRPCClientError } from "@trpc/client";
 import { FileKey, Fingerprint, KeyRound, Loader2 } from "lucide-react";
 import dynamic from "next/dynamic";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -34,6 +35,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import {
+  hasVaultUnlockMethod,
   VaultUnlockOptions,
   vaultUnlockMethods,
 } from "@/components/vault-unlock";
@@ -201,10 +203,10 @@ export function FheEnrollmentDialog({
   }, []);
 
   useEffect(() => {
-    if (inline && (hasPasskeys || hasPassword) && !pendingRecoveryKey) {
+    if (inline && (hasPasskeys || hasPassword) && !vaultAccess) {
       startBackgroundKeygen();
     }
-  }, [inline, hasPasskeys, hasPassword, pendingRecoveryKey]);
+  }, [inline, hasPasskeys, hasPassword, vaultAccess]);
 
   useEffect(() => {
     if (inline || open) {
@@ -215,16 +217,30 @@ export function FheEnrollmentDialog({
     }
   }, [inline, open]);
 
+  const savedUnlockMethods = useMemo(() => {
+    if (!vaultAccess) {
+      return null;
+    }
+    const methods = vaultUnlockMethods(vaultAccess);
+    return {
+      ...methods,
+      passkeyCredentialIds: prfSupported ? methods.passkeyCredentialIds : [],
+    };
+  }, [vaultAccess, prfSupported]);
+
   const availableMethods = useMemo(() => {
     const methods: EnrollmentMethod[] = [];
-    if (hasPasskeys && prfSupported !== false) {
+    const canUsePasskey = savedUnlockMethods
+      ? savedUnlockMethods.passkeyCredentialIds.length > 0
+      : hasPasskeys && prfSupported !== false;
+    if (canUsePasskey) {
       methods.push("passkey");
     }
-    if (hasPassword) {
+    if (savedUnlockMethods ? savedUnlockMethods.password : hasPassword) {
       methods.push("password");
     }
     return methods;
-  }, [hasPasskeys, hasPassword, prfSupported]);
+  }, [hasPasskeys, hasPassword, prfSupported, savedUnlockMethods]);
 
   const enrollPasskey = useCallback(
     async (userId: string) => {
@@ -240,9 +256,23 @@ export function FheEnrollmentDialog({
       }
 
       advanceStage("unlocking");
-      const salts = await vaultPasskeySalts();
+      const availableSalts = await vaultPasskeySalts();
+      const salts = savedUnlockMethods
+        ? Object.fromEntries(
+            Object.entries(availableSalts).filter(([id]) =>
+              savedUnlockMethods.passkeyCredentialIds.includes(id)
+            )
+          )
+        : availableSalts;
       const newSalt =
-        Object.keys(salts).length === 0 ? generatePrfSalt() : null;
+        !savedUnlockMethods && Object.keys(salts).length === 0
+          ? generatePrfSalt()
+          : null;
+      if (!(newSalt || Object.keys(salts).length)) {
+        throw new VaultEnrollmentConflictError(
+          "Your vault changed. Continue with the credential that opens it."
+        );
+      }
       const signInResult = await signInWithPasskey(
         newSalt
           ? { prfSalt: newSalt, requirePrf: true }
@@ -282,7 +312,7 @@ export function FheEnrollmentDialog({
       };
       return await enrollFheKeys({ credential, onStage: advanceStage });
     },
-    [hasPasskeys, prfSupported, advanceStage]
+    [hasPasskeys, prfSupported, savedUnlockMethods, advanceStage]
   );
 
   const enrollOpaque = useCallback(
@@ -441,6 +471,15 @@ export function FheEnrollmentDialog({
           return;
         }
 
+        if (
+          (method === "create-password" || method === "new-passkey") &&
+          (await trpc.credentialBindings.enrollmentStatus.query())
+        ) {
+          throw new VaultEnrollmentConflictError(
+            "Your vault changed. Continue with the credential that opens it."
+          );
+        }
+
         let vaultKey: VaultKey;
         if (method === "passkey") {
           vaultKey = await enrollPasskey(userId);
@@ -574,13 +613,18 @@ export function FheEnrollmentDialog({
 
   const isRunning = stage !== "idle" && stage !== "done";
   const stageLabel = STAGE_LABELS[stage];
-  // Passkey exists but PRF unsupported — offer password creation as fallback
   const needsPasswordFallback =
-    availableMethods.length === 0 && hasPasskeys && prfSupported === false;
-  // A wallet signs in but can't open the vault, so wallet-only accounts add
-  // a passkey or a recovery key here.
+    !vaultAccess &&
+    availableMethods.length === 0 &&
+    hasPasskeys &&
+    prfSupported === false;
   const needsVaultCredential =
-    availableMethods.length === 0 && !needsPasswordFallback;
+    !vaultAccess && availableMethods.length === 0 && !needsPasswordFallback;
+  const noSavedUnlockMethod =
+    savedUnlockMethods && !hasVaultUnlockMethod(savedUnlockMethods);
+  const checkingPasskeyForVault =
+    prfSupported === null &&
+    vaultAccess?.passkeys.some((passkey) => passkey.connected);
 
   let title = isRunning
     ? "Setting up encryption keys..."
@@ -588,6 +632,10 @@ export function FheEnrollmentDialog({
   let description = isRunning
     ? stageLabel
     : "Before verification, we need to generate your personal encryption keys. This is a one-time setup that can take up to a minute depending on your device.";
+  if (vaultAccess && !isRunning) {
+    title = "Resume encryption key setup";
+    description = "Open your encrypted data to finish setup.";
+  }
   if (creatingRecoveryKey && !isRunning) {
     title = "Save your recovery key";
     description =
@@ -650,11 +698,25 @@ export function FheEnrollmentDialog({
         save={saveRecoveryKey}
       />
     );
-  } else if (vaultAccess?.recoveryKey) {
+  } else if (noSavedUnlockMethod) {
+    recoveryBody = checkingPasskeyForVault ? (
+      <Spinner size="lg" />
+    ) : (
+      <div className="space-y-3">
+        <p className="text-muted-foreground text-sm">
+          None of your saved credentials can open this vault on this device. Try
+          another device or reset your encrypted data.
+        </p>
+        <Button asChild variant="outline">
+          <Link href="/recovery/vault?intent=reset">Reset encrypted data</Link>
+        </Button>
+      </div>
+    );
+  } else if (savedUnlockMethods?.recoveryKey) {
     recoveryBody = (
       <VaultUnlockOptions
         disabled={isRunning}
-        methods={vaultUnlockMethods(vaultAccess)}
+        methods={savedUnlockMethods}
         onUnlocked={async (vaultKey, unlock) => {
           try {
             await resumeFheEnrollment(vaultKey, advanceStage);

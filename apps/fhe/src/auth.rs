@@ -16,12 +16,14 @@ pub async fn internal_auth(
     req: Request<Body>,
     next: Next,
 ) -> Response {
-    if let Some(expected) = token.as_ref().filter(|value| !value.is_empty()) {
+    if let Some(expected) = token.as_ref() {
         let provided = req
             .headers()
             .get("x-zentity-internal-token")
             .map(|value| value.as_bytes());
-        if !provided.is_some_and(|provided| constant_time_eq(provided, expected.as_bytes())) {
+        if expected.is_empty()
+            || !provided.is_some_and(|provided| constant_time_eq(provided, expected.as_bytes()))
+        {
             tracing::warn!("Unauthorized request to {}", req.uri().path());
             return (
                 StatusCode::UNAUTHORIZED,

@@ -159,7 +159,9 @@ Hardhat node on port `8545` from the contracts repository
 `web3-hardhat` project (`E2E_RUN_WEB3=true`) uses. The Hardhat FHEVM plugin requires port
 `8545` for its `localhost` network. `hardhat-workflow.spec.ts` signs and sends
 transactions through an injected Hardhat test wallet, so it needs no browser
-extension.
+extension. Start the [FHE service](../fhe/README.md#run-locally) before running
+`web3-hardhat`. The fixture registers a vault through the running web app, which
+uses `FHE_SERVICE_URL` and the shared `INTERNAL_SERVICE_TOKEN`.
 
 `metamask-hardhat.spec.ts` in the same project connects, signs, and sends a
 transaction through the real MetaMask extension against that node, and

@@ -324,3 +324,47 @@ async fn wrong_header_name_rejected() {
     // This test documents the expected behavior.
     assert_ne!(response.status(), StatusCode::UNAUTHORIZED);
 }
+
+fn assert_service_refuses_without_token(flags: &[(&str, &str)]) {
+    use std::{
+        process::Command,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    let dir = tempfile::tempdir().expect("test data directory");
+    let mut service = Command::new(env!("CARGO_BIN_EXE_fhe-service"))
+        .env_clear()
+        .env("HOST", "127.0.0.1")
+        .env("PORT", "0")
+        .env("FHE_KEYS_DIR", dir.path())
+        .envs(flags.iter().copied())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("start service");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if let Some(status) = service.try_wait().expect("check service") {
+            assert_eq!(status.code(), Some(1));
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    service.kill().expect("stop unconfigured service");
+    service.wait().expect("wait for service exit");
+    panic!("service ran without its internal token");
+}
+
+#[test]
+fn service_requires_a_token_by_default() {
+    assert_service_refuses_without_token(&[]);
+}
+
+#[test]
+fn production_refuses_to_start_with_the_local_opt_out() {
+    assert_service_refuses_without_token(&[
+        ("APP_ENV", "production"),
+        ("FHE_ALLOW_UNAUTHENTICATED_LOCAL", "true"),
+    ]);
+}

@@ -119,6 +119,36 @@ test.describe("Web3 workflow (Hardhat + mock relayer)", () => {
     "Web3 tests skipped. Set E2E_RUN_WEB3=true to run. See file header for instructions."
   );
 
+  test("registers the seeded vault under its reserved FHE key ID", async ({
+    request,
+  }) => {
+    const response = await request.get("/api/trpc/secrets.getSecretBundle", {
+      params: { input: JSON.stringify({ secretType: "fhe_keys" }) },
+    });
+    await expect(response).toBeOK();
+    const { result } = (await response.json()) as {
+      result: {
+        data: {
+          secret: {
+            fheRegistrationId: string | null;
+            registeredFheKeyId: string | null;
+          };
+        };
+      };
+    };
+    const { fheRegistrationId, registeredFheKeyId } = result.data.secret;
+    expect(fheRegistrationId).toBeTruthy();
+    expect(registeredFheKeyId).toBe(fheRegistrationId);
+
+    const status = await request.get(
+      "/api/trpc/credentialBindings.enrollmentStatus"
+    );
+    await expect(status).toBeOK();
+    expect(await status.json()).toMatchObject({
+      result: { data: { keyId: fheRegistrationId, hasBinding: true } },
+    });
+  });
+
   test("attest, decrypt after reload, grant compliance, mint, and transfer", async ({
     page,
   }) => {

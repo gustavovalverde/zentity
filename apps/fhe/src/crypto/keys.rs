@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tfhe::named::Named;
 use tfhe::{set_server_key, CompressedPublicKey, CompressedServerKey, ServerKey, Unversionize};
 use tracing::{info, warn};
@@ -27,7 +27,15 @@ const KEYSTORE_FILE_NAME: &str = "keystore.redb";
 const PUBLIC_KEYS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("public_keys");
 const SERVER_KEYS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("server_keys");
 // Delayed retries must not recreate keys after their vault was deleted.
-const RETIRED_KEYS_TABLE: TableDefinition<&str, ()> = TableDefinition::new("retired_keys");
+const RETIRED_KEYS_TABLE: TableDefinition<&str, u64> = TableDefinition::new("retired_keys");
+const RETIREMENT_WINDOW_SECS: u64 = 24 * 60 * 60;
+
+fn unix_time_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
 
 enum KeyWrite {
     Stored,
@@ -179,12 +187,13 @@ impl KeyStore {
         server_bytes: &[u8],
     ) -> Result<KeyWrite, redb::Error> {
         let write_txn = self.db.begin_write()?;
-        if write_txn
-            .open_table(RETIRED_KEYS_TABLE)?
-            .get(key_id)?
-            .is_some()
         {
-            return Ok(KeyWrite::Retired);
+            let mut retired = write_txn.open_table(RETIRED_KEYS_TABLE)?;
+            let cutoff = unix_time_secs().saturating_sub(RETIREMENT_WINDOW_SECS);
+            retired.retain(|_, retired_at| retired_at >= cutoff)?;
+            if retired.get(key_id)?.is_some() {
+                return Ok(KeyWrite::Retired);
+            }
         }
         if write_txn
             .open_table(PUBLIC_KEYS_TABLE)?
@@ -208,9 +217,15 @@ impl KeyStore {
         let write_txn = self.db.begin_write()?;
         write_txn.open_table(PUBLIC_KEYS_TABLE)?.remove(key_id)?;
         write_txn.open_table(SERVER_KEYS_TABLE)?.remove(key_id)?;
-        write_txn
-            .open_table(RETIRED_KEYS_TABLE)?
-            .insert(key_id, ())?;
+        {
+            let mut retired = write_txn.open_table(RETIRED_KEYS_TABLE)?;
+            let now = unix_time_secs();
+            let cutoff = now.saturating_sub(RETIREMENT_WINDOW_SECS);
+            retired.retain(|_, retired_at| retired_at >= cutoff)?;
+            if retired.get(key_id)?.is_none() {
+                retired.insert(key_id, now)?;
+            }
+        }
         write_txn.commit()?;
         Ok(())
     }
@@ -369,6 +384,7 @@ pub fn get_public_key_for_encryption(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use redb::ReadableTableMetadata;
     use tfhe::{ClientKey, ConfigBuilder};
 
     #[test]
@@ -422,6 +438,50 @@ mod tests {
             ));
             assert!(store.get_public_key(&id.to_string()).is_none());
         }
+    }
+
+    #[test]
+    fn prunes_expired_retirements_and_keeps_recent_ones() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = KeyStore::new_for_tests(dir.path().to_path_buf());
+        let expired = Uuid::new_v4();
+        let recent = Uuid::new_v4();
+        store.retire_key(expired).expect("retire");
+        store.retire_key(recent).expect("retire");
+        let original_retirement = unix_time_secs() - 3_600;
+        let table: TableDefinition<&str, u64> = TableDefinition::new("retired_keys");
+        let write_txn = store.db.begin_write().expect("write transaction");
+        {
+            let mut rows = write_txn.open_table(table).expect("retirement timestamps");
+            rows.insert(expired.to_string().as_str(), 0)
+                .expect("age retirement");
+            rows.insert(recent.to_string().as_str(), original_retirement)
+                .expect("age recent retirement");
+        }
+        write_txn.commit().expect("commit");
+
+        store.retire_key(recent).expect("retry retirement");
+        let read_txn = store.db.begin_read().expect("read transaction");
+        let rows = read_txn.open_table(table).expect("retirement timestamps");
+        assert!(rows.get(expired.to_string().as_str()).unwrap().is_none());
+        assert_eq!(rows.len().unwrap(), 1);
+        assert_eq!(
+            rows.get(recent.to_string().as_str())
+                .unwrap()
+                .unwrap()
+                .value(),
+            original_retirement
+        );
+
+        let client_key = ClientKey::generate(ConfigBuilder::default().build());
+        let fresh = Uuid::new_v4();
+        store
+            .register_key(
+                fresh,
+                CompressedPublicKey::new(&client_key),
+                CompressedServerKey::new(&client_key),
+            )
+            .expect("register a fresh vault");
     }
 
     #[test]

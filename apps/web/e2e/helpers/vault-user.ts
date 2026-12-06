@@ -36,7 +36,7 @@ async function markEmailVerified(email: string) {
   }
 }
 
-async function storeVaultSecret(
+export async function storeVaultSecret(
   api: APIRequestContext,
   params: Parameters<typeof createE2EVaultSecret>[0] & {
     publicKeyFingerprint?: string;

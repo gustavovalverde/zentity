@@ -137,25 +137,18 @@ Most integrations need only proof scopes.
 
 ## TL;DR run and test
 
+Generate the local environment, then pass it to Compose from the repository root.
+Compose shares the generated internal service token across the web, FHE, and OCR
+services. The database URL below points to the mounted SQLite file inside the
+web container. Compose applies the schema on startup.
+
 ```bash
-# Set required secrets (do this once)
-cp .env.example .env
-# Generate a strong auth secret (required for production-mode containers)
-openssl rand -base64 32
-# Paste it into .env as BETTER_AUTH_SECRET
-
-# Generate OPAQUE server setup (required for password auth)
-npx @serenity-kit/opaque@latest create-server-setup
-# Paste it into .env as OPAQUE_SERVER_SETUP
-# Optional (recommended for production): pin the OPAQUE public key for MITM protection
-# npx @serenity-kit/opaque@latest get-server-public-key "<OPAQUE_SERVER_SETUP>"
-# Paste it into .env as NEXT_PUBLIC_OPAQUE_SERVER_PUBLIC_KEY
-
-# Local Compose applies the SQLite schema on startup.
-# Set ZENTITY_DB_PUSH_ON_START=false if you want to manage db:push manually.
-
-docker compose up --build
+pnpm --dir apps/web setup
+TURSO_DATABASE_URL=file:/var/lib/zentity/web/dev.db \
+  docker compose --env-file apps/web/.env up --build
 ```
+
+Set `ZENTITY_DB_PUSH_ON_START=false` if you manage the schema separately.
 
 <details>
 <summary>Building individual services with Docker</summary>

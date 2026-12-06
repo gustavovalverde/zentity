@@ -7,7 +7,7 @@ Zentity's FHE key lifecycle implements credential-gated key custody: the server 
 
 A wallet signs the user in. Before first FHE enrollment, a wallet-only account adds a PRF-capable passkey or a recovery key to open the vault.
 
-This release requires a database and vault storage reset in development and production. Production contains test accounts. Reset the production test database and vault blob storage before deploying, then apply the current database schema. Set up fresh accounts and complete verification again. Wallet-wrapped vaults and identity bindings derived from individual credentials are retired.
+This release requires a storage reset in development and production. Production contains test accounts. Before deploying, reset the database, vault blob storage, and FHE service ReDB key store, then apply the current database schema. Set up fresh accounts and complete verification again. Wallet-wrapped vaults and identity bindings derived from individual credentials are retired.
 
 For local development, stop the web server and move `apps/web/.data/dev.db`, its accompanying `-wal` and `-shm` files, and the configured vault blob directory aside. Run `pnpm db:push:dev` from `apps/web` to initialize the new database.
 

@@ -53,13 +53,15 @@ impl Settings {
             || matches!(app_env.as_str(), "production")
             || matches!(rust_env.as_str(), "production");
 
-        let internal_token_required =
-            is_production || is_truthy(&env_lower("INTERNAL_SERVICE_TOKEN_REQUIRED"));
-
         let port = env_trim("PORT").parse::<u16>().unwrap_or(DEFAULT_PORT);
         let host = env_trim("HOST")
             .parse::<IpAddr>()
             .unwrap_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+        let allow_unauthenticated_local =
+            is_truthy(&env_lower("FHE_ALLOW_UNAUTHENTICATED_LOCAL")) && host.is_loopback();
+        let internal_token_required = is_production
+            || is_truthy(&env_lower("INTERNAL_SERVICE_TOKEN_REQUIRED"))
+            || !allow_unauthenticated_local;
         let body_limit_mb = env_trim("FHE_BODY_LIMIT_MB")
             .parse::<usize>()
             .unwrap_or(DEFAULT_BODY_LIMIT_MB);
@@ -111,8 +113,8 @@ impl Settings {
 
     pub fn validate(&self) -> Result<(), String> {
         if self.internal_token_required && self.internal_token.is_none() {
-            return Err("INTERNAL_SERVICE_TOKEN is required in production. \
-Set INTERNAL_SERVICE_TOKEN or INTERNAL_SERVICE_TOKEN_REQUIRED=0."
+            return Err("INTERNAL_SERVICE_TOKEN is required. \
+For local development only, set HOST to a loopback address and FHE_ALLOW_UNAUTHENTICATED_LOCAL=true."
                 .to_string());
         }
         Ok(())
