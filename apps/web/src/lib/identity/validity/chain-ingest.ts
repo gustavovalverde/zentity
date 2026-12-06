@@ -7,9 +7,7 @@ import {
   eq,
   exists,
   gt,
-  isNotNull,
   ne,
-  or,
   sql,
   TransactionRollbackError,
 } from "drizzle-orm";
@@ -25,12 +23,11 @@ import {
 } from "@/lib/blockchain/networks";
 import { db } from "@/lib/db/connection";
 import {
+  bindAttestationReceipt,
   getRegistryIssuance,
+  getRegistryIssuanceBySubmission,
   getRegistryIssuanceByTransaction,
-  hasAuditedOperatorAssertion,
   holdRegistryIssuance,
-  reconcileRegistryIssuance,
-  resolveIssuanceVerificationId,
 } from "@/lib/db/queries/attestation";
 import { retireHumanityCredentials } from "@/lib/db/queries/humanity";
 import {
@@ -120,7 +117,7 @@ export async function ingestChainValidityEvents(args: {
     network.contracts.identityRegistry.toLowerCase() as `0x${string}`;
   const registryKey = `${network.chainId}:${registry}`;
   const cursorKey = `${network.id}:${registryKey}`;
-  const replayed = await replayReconciledRevocations(network.id);
+  const replayed = await replayReconciledRevocations(network.id, client);
 
   const currentBlock = Number(await client.getBlockNumber());
   const cursor = await getIdentityValiditySourceCursor("chain", cursorKey);
@@ -241,12 +238,16 @@ export async function ingestChainValidityEvents(args: {
           ...scope,
           commitment: call.commitment,
           chainAttestationId,
-        }));
+        })) ??
+        (await getRegistryIssuanceBySubmission(scope, tx));
       if (
         !attestation ||
         (attestation.permitDeadline !== null &&
           attestation.permitDeadline !== call.deadline)
       ) {
+        if (attestation?.txHash && attestation.txHash !== transactionHash) {
+          await holdRegistryIssuance(attestation.id, "receipt_unmatched");
+        }
         skippedUnknownAttestation += 1;
         continue;
       }
@@ -257,6 +258,7 @@ export async function ingestChainValidityEvents(args: {
         blockNumber: receipt.blockNumber ?? null,
         txHash: transactionHash,
         consent: call.consent,
+        transaction: tx,
       });
       if (result.status === "unmatched") {
         skippedUnknownAttestation += 1;
@@ -310,15 +312,18 @@ export async function ingestChainValidityEvents(args: {
       chainAttestationId: issuance?.chainAttestationId ?? null,
       commitment: issuance?.commitment ?? null,
     };
-    const resolution = await reconcileRegistryIssuance(revocation, issuance);
-    if (resolution.status === "unknown") {
+    if (!issuance) {
       skippedUnknownSubject += 1;
       continue;
     }
-    const outcome =
-      resolution.status === "matched" && issuance
-        ? await applyRegistryRevocation({ ...revocation, ...issuance })
-        : "held";
+    const outcome = await applyRegistryRevocation(
+      { ...revocation, ...issuance },
+      client
+    );
+    if (outcome === "unknown") {
+      skippedUnknownSubject += 1;
+      continue;
+    }
     if (outcome === "held") {
       const queued = await db
         .insert(heldChainRevocations)
@@ -384,39 +389,95 @@ type ChainRevocation = typeof heldChainRevocations.$inferSelect & {
   commitment: string;
 };
 
+async function readSavedIssuanceReceipt(
+  client: ReturnType<typeof createNetworkPublicClient>,
+  revocation: ChainRevocation,
+  txHash: string,
+  permitDeadline: number | null
+) {
+  const registry = revocation.registryAddress as `0x${string}`;
+  const status = await readAttestationReceipt(
+    client,
+    registry,
+    txHash,
+    revocation.walletAddress
+  );
+  if (!status.confirmed || status.attestationId === undefined) {
+    return null;
+  }
+  const transaction = await client.getTransaction({
+    hash: txHash as `0x${string}`,
+  });
+  const call = decodeAttestationCall(
+    transaction,
+    registry,
+    revocation.walletAddress
+  );
+  if (
+    !call ||
+    call.commitment !== revocation.commitment ||
+    (permitDeadline !== null && call.deadline !== permitDeadline)
+  ) {
+    return null;
+  }
+  return {
+    txHash,
+    commitment: call.commitment,
+    chainAttestationId: String(status.attestationId),
+    blockNumber: status.blockNumber ?? null,
+    transaction,
+  };
+}
+
 async function applyRegistryRevocation(
-  revocation: ChainRevocation
+  revocation: ChainRevocation,
+  client: ReturnType<typeof createNetworkPublicClient>
 ): Promise<
-  "transition" | "already_revoked" | "historical" | "duplicate" | "held"
+  | "transition"
+  | "already_revoked"
+  | "historical"
+  | "duplicate"
+  | "held"
+  | "unknown"
 > {
+  const candidate = await getRegistryIssuance(revocation);
+  const receipt =
+    candidate?.txHash && !candidate.chainAttestationId
+      ? await readSavedIssuanceReceipt(
+          client,
+          revocation,
+          candidate.txHash,
+          candidate.permitDeadline
+        )
+      : null;
   try {
     return await db.transaction(async (tx) => {
-      const attestation = await getRegistryIssuance(revocation, tx);
-      if (
-        !(
-          attestation &&
-          attestation.chainAttestationId &&
-          (attestation.txHash ||
-            (await hasAuditedOperatorAssertion(attestation, tx)))
-        )
-      ) {
-        return "held";
+      let attestation = await getRegistryIssuance(revocation, tx);
+      if (!attestation?.issuedVerificationId) {
+        return "unknown";
+      }
+      if (!attestation.chainAttestationId) {
+        const pinned =
+          receipt &&
+          receipt.chainAttestationId === revocation.chainAttestationId &&
+          attestation.id === candidate?.id &&
+          attestation.txHash === receipt.txHash
+            ? await bindAttestationReceipt(attestation, receipt, {}, tx)
+            : null;
+        if (!pinned) {
+          await holdRegistryIssuance(attestation.id, "receipt_unmatched", tx);
+          return "held";
+        }
+        attestation = pinned;
       }
       const snapshot = await getIdentityValiditySnapshot(
         attestation.userId,
         tx
       );
 
-      const verificationId = await resolveIssuanceVerificationId(
-        attestation,
-        tx
-      );
+      const verificationId = attestation.issuedVerificationId;
       if (!verificationId) {
-        if (attestation.status === "revoked") {
-          return "duplicate";
-        }
-        await holdRegistryIssuance(attestation.id, "legacy_ambiguous", tx);
-        return "held";
+        return "unknown";
       }
 
       const alreadyRevoked = !snapshot || snapshot.validityStatus === "revoked";
@@ -428,7 +489,6 @@ async function applyRegistryRevocation(
         .set({
           status: "revoked",
           revokedAt: revocation.occurredAt,
-          issuedVerificationId: verificationId,
           reconciliationReason: null,
           updatedAt: revocation.occurredAt,
         })
@@ -528,7 +588,10 @@ export function listHeldChainRevocations(afterId?: string) {
     .all();
 }
 
-async function replayReconciledRevocations(networkId: string): Promise<number> {
+async function replayReconciledRevocations(
+  networkId: string,
+  client: ReturnType<typeof createNetworkPublicClient>
+): Promise<number> {
   const resolved = db
     .select({ id: blockchainAttestations.id })
     .from(blockchainAttestations)
@@ -548,10 +611,6 @@ async function replayReconciledRevocations(networkId: string): Promise<number> {
         eq(
           blockchainAttestations.chainAttestationId,
           heldChainRevocations.chainAttestationId
-        ),
-        or(
-          isNotNull(blockchainAttestations.issuedVerificationId),
-          sql`${blockchainAttestations.reconciliationReason} is not 'legacy_ambiguous'`
         )
       )
     );
@@ -569,9 +628,8 @@ async function replayReconciledRevocations(networkId: string): Promise<number> {
       continue;
     }
     const observed = { ...revocation, chainAttestationId, commitment };
-    const attestation = await getRegistryIssuance(observed);
-    if (attestation?.chainAttestationId === chainAttestationId) {
-      const outcome = await applyRegistryRevocation(observed);
+    if (await getRegistryIssuance(observed)) {
+      const outcome = await applyRegistryRevocation(observed, client);
       if (outcome === "transition") {
         transitions += 1;
       }

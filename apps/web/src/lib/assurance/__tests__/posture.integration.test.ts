@@ -3,7 +3,6 @@ import type { Session } from "@/lib/auth/auth-config";
 
 import crypto from "node:crypto";
 
-import { eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it } from "vitest";
 
 import {
@@ -15,7 +14,6 @@ import {
 import { createAuthenticationContext } from "@/lib/auth/auth-context";
 import { POLICY_VERSION } from "@/lib/blockchain/attestation/policy";
 import { db } from "@/lib/db/connection";
-import { createBlockchainAttestation } from "@/lib/db/queries/attestation";
 import {
   createVerification,
   reconcileIdentityBundle,
@@ -315,16 +313,18 @@ describe("assurance data layer", () => {
     const userId = await createTestUser();
     await createBundleWithKeys(userId);
 
-    const attestation = await createBlockchainAttestation({
-      userId,
-      walletAddress: "0x1234567890abcdef1234567890abcdef12345678",
-      networkId: "sepolia",
-      chainId: 11_155_111,
-    });
     await db
-      .update(blockchainAttestations)
-      .set({ status: "confirmed", blockNumber: 12_345 })
-      .where(eq(blockchainAttestations.id, attestation.id))
+      .insert(blockchainAttestations)
+      .values({
+        userId,
+        walletAddress: "0x1234567890abcdef1234567890abcdef12345678",
+        networkId: "sepolia",
+        chainId: 11_155_111,
+        status: "confirmed",
+        chainAttestationId: "1",
+        txHash: `0x${"a".repeat(64)}`,
+        blockNumber: 12_345,
+      })
       .run();
 
     const assurance = await getAccountAssurance(userId);

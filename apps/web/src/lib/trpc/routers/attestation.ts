@@ -49,13 +49,10 @@ import {
   getBlockchainAttestationById,
   getBlockchainAttestationByUserAndNetwork,
   getCurrentBlockchainAttestations,
-  getOperatorConfirmedReceipt,
   getRegistryIssuance,
   getSubmittedBlockchainAttestation,
-  hasAuditedOperatorAssertion,
   hasPendingWalletRevocation,
   holdRegistryIssuance,
-  holdUnmatchedAttestationReceipt,
   listSubmittedBlockchainAttestations,
   recordAttestationIssuance,
   updateBlockchainAttestationFailed,
@@ -121,25 +118,12 @@ async function confirmActiveReceipt(
   if (!receipt.confirmed) {
     return "unmatched";
   }
-  // An operator resolution can supply the commitment for old calldata.
-  // The canonical receipt still has to identify the same issuance.
-  const resolution = await getOperatorConfirmedReceipt(
-    attestation.id,
-    attestation.txHash
-  );
-  const validation =
-    resolution ??
-    (await provider.validateAttestationTransaction({
-      txHash: attestation.txHash,
-      userAddress: attestation.walletAddress,
-    }));
-  if ("verdict" in validation) {
-    if (validation.verdict === "pending_lookup") {
-      return "pending_lookup";
-    }
-    if (validation.verdict === "invalid") {
-      return "invalid";
-    }
+  const validation = await provider.validateAttestationTransaction({
+    txHash: attestation.txHash,
+    userAddress: attestation.walletAddress,
+  });
+  if (validation.verdict !== "valid") {
+    return validation.verdict;
   }
   const chain =
     active ?? (await provider.getAttestationStatus(attestation.walletAddress));
@@ -156,11 +140,8 @@ async function confirmActiveReceipt(
   if (
     !validation.commitment ||
     validation.commitment !== chain.proofSetHash ||
-    (resolution
-      ? resolution.chainAttestationId !== chainAttestationId
-      : "deadline" in validation &&
-        attestation.permitDeadline !== null &&
-        validation.deadline !== attestation.permitDeadline)
+    (attestation.permitDeadline !== null &&
+      validation.deadline !== attestation.permitDeadline)
   ) {
     return "unmatched";
   }
@@ -170,7 +151,8 @@ async function confirmActiveReceipt(
     chainAttestationId,
     blockNumber: receipt.blockNumber ?? null,
     txHash: attestation.txHash,
-    consent: "consent" in validation ? validation.consent : null,
+    consent: validation.consent,
+    transaction: validation.transaction,
   });
   return result.status;
 }
@@ -216,7 +198,7 @@ async function refreshSubmittedAttestation(attestation: BlockchainAttestation) {
         receipt
       );
       if (confirmed === "invalid") {
-        await holdUnmatchedAttestationReceipt(attestation.id, txHash);
+        await holdRegistryIssuance(attestation.id, "receipt_unmatched");
         return currentState();
       }
       if (confirmed === "held") {
@@ -433,21 +415,20 @@ export const attestationRouter = router({
           });
         }
         const txHash = issuance.txHash ?? undefined;
-        const confirmed = txHash
-          ? (await confirmActiveReceipt(
+        const confirmed =
+          issuance.status === "confirmed" &&
+          !issuance.reconciliationReason &&
+          issuance.chainAttestationId === activeAttestationId;
+        if (
+          !confirmed &&
+          (!txHash ||
+            (await confirmActiveReceipt(
               { ...issuance, txHash },
               provider,
               await provider.checkTransaction(txHash, issuance.walletAddress),
               chainStatus
-            )) === "confirmed"
-          : issuance.status === "confirmed" &&
-            !issuance.reconciliationReason &&
-            issuance.chainAttestationId === activeAttestationId &&
-            (await hasAuditedOperatorAssertion(issuance));
-        if (!confirmed) {
-          if (!txHash) {
-            await holdRegistryIssuance(issuance.id, "legacy_unmatched");
-          }
+            )) !== "confirmed")
+        ) {
           throw new TRPCError({
             code: "CONFLICT",
             message: "This wallet's attestation cannot be confirmed.",
@@ -624,12 +605,17 @@ export const attestationRouter = router({
       };
       if (
         issuance.txHash === input.txHash &&
-        (issuance.status === "submitted" || issuance.status === "confirmed")
+        (issuance.status === "confirmed" ||
+          (issuance.status === "submitted" &&
+            issuance.transactionNonce !== null))
       ) {
         return submission;
       }
       if (
-        issuance.status !== "pending" ||
+        (issuance.status !== "pending" &&
+          !(
+            issuance.status === "submitted" && issuance.txHash === input.txHash
+          )) ||
         (issuance.txHash && issuance.txHash !== input.txHash) ||
         !matchesIssuingRegistry(issuance, getNetworkById(input.networkId))
       ) {
@@ -676,7 +662,8 @@ export const attestationRouter = router({
           !(await updateBlockchainAttestationSubmitted(
             issuance.id,
             input.txHash,
-            tx
+            tx,
+            validation.verdict === "valid" ? validation.transaction : undefined
           ))
         ) {
           throw new TRPCError({

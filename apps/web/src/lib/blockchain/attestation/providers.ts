@@ -169,7 +169,10 @@ export function decodeAttestationCall(
 }
 
 export type AttestationTransactionValidation =
-  | ({ verdict: "valid" } & AttestationCall)
+  | ({
+      verdict: "valid";
+      transaction: { from: string; nonce: number };
+    } & AttestationCall)
   | { verdict: "invalid" }
   | { verdict: "pending_lookup" };
 
@@ -494,7 +497,13 @@ export class AttestationProvider implements IAttestationProvider {
           contractAddress,
           params.userAddress
         );
-        return call ? { verdict: "valid", ...call } : { verdict: "invalid" };
+        return call
+          ? {
+              verdict: "valid",
+              transaction: { from: tx.from.toLowerCase(), nonce: tx.nonce },
+              ...call,
+            }
+          : { verdict: "invalid" };
       } catch (error) {
         if (
           isTransactionNotFoundError(error) &&

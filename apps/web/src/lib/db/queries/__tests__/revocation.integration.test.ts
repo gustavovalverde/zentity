@@ -21,6 +21,7 @@ import { db } from "@/lib/db/connection";
 import { attachHumanityCredential } from "@/lib/db/queries/humanity";
 import {
   createVerification,
+  getIdentityBundleByUserId,
   getLatestVerification,
   isNullifierUsedByOtherUser,
   reconcileIdentityBundle,
@@ -249,6 +250,7 @@ describe("identity revocation cascade", () => {
 
   it("processes blockchain revocation through the delivery worker", async () => {
     await seedVerifiedIdentity(userId);
+    const bundle = await getIdentityBundleByUserId(userId);
     const attestationId = crypto.randomUUID();
     await db
       .insert(blockchainAttestations)
@@ -256,6 +258,9 @@ describe("identity revocation cascade", () => {
         id: attestationId,
         userId,
         status: "confirmed",
+        issuedVerificationId: bundle?.effectiveVerificationId,
+        txHash: `0x${"a".repeat(64)}`,
+        chainAttestationId: "1",
         chainId: 1,
         walletAddress: "0xtest",
         networkId: "hardhat",

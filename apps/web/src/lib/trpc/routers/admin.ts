@@ -8,10 +8,7 @@ import {
   cleanupExpiredKeys,
   rotateSigningKey,
 } from "@/lib/auth/oidc/jwt-signer";
-import {
-  listRegistryReconciliationHolds,
-  resolveAttestationReconciliation,
-} from "@/lib/db/queries/attestation";
+import { listRegistryReconciliationHolds } from "@/lib/db/queries/attestation";
 import { listIdentityValiditySourceCursors } from "@/lib/db/queries/identity-validity";
 import {
   ingestChainValidityEvents,
@@ -19,6 +16,7 @@ import {
 } from "@/lib/identity/validity/chain-ingest";
 import { deliverPendingValidityDeliveries } from "@/lib/identity/validity/delivery";
 import { markDueIdentitiesStale } from "@/lib/identity/validity/freshness";
+import { resolveAttestationReconciliation } from "@/lib/identity/validity/transition";
 
 import { adminProcedure, router } from "../server";
 
@@ -42,7 +40,6 @@ const reconciliationEvidence = {
   issuanceId: z.string().min(1),
   verificationId: z.string().min(1),
   evidenceReference: z.string().trim().min(1).max(200),
-  allowOperatorAssertion: z.boolean().optional(),
 };
 
 export const adminRouter = router({
@@ -80,19 +77,12 @@ export const adminRouter = router({
 
   resolveAttestationReconciliation: adminProcedure
     .input(
-      z.discriminatedUnion("kind", [
-        z.object({
-          ...reconciliationEvidence,
-          kind: z.literal("verification_binding"),
-          registryEntry: registryEntrySchema.optional(),
-        }),
-        z.object({
-          ...reconciliationEvidence,
-          kind: z.literal("receipt"),
-          registryEntry: registryEntrySchema,
-          txHash: hashSchema,
-        }),
-      ])
+      z.object({
+        ...reconciliationEvidence,
+        kind: z.literal("receipt"),
+        registryEntry: registryEntrySchema,
+        txHash: hashSchema,
+      })
     )
     .mutation(async ({ ctx, input }) => {
       const result = await resolveAttestationReconciliation({
@@ -108,7 +98,7 @@ export const adminRouter = router({
       if (result.result === "verification_not_found") {
         throw new TRPCError({
           code: "BAD_REQUEST",
-          message: "The verification must belong to the issuance's account.",
+          message: "The verification must match the issuance.",
         });
       }
       if (result.result === "registry_unavailable") {
@@ -121,7 +111,7 @@ export const adminRouter = router({
         throw new TRPCError({
           code: "PRECONDITION_FAILED",
           message:
-            "Provide evidence from the saved transaction. For an issuance without a saved hash, explicitly allow a verified operator assertion.",
+            "Provide the mined transaction and its registry attestation evidence.",
         });
       }
       if (result.result === "conflict") {
@@ -132,7 +122,6 @@ export const adminRouter = router({
       }
       return {
         status: result.status,
-        notApplicableDeliveries: result.notApplicableDeliveries,
       };
     }),
 

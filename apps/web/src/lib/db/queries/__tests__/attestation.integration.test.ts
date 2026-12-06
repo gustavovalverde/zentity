@@ -4,7 +4,6 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { computeProofSetHash } from "@/lib/blockchain/attestation/proof-set-hash";
 import { db } from "@/lib/db/connection";
 import {
-  createBlockchainAttestation,
   deleteBlockchainAttestationsByUserId,
   getAttestationEvidenceByUserAndVerification,
   getBlockchainAttestationByUserAndNetwork,
@@ -27,6 +26,19 @@ import { createTestUser, resetDatabase } from "@/test-utils/db-test-utils";
 const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const BACKDATED = "2000-01-01T00:00:00.000Z";
 
+function insertPendingPermit(userId: string, walletAddress: string) {
+  return db
+    .insert(blockchainAttestations)
+    .values({
+      userId,
+      walletAddress,
+      networkId: "sepolia",
+      chainId: 11_155_111,
+    })
+    .returning()
+    .get();
+}
+
 describe("attestation queries", () => {
   beforeEach(async () => {
     await resetDatabase();
@@ -34,12 +46,7 @@ describe("attestation queries", () => {
 
   it("creates and updates blockchain attestation lifecycle", async () => {
     const userId = await createTestUser();
-    const attestation = await createBlockchainAttestation({
-      userId,
-      walletAddress: "0xabc",
-      networkId: "sepolia",
-      chainId: 11_155_111,
-    });
+    const attestation = await insertPendingPermit(userId, "0xabc");
 
     expect(attestation.status).toBe("pending");
 
@@ -59,15 +66,15 @@ describe("attestation queries", () => {
     expect(row?.errorMessage).toBe("boom");
     expect(row?.retryCount).toBe(1);
 
-    const replacement = await createBlockchainAttestation({
-      userId,
-      walletAddress: "0xdef",
-      networkId: "sepolia",
-      chainId: 11_155_111,
-    });
+    const replacement = await insertPendingPermit(userId, "0xdef");
     await db
       .update(blockchainAttestations)
-      .set({ status: "confirmed", blockNumber: 123 })
+      .set({
+        status: "confirmed",
+        txHash: "0xtx2",
+        chainAttestationId: "1",
+        blockNumber: 123,
+      })
       .where(eq(blockchainAttestations.id, replacement.id))
       .run();
     await expect(
@@ -88,33 +95,38 @@ describe("attestation queries", () => {
     ).resolves.toHaveLength(0);
   });
 
-  it("preserves a saved hash across retries of a pending issuance", async () => {
+  it("preserves the reserved hash and records the sender and nonce on retry", async () => {
     const userId = await createTestUser();
-    const issuance = await createBlockchainAttestation({
-      userId,
-      walletAddress: "0xabc",
-      networkId: "sepolia",
-      chainId: 11_155_111,
-    });
+    const issuance = await insertPendingPermit(userId, "0xabc");
     const firstHash = `0x${"a".repeat(64)}`;
     const secondHash = `0x${"b".repeat(64)}`;
-    await db
-      .update(blockchainAttestations)
-      .set({ txHash: firstHash })
-      .where(eq(blockchainAttestations.id, issuance.id))
-      .run();
+    await expect(
+      db
+        .update(blockchainAttestations)
+        .set({ txHash: firstHash })
+        .where(eq(blockchainAttestations.id, issuance.id))
+        .run()
+    ).rejects.toThrow();
+    await expect(
+      updateBlockchainAttestationSubmitted(issuance.id, firstHash)
+    ).resolves.toBe(true);
 
     await expect(
       updateBlockchainAttestationSubmitted(issuance.id, secondHash)
     ).resolves.toBe(false);
     await expect(
-      updateBlockchainAttestationSubmitted(issuance.id, firstHash)
+      updateBlockchainAttestationSubmitted(issuance.id, firstHash, db, {
+        from: "0xABC",
+        nonce: 0,
+      })
     ).resolves.toBe(true);
     await expect(
       getBlockchainAttestationByUserAndNetwork(userId, "sepolia")
     ).resolves.toMatchObject({
       txHash: firstHash,
       status: "submitted",
+      transactionSender: "0xabc",
+      transactionNonce: 0,
       chainAttestationId: null,
     });
   });
@@ -131,7 +143,12 @@ describe("attestation queries", () => {
     const [confirmed, submitted] = await db
       .insert(blockchainAttestations)
       .values([
-        { ...sepolia, status: "confirmed", chainAttestationId: "19" },
+        {
+          ...sepolia,
+          status: "confirmed",
+          chainAttestationId: "19",
+          txHash: "0xconfirmed",
+        },
         { ...sepolia, status: "submitted", txHash: "0xtx" },
         { ...sepolia, status: "pending" },
         { ...sepolia, status: "failed" },
@@ -279,12 +296,7 @@ describe("attestation queries", () => {
 
   it("refreshes updatedAt on updates that do not set it", async () => {
     const userId = await createTestUser();
-    const attestation = await createBlockchainAttestation({
-      userId,
-      walletAddress: "0xabc",
-      networkId: "sepolia",
-      chainId: 11_155_111,
-    });
+    const attestation = await insertPendingPermit(userId, "0xabc");
     await db
       .update(blockchainAttestations)
       .set({ updatedAt: BACKDATED })

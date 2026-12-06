@@ -425,33 +425,17 @@ When a chain revocation belongs to a historical verification, Zentity queues rev
 
 On legacy issuing registries and Base mirrors, the worker logs that an address-only revoke can clear a replacement mined between the final read and transaction execution.
 
-### Migrate and reconcile existing issuances
+### Reconcile attestation receipts
 
-Run `pnpm db:push` from `apps/web`. Before changing registry configuration, set `TURSO_DATABASE_URL` to the same database and run the registry backfill with the deployment's original network, chain, and registry mappings. For example, for a local Hardhat deployment, set `ISSUING_REGISTRY` to the deployed registry address and run:
+The app records the permit and its commitment before the wallet submits it. The wallet returns the transaction hash after broadcast. The app reserves that hash and, when the transaction is visible on the RPC, records its sender and nonce. Chain ingestion can recover a mined permit even if the app missed the wallet's response.
 
-```bash
-pnpm exec tsx scripts/backfill-attestation-registries.ts \
-  "[{\"networkId\":\"hardhat\",\"chainId\":31337,\"registryAddress\":\"$ISSUING_REGISTRY\"}]"
-```
+The app derives the issuance ID from the receipt log and the registry counter in the same canonical block. A mined wallet speed-up takes over the saved hash only when its sender, nonce, and permit commitment match. The audit records both hashes.
 
-The backfill updates rows whose registry address is missing. If a network already used several registries, establish each row's issuing registry from deployment or transaction records before assigning it. The ingress cursor starts independently for each registry. Use `admin.ingestChainRevocations` with `fromBlock` to replay revocations that predate the normal lookback.
+Use `admin.listAttestationReconciliationHolds` with `kind: "issuances"` or `kind: "chain_revocations"` to list outstanding work. Use the last returned ID as `afterId` to continue a listing.
 
-The app identifies a mined issuance using the attestation event in its transaction receipt. It recovers the event's ID from the registry counter and later issuance events in the same canonical block. It can recover a missing transaction hash by ingesting the issuance event for a known permit. When the wallet's active ID has changed, a revocation for the original receipt leaves the active issuance in place.
+To resolve a `receipt_unmatched` hold, use `admin.resolveAttestationReconciliation` with `kind: "receipt"`, the issuance and verification IDs, the mined transaction hash, the registry commitment and decimal ID in `registryEntry`, and an `evidenceReference` such as an internal case ID. The app verifies the receipt against the issuing registry and runs the normal confirmation transition. For an unavailable registry, restore access and run `admin.retryPendingRevocations` after the hold retry interval.
 
-A successful receipt with unreadable calldata goes on hold as `receipt_unmatched`. A legacy issuance stays on hold when the worker cannot tie it to the verification being revoked or when the wallet entry is the only evidence of issuance. The app logs holds and saves observed revocations before advancing the cursor. Use `admin.listAttestationReconciliationHolds` with `kind: "issuances"` or `kind: "chain_revocations"` to list outstanding work. Use the last returned ID as `afterId` to continue a listing.
-
-Before resolving a hold, verify the historical evidence that ties the account and verification to the issuance. Legacy timestamps cannot establish which verification authorized a reused row. If a held chain revocation lacks the commitment or registry attestation ID, record the missing fields on the held event after you verify them. Sign in as an admin and call `admin.resolveAttestationReconciliation` with the `issuanceId`, the proven `verificationId`, and an `evidenceReference` such as an internal case ID. The resolution record keeps the admin ID, evidence reference, binding, time, and IDs of deliveries closed as not applicable.
-
-- For `legacy_ambiguous` or `legacy_unmatched`, use `kind: "verification_binding"`. Include `registryEntry` with the verified `commitment` and decimal, nonzero uint256 `chainAttestationId` when you need to pin a mined issuance. An attestation ID can identify only one issuance on a given chain and registry, across all wallets.
-- For `receipt_unmatched`, verify the successful receipt and its registry entry independently. Use `kind: "receipt"` with the receipt's `txHash` and the verified `registryEntry`. On refresh, Zentity checks the successful receipt and the current registry attestation ID and commitment using the recorded resolution.
-
-When the issuance has a saved transaction hash, Zentity checks the canonical receipt and rejects an ID that disagrees with that receipt. The issuing registry at the receipt block can corroborate the commitment when the calldata cannot be decoded.
-
-If the issuance has no saved hash, set `allowOperatorAssertion: true` only after independently establishing the verification and registry binding. A contradictory registry response blocks the resolution. If the wallet has no active entry, an asserted ID must be at or below the registry's latest issued ID at that block. The audit record identifies the operator assertion and preserves its evidence reference.
-
-A later validated receipt can add registry fields to an existing verification binding. You can also repeat the binding with the same `verificationId` and a matching `registryEntry`. Zentity appends the new evidence and preserves the original resolution. A delivery for another verification closes when the revocation did not cover the bound verification. If the bound verification was revoked by that event, run `admin.retryPendingRevocations` to process the pending delivery.
-
-The next ingress pass applies a resolved chain revocation to its matching issuance. For an unavailable registry, restore access to the issuing registry and run `admin.retryPendingRevocations` after the hold retry interval. The mirror delivery waits for the issuing registry delivery. A revocation observed directly on the issuing registry also queues mirror work for that issuance.
+The next chain ingestion pass applies a held revocation once its receipt is bound. The mirror revocation waits for the issuing registry delivery. A revocation observed directly on the issuing registry also queues mirror work for that issuance.
 
 ### Base Mirror Flow
 

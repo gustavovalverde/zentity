@@ -1,5 +1,6 @@
 import { type SQLWrapper, sql } from "drizzle-orm";
 import {
+  check,
   foreignKey,
   index,
   integer,
@@ -646,12 +647,7 @@ export const blockchainAttestations = sqliteTable(
     chainId: integer("chain_id").notNull(),
     registryAddress: text("registry_address"),
     reconciliationReason: text("reconciliation_reason", {
-      enum: [
-        "registry_unavailable",
-        "legacy_unmatched",
-        "legacy_ambiguous",
-        "receipt_unmatched",
-      ],
+      enum: ["registry_unavailable", "receipt_unmatched"],
     }),
     status: text("status", {
       enum: [
@@ -669,6 +665,8 @@ export const blockchainAttestations = sqliteTable(
     permitDeadline: integer("permit_deadline"),
     chainAttestationId: text("chain_attestation_id"),
     submittedAt: text("submitted_at"),
+    transactionSender: text("transaction_sender"),
+    transactionNonce: integer("transaction_nonce"),
     txHash: text("tx_hash"),
     blockNumber: integer("block_number"),
     createdAt: text("created_at").notNull().default(isoTimestampNow),
@@ -682,6 +680,13 @@ export const blockchainAttestations = sqliteTable(
     retryCount: integer("retry_count").notNull().default(0),
   },
   (table) => [
+    check(
+      "attestation_receipt_binding",
+      sql`(${table.chainAttestationId} is null or ${table.txHash} is not null)
+        and (${table.status} != 'confirmed' or ${table.chainAttestationId} is not null)
+        and (${table.status} != 'submitted' or ${table.txHash} is not null)
+        and (${table.status} != 'pending' or ${table.txHash} is null)`
+    ),
     index("idx_attestations_user_status").on(table.userId, table.status),
     index("idx_attestations_user_issuance").on(table.userId, table.id),
     index("idx_attestations_user_network_status_issuance").on(
@@ -721,22 +726,15 @@ export const attestationReconciliationResolutions = sqliteTable(
       .notNull()
       .references(() => blockchainAttestations.id, { onDelete: "cascade" }),
     kind: text("kind", {
-      enum: ["verification_binding", "receipt", "registry_evidence"],
-    }).notNull(),
-    evidenceSource: text("evidence_source", {
-      enum: ["registry", "operator_assertion", "transaction_receipt"],
+      enum: ["receipt", "transaction_replacement"],
     }).notNull(),
     actorId: text("actor_id"),
     evidenceReference: text("evidence_reference").notNull(),
     verificationId: text("verification_id").notNull(),
-    txHash: text("tx_hash"),
-    commitment: text("commitment"),
-    chainAttestationId: text("chain_attestation_id"),
-    notApplicableDeliveryIds: text("not_applicable_delivery_ids", {
-      mode: "json",
-    })
-      .$type<string[]>()
-      .notNull(),
+    txHash: text("tx_hash").notNull(),
+    replacedTxHash: text("replaced_tx_hash"),
+    commitment: text("commitment").notNull(),
+    chainAttestationId: text("chain_attestation_id").notNull(),
     resolvedAt: text("resolved_at").notNull().default(isoTimestampNow),
   },
   (table) => [

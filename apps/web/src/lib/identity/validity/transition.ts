@@ -14,8 +14,8 @@ import { getAddress } from "viem";
 import { type DbExecutor, db } from "@/lib/db/connection";
 import {
   bindAttestationReceipt,
-  confirmLegacyAttestationFromReceipt,
-  holdUnmatchedAttestationReceipt,
+  holdRegistryIssuance,
+  resolveAttestationReconciliation as resolveIssuanceReconciliation,
   upsertAttestationEvidence,
 } from "@/lib/db/queries/attestation";
 import {
@@ -27,6 +27,7 @@ import { isoTimestampNow, walletAddresses } from "@/lib/db/schema/auth";
 import {
   type BlockchainAttestation,
   blockchainAttestations,
+  heldChainRevocations,
   identityVerifications,
 } from "@/lib/db/schema/identity";
 import { logError } from "@/lib/logging/error-logger";
@@ -180,19 +181,24 @@ function drainValidityEvent(eventId: string, operation: string): void {
   });
 }
 
-export async function recordChainAttestationConfirmed(args: {
+interface AttestationConfirmation {
   attestation: BlockchainAttestation;
+  blockNumber: number | null;
   chainAttestationId: string;
   commitment: string;
-  blockNumber: number | null;
-  txHash: string;
   consent?: OnChainConsentReceipt | null;
-}): Promise<{
+  transaction?: { from: string; nonce: number } | undefined;
+  txHash: string;
+}
+
+export async function recordChainAttestationConfirmed(
+  args: AttestationConfirmation
+): Promise<{
   status: "confirmed" | "revocation_pending" | "revoked" | "unmatched" | "held";
   eventCreated: boolean;
 }> {
   const result = await db.transaction(async (tx) => {
-    let issued = await tx
+    const issued = await tx
       .select()
       .from(blockchainAttestations)
       .where(eq(blockchainAttestations.id, args.attestation.id))
@@ -200,128 +206,158 @@ export async function recordChainAttestationConfirmed(args: {
     if (!issued) {
       return { status: "unmatched", event: null } as const;
     }
-    if (issued.txHash && issued.txHash !== args.txHash) {
-      if (!issued.chainAttestationId) {
-        await holdUnmatchedAttestationReceipt(issued.id, issued.txHash, tx);
-      }
-      return { status: "unmatched", event: null } as const;
-    }
     const receipt = {
       commitment: args.commitment,
       chainAttestationId: args.chainAttestationId,
       txHash: args.txHash,
       blockNumber: args.blockNumber,
+      transaction: args.transaction,
     };
-    if (
-      issued.txHash === receipt.txHash &&
-      !(issued.issuedVerificationId && issued.issuedCommitment)
-    ) {
-      const confirmed = await confirmLegacyAttestationFromReceipt(
-        issued,
-        receipt,
-        tx
-      );
-      if (!confirmed) {
-        return { status: "unmatched", event: null } as const;
-      }
-      if (!confirmed.issuedVerificationId) {
-        return { status: "held", event: null } as const;
-      }
-      issued = confirmed;
+    if (issued.status === "revoked") {
+      return {
+        status: issued.txHash === args.txHash ? "revoked" : "unmatched",
+        event: null,
+      } as const;
     }
-
-    const verificationId = issued.issuedVerificationId;
-    if (
-      !verificationId ||
-      issued.issuedCommitment !== args.commitment ||
-      (issued.chainAttestationId &&
-        issued.chainAttestationId !== args.chainAttestationId)
-    ) {
+    if (!issued.issuedVerificationId) {
       return { status: "unmatched", event: null } as const;
     }
-    if (issued.reconciliationReason === "legacy_ambiguous") {
+    const bound = await bindAttestationReceipt(issued, receipt, {}, tx);
+    if (!bound) {
+      await holdRegistryIssuance(issued.id, "receipt_unmatched", tx);
       return { status: "held", event: null } as const;
     }
-    if (issued.status === "revoked" && issued.chainAttestationId) {
-      return { status: "revoked", event: null } as const;
-    }
-    const [snapshot, verification, link] = await Promise.all([
-      getIdentityValiditySnapshot(issued.userId, tx),
-      tx
-        .select({
-          status: identityVerifications.status,
-          userId: identityVerifications.userId,
-        })
-        .from(identityVerifications)
-        .where(eq(identityVerifications.id, verificationId))
-        .get(),
-      tx
-        .select({ id: walletAddresses.id })
-        .from(walletAddresses)
-        .where(
-          and(
-            eq(walletAddresses.userId, issued.userId),
-            eq(walletAddresses.address, getAddress(issued.walletAddress))
-          )
-        )
-        .get(),
-    ]);
-    if (!snapshot) {
-      return { status: "unmatched", event: null } as const;
-    }
-    const shouldRevoke =
-      issued.status === "revocation_pending" ||
-      snapshot.validityStatus === "revoked" ||
-      verification?.status !== "verified" ||
-      verification.userId !== issued.userId ||
-      !link;
-    const status = shouldRevoke ? "revocation_pending" : "confirmed";
-    const bound = await bindAttestationReceipt(
-      issued,
-      receipt,
-      {
-        status,
-        confirmedAt: issued.confirmedAt ?? isoTimestampNow,
-        errorMessage: null,
-        ...((issued.reconciliationReason === "receipt_unmatched" ||
-          issued.reconciliationReason === "legacy_unmatched") && {
-          reconciliationReason: null,
-        }),
-      },
-      tx
+    return await finishAttestationConfirmation(
+      bound,
+      issued.issuedVerificationId,
+      tx,
+      args.consent
     );
-    if (!bound) {
-      return { status: "unmatched", event: null } as const;
-    }
-
-    if (args.consent) {
-      await upsertAttestationEvidence(
-        {
-          userId: issued.userId,
-          verificationId,
-          consentReceipt: args.consent.signature,
-          consentScope: `0x${args.consent.attributeMask.toString(16).padStart(2, "0")}`,
-        },
-        tx
-      );
-    }
-    const event = await recordValidityTransition({
-      executor: tx,
-      userId: issued.userId,
-      verificationId,
-      eventKind: shouldRevoke ? "revoked" : "verified",
-      source: "chain",
-      sourceEventId: `${shouldRevoke ? "late-attestation" : "attestation"}:${issued.id}`,
-      sourceNetwork: issued.networkId,
-      sourceBlockNumber: args.blockNumber,
-      reason: shouldRevoke
-        ? "blockchain_attestation_no_longer_authorized"
-        : "blockchain_attestation_confirmed",
-    });
-    return { status, event } as const;
   });
   if (result.event) {
     drainValidityEvent(result.event.event.id, result.event.event.eventKind);
   }
   return { status: result.status, eventCreated: Boolean(result.event) };
+}
+
+async function finishAttestationConfirmation(
+  issued: BlockchainAttestation,
+  verificationId: string,
+  tx: DbExecutor,
+  consent?: OnChainConsentReceipt | null
+) {
+  const [snapshot, verification, link, heldRevocation] = await Promise.all([
+    getIdentityValiditySnapshot(issued.userId, tx),
+    tx
+      .select({
+        status: identityVerifications.status,
+        userId: identityVerifications.userId,
+      })
+      .from(identityVerifications)
+      .where(eq(identityVerifications.id, verificationId))
+      .get(),
+    tx
+      .select({ id: walletAddresses.id })
+      .from(walletAddresses)
+      .where(
+        and(
+          eq(walletAddresses.userId, issued.userId),
+          eq(walletAddresses.address, getAddress(issued.walletAddress))
+        )
+      )
+      .get(),
+    issued.registryAddress &&
+    issued.chainAttestationId &&
+    issued.issuedCommitment
+      ? tx
+          .select({ id: heldChainRevocations.id })
+          .from(heldChainRevocations)
+          .where(
+            and(
+              eq(heldChainRevocations.networkId, issued.networkId),
+              eq(heldChainRevocations.chainId, issued.chainId),
+              eq(heldChainRevocations.registryAddress, issued.registryAddress),
+              eq(
+                heldChainRevocations.walletAddress,
+                issued.walletAddress.toLowerCase()
+              ),
+              eq(
+                heldChainRevocations.chainAttestationId,
+                issued.chainAttestationId
+              ),
+              eq(heldChainRevocations.commitment, issued.issuedCommitment)
+            )
+          )
+          .get()
+      : null,
+  ]);
+  if (!snapshot) {
+    throw new Error(
+      `Cannot confirm attestation without a bundle snapshot for user ${issued.userId}`
+    );
+  }
+  const shouldRevoke =
+    issued.status === "revocation_pending" ||
+    Boolean(heldRevocation) ||
+    snapshot.validityStatus === "revoked" ||
+    verification?.status !== "verified" ||
+    verification.userId !== issued.userId ||
+    !link;
+  const status = shouldRevoke ? "revocation_pending" : "confirmed";
+  await tx
+    .update(blockchainAttestations)
+    .set({
+      status,
+      confirmedAt: issued.confirmedAt ?? isoTimestampNow,
+      errorMessage: null,
+      reconciliationReason: null,
+    })
+    .where(eq(blockchainAttestations.id, issued.id))
+    .run();
+
+  if (consent) {
+    await upsertAttestationEvidence(
+      {
+        userId: issued.userId,
+        verificationId,
+        consentReceipt: consent.signature,
+        consentScope: `0x${consent.attributeMask.toString(16).padStart(2, "0")}`,
+      },
+      tx
+    );
+  }
+  const event = await recordValidityTransition({
+    executor: tx,
+    userId: issued.userId,
+    verificationId,
+    eventKind: shouldRevoke ? "revoked" : "verified",
+    source: "chain",
+    sourceEventId: `${shouldRevoke ? "late-attestation" : "attestation"}:${issued.id}`,
+    sourceNetwork: issued.networkId,
+    sourceBlockNumber: issued.blockNumber,
+    reason: shouldRevoke
+      ? "blockchain_attestation_no_longer_authorized"
+      : "blockchain_attestation_confirmed",
+  });
+  return { status, event } as const;
+}
+
+export async function resolveAttestationReconciliation(
+  input: Parameters<typeof resolveIssuanceReconciliation>[0]
+) {
+  return await db.transaction(async (tx) => {
+    const result = await resolveIssuanceReconciliation(input, tx);
+    if (result.result !== "resolved") {
+      return result;
+    }
+    if (result.alreadyResolved) {
+      return { result: "resolved", status: result.attestation.status } as const;
+    }
+    const { status } = await finishAttestationConfirmation(
+      result.attestation,
+      input.verificationId,
+      tx
+    );
+    return { result: "resolved", status } as const;
+  });
 }

@@ -6,15 +6,6 @@ import type { SecurityPosture } from "@zentity/sdk/protocol";
 import type { Session } from "@/lib/auth/auth-config";
 
 import { eq } from "drizzle-orm";
-import {
-  encodeFunctionData,
-  type Log,
-  pad,
-  parseAbi,
-  toEventSelector,
-  zeroHash,
-} from "viem";
-import { generatePrivateKey } from "viem/accounts";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { rateLimiters } = vi.hoisted(() => ({
@@ -226,6 +217,7 @@ function createValidValidationResult(consent?: {
 }) {
   return {
     verdict: "valid" as const,
+    transaction: { from: WALLET_A, nonce: 0 },
     commitment: PROOF_SET_HASH,
     deadline: 1_700_000_000,
     consent: {
@@ -753,37 +745,34 @@ describe("attestation router", () => {
     }
   );
 
-  it.each(["pending", "confirmed"])(
-    "requires receipt or audited assertion before accepting a %s hashless issuance",
-    async (status) => {
-      const provider = createProviderMock({
-        getAttestationStatus: vi.fn().mockResolvedValue({
-          isAttested: true,
-          attestationId: 8n,
-          proofSetHash: PROOF_SET_HASH,
-        }),
-      });
-      mockCreateProvider.mockReturnValue(provider);
-      mockGetRegistryIssuance.mockResolvedValue({
+  it("requires a receipt before accepting a permit with no reported hash", async () => {
+    const provider = createProviderMock({
+      getAttestationStatus: vi.fn().mockResolvedValue({
+        isAttested: true,
+        attestationId: 8n,
+        proofSetHash: PROOF_SET_HASH,
+      }),
+    });
+    mockCreateProvider.mockReturnValue(provider);
+    mockGetRegistryIssuance.mockResolvedValue({
+      walletAddress: WALLET_A,
+      userId: authedSession.user.id,
+      issuedVerificationId: "v-1",
+      issuedCommitment: PROOF_SET_HASH,
+      chainAttestationId: null,
+      id: "hashless-issuance",
+      status: "pending",
+    });
+    const caller = await createCaller(authedSession);
+    await expect(
+      caller.createPermit({
+        networkId: "confidential_sepolia",
         walletAddress: WALLET_A,
-        userId: authedSession.user.id,
-        issuedVerificationId: "v-1",
-        issuedCommitment: PROOF_SET_HASH,
-        chainAttestationId: status === "confirmed" ? "8" : null,
-        id: "hashless-issuance",
-        status,
-      });
-      const caller = await createCaller(authedSession);
-      await expect(
-        caller.createPermit({
-          networkId: "confidential_sepolia",
-          walletAddress: WALLET_A,
-        })
-      ).rejects.toMatchObject({ code: "CONFLICT" });
-      expect(provider.checkTransaction).not.toHaveBeenCalled();
-      expect(mockRecordChainAttestationConfirmed).not.toHaveBeenCalled();
-    }
-  );
+      })
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+    expect(provider.checkTransaction).not.toHaveBeenCalled();
+    expect(mockRecordChainAttestationConfirmed).not.toHaveBeenCalled();
+  });
 
   it("allows a retry after the previous lifetime failure threshold", async () => {
     const provider = createProviderMock();
@@ -912,7 +901,8 @@ describe("attestation router", () => {
     expect(mockUpdateBlockchainAttestationSubmitted).toHaveBeenCalledWith(
       "att-1",
       TX_HASH,
-      expect.any(Object)
+      expect.any(Object),
+      undefined
     );
   });
 
@@ -1101,347 +1091,6 @@ describe("attestation router", () => {
       })
     );
   });
-
-  it.each([true, false])(
-    "holds a successful legacy receipt for reconciliation (known selector: %s)",
-    async (knownSelector) => {
-      const txHash: `0x${string}` = knownSelector
-        ? TX_HASH
-        : `0x${"3".repeat(64)}`;
-      const chainAttestationId = knownSelector ? 6n : 7n;
-      let activeAttestationId = chainAttestationId;
-      const { db } = await import("@/lib/db/connection");
-      const {
-        attestationReconciliationResolutions,
-        blockchainAttestations,
-        identityBundles,
-        identityVerifications,
-      } = await import("@/lib/db/schema/identity");
-      const { createTestUser } = await import("@/test-utils/db-test-utils");
-      const userId = await createTestUser();
-      const submitted = await db
-        .insert(blockchainAttestations)
-        .values({
-          userId,
-          registryAddress: IDENTITY_REGISTRY.toLowerCase(),
-          networkId: "confidential_sepolia",
-          chainId: 11_155_111,
-          status: "submitted",
-          txHash,
-          walletAddress: WALLET_A,
-        })
-        .returning()
-        .get();
-      // The deployed @zentity/contracts 0.9.0 ABI includes four plaintext fields
-      // and four ciphertext handles.
-      const abi = parseAbi([
-        "function attestWithPermit((uint8,uint16,uint8,bool,bytes32,uint32,uint256,uint8,bytes32,bytes32),uint8,bytes32,bytes32,uint8,uint256,(bytes32,bytes32,bytes32,bytes32,bytes))",
-      ]);
-      const call = encodeFunctionData({
-        abi,
-        functionName: "attestWithPermit",
-        args: [
-          [
-            25,
-            840,
-            3,
-            false,
-            PROOF_SET_HASH,
-            1,
-            1_700_000_000n,
-            27,
-            zeroHash,
-            zeroHash,
-          ],
-          0,
-          zeroHash,
-          zeroHash,
-          0,
-          0n,
-          [zeroHash, zeroHash, zeroHash, zeroHash, "0x"],
-        ],
-      });
-      expect(call.slice(0, 10)).toBe("0x16b592d8");
-      const { AttestationProvider } = await vi.importActual<
-        typeof import("@/lib/blockchain/attestation/providers")
-      >("@/lib/blockchain/attestation/providers");
-      const provider = new AttestationProvider({
-        ...mockGetNetworkById(),
-        registrarPrivateKey: generatePrivateKey(),
-        rpcUrl: "http://localhost:8545",
-      });
-      const client = provider.getWalletClient();
-      vi.spyOn(provider, "getWalletClient").mockReturnValue(client);
-      const block = {
-        blockHash: zeroHash,
-        blockNumber: 54n,
-        transactionIndex: 0,
-      };
-      const transaction = {
-        ...block,
-        from: WALLET_A,
-        to: IDENTITY_REGISTRY,
-      } as const;
-      const issuanceLog: Log<bigint, number, false> = {
-        ...block,
-        address: IDENTITY_REGISTRY,
-        topics: [toEventSelector("IdentityAttested(address)"), pad(WALLET_A)],
-        data: "0x",
-        removed: false,
-        logIndex: 0,
-        transactionHash: txHash,
-      };
-      const receipt = vi
-        .spyOn(client, "getTransactionReceipt")
-        .mockResolvedValue({
-          ...transaction,
-          status: "success",
-          type: "legacy",
-          contractAddress: null,
-          effectiveGasPrice: 1n,
-          gasUsed: 200_000n,
-          cumulativeGasUsed: 200_000n,
-          transactionHash: txHash,
-          logsBloom: "0x",
-          logs: [issuanceLog],
-        });
-      vi.spyOn(client, "readContract").mockResolvedValue(chainAttestationId);
-      vi.spyOn(client, "getContractEvents").mockResolvedValue([
-        {
-          ...issuanceLog,
-          args: { user: WALLET_A },
-          eventName: "IdentityAttested",
-        },
-      ]);
-      const getTransaction = vi
-        .spyOn(client, "getTransaction")
-        .mockResolvedValue({
-          ...transaction,
-          hash: txHash,
-          type: "legacy",
-          typeHex: "0x0",
-          gas: 200_000n,
-          gasPrice: 1n,
-          nonce: 0,
-          r: zeroHash,
-          s: zeroHash,
-          v: 27n,
-          value: 0n,
-          input: knownSelector ? call : "0xdeadbeef",
-        });
-      mockCreateNetworkPublicClient.mockReturnValue({
-        getBlock: vi
-          .fn()
-          .mockResolvedValue({ number: 54n, timestamp: 1_699_999_999n }),
-        readContract: vi.fn().mockImplementation(({ functionName }) => {
-          return Promise.resolve(
-            functionName === "proofSetHashes"
-              ? PROOF_SET_HASH
-              : activeAttestationId
-          );
-        }),
-      });
-      mockCreateProvider.mockReturnValue(provider);
-      mockGetBlockchainAttestationById.mockImplementation((id) =>
-        db
-          .select()
-          .from(blockchainAttestations)
-          .where(eq(blockchainAttestations.id, id))
-          .get()
-      );
-      mockListSubmittedBlockchainAttestations.mockResolvedValueOnce([
-        submitted,
-      ]);
-      mockGetBlockchainAttestationByUserAndNetwork.mockResolvedValue({
-        id: "other-issuance",
-        status: "pending",
-      });
-
-      const actual = await vi.importActual<
-        typeof import("@/lib/identity/validity/transition")
-      >("@/lib/identity/validity/transition");
-      mockRecordChainAttestationConfirmed.mockImplementationOnce(
-        actual.recordChainAttestationConfirmed
-      );
-      const caller = await createCaller(authedSession);
-      await expect(
-        caller.refresh({ networkId: "confidential_sepolia" })
-      ).resolves.toMatchObject({
-        status: knownSelector ? "confirmed" : "submitted",
-        reconciliationRequired: true,
-      });
-      await expect(
-        db
-          .select()
-          .from(blockchainAttestations)
-          .where(eq(blockchainAttestations.id, submitted.id))
-          .get()
-      ).resolves.toMatchObject({
-        status: knownSelector ? "confirmed" : "submitted",
-        issuedCommitment: knownSelector ? PROOF_SET_HASH : null,
-        chainAttestationId: knownSelector ? String(chainAttestationId) : null,
-        issuedVerificationId: null,
-        reconciliationReason: knownSelector
-          ? "legacy_unmatched"
-          : "receipt_unmatched",
-      });
-      expect(mockUpdateBlockchainAttestationFailed).not.toHaveBeenCalled();
-      expect(receipt).toHaveBeenCalledExactlyOnceWith({ hash: txHash });
-      if (!knownSelector) {
-        const { adminRouter } = await import("@/lib/trpc/routers/admin");
-        const { walletAddresses } = await import("@/lib/db/schema/auth");
-        const verificationId = crypto.randomUUID();
-        await db
-          .insert(identityVerifications)
-          .values({
-            id: verificationId,
-            userId,
-            method: "ocr",
-            status: "verified",
-          })
-          .run();
-        await db
-          .insert(identityBundles)
-          .values({
-            userId,
-            effectiveVerificationId: verificationId,
-            validityStatus: "verified",
-          })
-          .run();
-        await db
-          .insert(walletAddresses)
-          .values({
-            userId,
-            address: WALLET_A,
-            chainId: 11_155_111,
-          })
-          .run();
-        const admin = adminRouter.createCaller({
-          req: new Request("http://localhost/api/trpc"),
-          session: {
-            ...authedSession,
-            user: { ...authedSession.user, role: "admin" },
-          } as unknown as Session,
-          authenticatedWith: "session_cookie",
-          requestId: "test-operator",
-          flowId: null,
-          flowIdSource: "none",
-        });
-        const input = {
-          kind: "receipt" as const,
-          issuanceId: submitted.id,
-          verificationId,
-          evidenceReference: "case-54",
-          txHash,
-          registryEntry: {
-            commitment: PROOF_SET_HASH,
-            chainAttestationId: String(chainAttestationId),
-          },
-        };
-        await expect(
-          admin.resolveAttestationReconciliation({
-            ...input,
-            txHash: zeroHash,
-          })
-        ).rejects.toMatchObject({ code: "CONFLICT" });
-        activeAttestationId = 12n;
-        await expect(
-          admin.resolveAttestationReconciliation({
-            ...input,
-            allowOperatorAssertion: true,
-            registryEntry: { ...input.registryEntry, chainAttestationId: "12" },
-          })
-        ).rejects.toMatchObject({ code: "CONFLICT" });
-        await expect(
-          db
-            .select()
-            .from(attestationReconciliationResolutions)
-            .where(
-              eq(attestationReconciliationResolutions.issuanceId, submitted.id)
-            )
-            .get()
-        ).resolves.toBeUndefined();
-        await expect(
-          db
-            .select()
-            .from(blockchainAttestations)
-            .where(eq(blockchainAttestations.id, submitted.id))
-            .get()
-        ).resolves.toMatchObject({
-          txHash,
-          chainAttestationId: null,
-          reconciliationReason: "receipt_unmatched",
-        });
-        activeAttestationId = chainAttestationId;
-        await expect(
-          admin.resolveAttestationReconciliation(input)
-        ).resolves.toMatchObject({
-          status: "submitted",
-        });
-        await expect(
-          db
-            .select()
-            .from(attestationReconciliationResolutions)
-            .where(
-              eq(attestationReconciliationResolutions.issuanceId, submitted.id)
-            )
-            .get()
-        ).resolves.toMatchObject({
-          evidenceReference: "case-54",
-          evidenceSource: "transaction_receipt",
-          actorId: authedSession.user.id,
-          verificationId,
-          txHash,
-        });
-
-        await db
-          .update(attestationReconciliationResolutions)
-          .set({ evidenceSource: "registry" })
-          .where(
-            eq(attestationReconciliationResolutions.issuanceId, submitted.id)
-          )
-          .run();
-
-        const loadIssuance = () =>
-          db
-            .select()
-            .from(blockchainAttestations)
-            .where(eq(blockchainAttestations.id, submitted.id))
-            .get();
-        const { holdUnmatchedAttestationReceipt } = await vi.importActual<
-          typeof import("@/lib/db/queries/attestation")
-        >("@/lib/db/queries/attestation");
-        await holdUnmatchedAttestationReceipt(submitted.id, txHash);
-        const resolved = await loadIssuance();
-        expect(resolved).toMatchObject({
-          status: "submitted",
-          reconciliationReason: null,
-          issuedVerificationId: verificationId,
-        });
-        mockListSubmittedBlockchainAttestations.mockResolvedValueOnce([
-          resolved,
-        ]);
-        mockRecordChainAttestationConfirmed.mockImplementationOnce(
-          actual.recordChainAttestationConfirmed
-        );
-        await expect(
-          caller.refresh({ networkId: "confidential_sepolia" })
-        ).resolves.toMatchObject({
-          status: "confirmed",
-        });
-        expect(getTransaction).toHaveBeenCalledTimes(2);
-        expect(getTransaction).toHaveBeenCalledWith({ hash: txHash });
-        expect(receipt).toHaveBeenCalledTimes(4);
-        await expect(loadIssuance()).resolves.toMatchObject({
-          status: "confirmed",
-          reconciliationReason: null,
-          issuedVerificationId: verificationId,
-          chainAttestationId: String(chainAttestationId),
-          issuedCommitment: PROOF_SET_HASH,
-        });
-      }
-    }
-  );
 
   it("reports the persisted submission hold when a mined receipt fails", async () => {
     const { db } = await import("@/lib/db/connection");

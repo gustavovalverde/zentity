@@ -14,7 +14,6 @@ import {
   eq,
   exists,
   inArray,
-  isNull,
   lte,
   ne,
   notExists,
@@ -36,13 +35,10 @@ import {
 } from "@/lib/blockchain/networks";
 import { type DbExecutor, db } from "@/lib/db/connection";
 import {
-  confirmLegacyAttestationFromReceipt,
+  bindAttestationReceipt,
   getBlockchainAttestationById,
   getRevokedMirrorSource,
-  hasAuditedOperatorAssertion,
   holdRegistryIssuance,
-  reconcileRegistryIssuance,
-  resolveIssuanceVerificationId,
   verificationMatchesRevocation,
 } from "@/lib/db/queries/attestation";
 import {
@@ -157,7 +153,6 @@ async function scheduleRegistryRevocationBatch(
       and(
         eq(blockchainAttestations.userId, event.userId),
         or(
-          isNull(blockchainAttestations.issuedVerificationId),
           event.verificationId
             ? eq(
                 blockchainAttestations.issuedVerificationId,
@@ -485,14 +480,12 @@ async function getPendingRegistryRevocation(
 
 async function markRegistryIssuanceRevoked(
   issuanceId: string,
-  verificationId: string,
   executor: DbExecutor
 ): Promise<void> {
   await executor
     .update(blockchainAttestations)
     .set({
       status: "revoked",
-      issuedVerificationId: verificationId,
       revokedAt: isoTimestampNow,
       reconciliationReason: null,
     })
@@ -560,49 +553,26 @@ async function deliverBlockchainAttestationRevocation(
     if (
       !issuance.chainAttestationId &&
       lookupTxHash &&
-      issuance.txHash === lookupTxHash
+      issuance.txHash === lookupTxHash &&
+      validation?.verdict === "valid" &&
+      receipt?.confirmed &&
+      receipt.attestationId !== undefined &&
+      (issuance.permitDeadline === null ||
+        validation.deadline === issuance.permitDeadline)
     ) {
-      const pinned =
-        validation?.verdict === "valid" &&
-        receipt?.attestationId !== undefined &&
-        (issuance.permitDeadline === null ||
-          validation.deadline === issuance.permitDeadline)
-          ? await confirmLegacyAttestationFromReceipt(
-              issuance,
-              {
-                txHash: lookupTxHash,
-                commitment: validation.commitment,
-                chainAttestationId: String(receipt.attestationId),
-                blockNumber: receipt.blockNumber ?? null,
-              },
-              tx
-            )
-          : null;
-      if (pinned) {
-        issuance = pinned;
-      } else if (
-        !issuance.issuedCommitment ||
-        (active.isAttested && issuance.issuedCommitment === registry.commitment)
-      ) {
-        await holdRegistryIssuance(issuance.id, "legacy_unmatched", tx);
-        return { deferred: "reconciliation" } as const;
-      }
-    }
-    if (!issuance.issuedCommitment) {
-      if (issuance.issuedVerificationId) {
-        await holdRegistryIssuance(issuance.id, "legacy_unmatched", tx);
-        return { deferred: "reconciliation" } as const;
-      }
-      const match = await reconcileRegistryIssuance(
-        registry,
-        active.isAttested ? registry : null,
-        attestation.id,
-        tx
-      );
-      if (match.status !== "matched") {
-        return { deferred: "reconciliation" } as const;
-      }
-      issuance = match.attestation;
+      issuance =
+        (await bindAttestationReceipt(
+          issuance,
+          {
+            txHash: lookupTxHash,
+            commitment: validation.commitment,
+            chainAttestationId: String(receipt.attestationId),
+            blockNumber: receipt.blockNumber ?? null,
+            transaction: validation.transaction,
+          },
+          { confirmedAt: issuance.confirmedAt ?? isoTimestampNow },
+          tx
+        )) ?? issuance;
     }
 
     const event = await getIdentityValidityEventById(delivery.eventId, tx);
@@ -613,7 +583,7 @@ async function deliverBlockchainAttestationRevocation(
     ) {
       throw new Error(`Invalid registry revocation event ${delivery.eventId}`);
     }
-    const verificationId = await resolveIssuanceVerificationId(issuance, tx);
+    const verificationId = issuance.issuedVerificationId;
     const verification =
       issuance.issuedVerificationId &&
       event.source !== "chain" &&
@@ -638,8 +608,9 @@ async function deliverBlockchainAttestationRevocation(
         verificationMatchesRevocation(event, verificationId, verification)
       )
     ) {
-      await holdRegistryIssuance(issuance.id, "legacy_ambiguous", tx);
-      return { deferred: "reconciliation" } as const;
+      throw new Error(
+        `Invalid registry revocation verification for issuance ${issuance.id}`
+      );
     }
 
     if (
@@ -648,13 +619,8 @@ async function deliverBlockchainAttestationRevocation(
       (!issuance.chainAttestationId ||
         issuance.chainAttestationId === registry.chainAttestationId)
     ) {
-      if (
-        !(
-          issuance.chainAttestationId &&
-          (issuance.txHash || (await hasAuditedOperatorAssertion(issuance, tx)))
-        )
-      ) {
-        await holdRegistryIssuance(issuance.id, "legacy_unmatched", tx);
+      if (!issuance.chainAttestationId) {
+        await holdRegistryIssuance(issuance.id, "receipt_unmatched", tx);
         return { deferred: "reconciliation" } as const;
       }
       const txHash = await provider.revokeAttestation(
@@ -674,23 +640,15 @@ async function deliverBlockchainAttestationRevocation(
         return { deferred: "awaiting_permit" } as const;
       }
     }
-    await markRegistryIssuanceRevoked(issuance.id, verificationId, tx);
+    await markRegistryIssuanceRevoked(issuance.id, tx);
     return undefined;
   });
   if (result && !result.deferred) {
     await provider.confirmRevocation(result.txHash);
     await db.transaction(async (tx) => {
       const issuance = await getPendingRegistryRevocation(delivery, tx);
-      if (
-        issuance &&
-        (!issuance.issuedVerificationId ||
-          issuance.issuedVerificationId === result.verificationId)
-      ) {
-        await markRegistryIssuanceRevoked(
-          issuance.id,
-          result.verificationId,
-          tx
-        );
+      if (issuance && issuance.issuedVerificationId === result.verificationId) {
+        await markRegistryIssuanceRevoked(issuance.id, tx);
       }
     });
   }

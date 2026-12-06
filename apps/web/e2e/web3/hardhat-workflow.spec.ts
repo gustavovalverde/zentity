@@ -9,9 +9,16 @@
  * To run locally:
  * E2E_RUN_WEB3=true pnpm test:e2e --project=web3-hardhat
  */
+import { createClient } from "@libsql/client";
 import { expect, type Page, test } from "@playwright/test";
 import { identityRegistryAbi } from "@zentity/contracts";
-import { createPublicClient, decodeFunctionData, http } from "viem";
+import {
+  createPublicClient,
+  createTestClient,
+  createWalletClient,
+  decodeFunctionData,
+  http,
+} from "viem";
 import { hardhat } from "viem/chains";
 
 import {
@@ -32,8 +39,6 @@ const LOCAL_HARDHAT_BUTTON = /Local \(Hardhat\) Encrypted/i;
 const REGISTER_ON_BUTTON = /Register on/i;
 const UPDATE_ATTESTATION_BUTTON = /Update Attestation/i;
 const ATTESTED_ON_TEXT = /Attested on/i;
-const TRANSACTION_PENDING_TEXT = /Transaction Pending/i;
-const CHECK_STATUS_BUTTON = /Check Status/i;
 const ATTESTED_ON_CONFIDENTIAL_SEPOLIA_TEXT =
   /Attested on Zama Confidential Sepolia/i;
 const LOCAL_HARDHAT_TEXT = /Local \\(Hardhat\\)/i;
@@ -72,6 +77,24 @@ const hardhatRpcUrl = `http://127.0.0.1:${process.env.E2E_HARDHAT_PORT ?? 8545}`
 async function expectEncryptedAttestation(
   page: Page,
   submit: () => Promise<void>
+) {
+  const node = createTestClient({
+    chain: hardhat,
+    mode: "hardhat",
+    transport: http(hardhatRpcUrl),
+  });
+  await node.setAutomine(false);
+  try {
+    await replacePendingAttestation(page, submit, node.mine);
+  } finally {
+    await node.setAutomine(true);
+  }
+}
+
+async function replacePendingAttestation(
+  page: Page,
+  submit: () => Promise<void>,
+  mine: (args: { blocks: number }) => Promise<void>
 ) {
   const [permitResponse, submissionResponse] = await Promise.all([
     page.waitForResponse((response) =>
@@ -146,8 +169,63 @@ async function expectEncryptedAttestation(
   expect(mask).toBe(0x0c);
   expect(encryptedAttributes).toEqual(data.encryptedAttributes);
 
-  const receipt = await client.waitForTransactionReceipt({ hash: txHash });
+  if (!transaction.to) {
+    throw new Error("Missing registry transaction recipient");
+  }
+  const wallet = createWalletClient({
+    account: transaction.from,
+    chain: hardhat,
+    transport: http(hardhatRpcUrl),
+  });
+  const replacementHash = await wallet.sendTransaction({
+    to: transaction.to,
+    data: transaction.input,
+    value: transaction.value,
+    gas: transaction.gas,
+    nonce: transaction.nonce,
+    gasPrice: 3n * (transaction.gasPrice ?? transaction.maxFeePerGas ?? 1n),
+  });
+  expect(replacementHash).not.toBe(txHash);
+  await mine({ blocks: 1 });
+  const receipt = await client.getTransactionReceipt({ hash: replacementHash });
   expect(receipt.status).toBe("success");
+  await expect(
+    client.getTransactionReceipt({ hash: txHash })
+  ).rejects.toThrow();
+  expect(await client.getTransaction({ hash: replacementHash })).toMatchObject({
+    from: transaction.from,
+    nonce: transaction.nonce,
+  });
+
+  const db = createClient({
+    url: `file:${process.env.E2E_DATABASE_PATH}`,
+  });
+  try {
+    await expect
+      .poll(
+        async () => {
+          const result = await db.execute({
+            sql: `select issuance.status, issuance.transaction_nonce, issuance.transaction_sender,
+            resolution.replaced_tx_hash, resolution.tx_hash
+          from blockchain_attestations issuance
+          join attestation_reconciliation_resolutions resolution on resolution.issuance_id = issuance.id
+          where issuance.id = ? and resolution.kind = 'transaction_replacement'`,
+            args: [data.issuanceId],
+          });
+          return result.rows[0];
+        },
+        { timeout: 75_000, intervals: [1000] }
+      )
+      .toMatchObject({
+        status: "confirmed",
+        transaction_nonce: transaction.nonce,
+        transaction_sender: transaction.from.toLowerCase(),
+        replaced_tx_hash: txHash,
+        tx_hash: replacementHash,
+      });
+  } finally {
+    db.close();
+  }
   await expect(
     client.simulateContract({
       abi: identityRegistryAbi,
@@ -223,10 +301,10 @@ test.describe("Web3 workflow (Hardhat + mock relayer)", () => {
     "Web3 tests skipped. Set E2E_RUN_WEB3=true to run. See file header for instructions."
   );
 
-  test("attest, decrypt after reload, grant compliance, mint, and transfer", async ({
+  test("speed up attestation, decrypt after reload, grant compliance, mint, and transfer", async ({
     page,
   }) => {
-    test.setTimeout(180_000);
+    test.setTimeout(240_000);
     const userId = readTestUserId();
     if (userId) {
       process.env.E2E_USER_ID = userId;
@@ -279,44 +357,14 @@ test.describe("Web3 workflow (Hardhat + mock relayer)", () => {
       name: UPDATE_ATTESTATION_BUTTON,
     });
     const attestedText = page.getByText(ATTESTED_ON_TEXT, { exact: false });
-    const pendingText = page.getByText(TRANSACTION_PENDING_TEXT, {
-      exact: false,
-    });
 
-    await expect(
-      registerButton
-        .or(updateAttestationButton)
-        .or(attestedText)
-        .or(pendingText)
-    ).toBeVisible({ timeout: 60_000 });
-
-    if (await registerButton.isVisible()) {
-      await expectEncryptedAttestation(page, () => registerButton.click());
-    } else if (await updateAttestationButton.isVisible()) {
-      await expectEncryptedAttestation(page, () =>
-        updateAttestationButton.click()
-      );
-    }
-
-    await expect(attestedText.or(pendingText)).toBeVisible({
+    await expect(registerButton.or(updateAttestationButton)).toBeVisible({
       timeout: 60_000,
     });
-
-    if (await pendingText.isVisible()) {
-      const checkStatus = page.getByRole("button", {
-        name: CHECK_STATUS_BUTTON,
-      });
-      for (let attempt = 0; attempt < 5; attempt++) {
-        await checkStatus.click();
-        try {
-          await expect(attestedText).toBeVisible({ timeout: 10_000 });
-          break;
-        } catch {
-          await page.waitForTimeout(1000);
-        }
-      }
-    }
-
+    const issue = (await registerButton.isVisible())
+      ? registerButton
+      : updateAttestationButton;
+    await expectEncryptedAttestation(page, () => issue.click());
     await expect(attestedText).toBeVisible({ timeout: 60_000 });
 
     const sepoliaConfirmed = page.getByText(
