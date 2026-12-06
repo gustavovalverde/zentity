@@ -313,14 +313,28 @@ test.describe("MetaMask wallet (Hardhat)", () => {
       await page
         .getByRole("checkbox", { name: SAVED_RECOVERY_KEY_CHECKBOX })
         .click();
-      await page
-        .getByRole("button", { name: SAVE_RECOVERY_KEY_BUTTON })
-        .click();
-
+      const saveRecoveryKey = page.getByRole("button", {
+        name: SAVE_RECOVERY_KEY_BUTTON,
+      });
       const secured = page.getByText(KEYS_SECURED_TEXT);
       const enrollmentError = page.locator(
         '[data-slot="card"] [data-slot="alert-description"]'
       );
+      await page.route(
+        "**/api/trpc/credentialBindings.register?*",
+        (route) => route.abort(),
+        { times: 1 }
+      );
+      await saveRecoveryKey.click();
+      await expect(enrollmentError).toBeVisible({ timeout: 240_000 });
+      const pending = await readVaultRecord(address ?? "");
+      expect(pending.fheKeyId).toBeNull();
+      expect(pending.wrappers).toEqual([
+        { kekSource: "recovery_key", hasVerifier: true },
+      ]);
+      expect(pending.bindingKinds).toEqual([]);
+
+      await saveRecoveryKey.click();
       await expect(secured.or(enrollmentError)).toBeVisible({
         timeout: 240_000,
       });

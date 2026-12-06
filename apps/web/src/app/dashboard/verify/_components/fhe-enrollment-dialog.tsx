@@ -1,5 +1,6 @@
 "use client";
 
+import type { EnrollmentCredential } from "@/lib/privacy/secrets/catalog";
 import type { VaultKey } from "@/lib/privacy/secrets/vault";
 
 import { FileKey, Fingerprint, KeyRound, Loader2 } from "lucide-react";
@@ -44,20 +45,11 @@ import { setCachedBindingMaterial } from "@/lib/privacy/credentials/cache";
 import { generatePrfSalt } from "@/lib/privacy/credentials/derivation";
 import { startBackgroundKeygen } from "@/lib/privacy/fhe/background-keygen";
 import {
+  completeSavedFheEnrollment,
   enrollFheKeys,
-  setFheEnrollmentComplete,
 } from "@/lib/privacy/fhe/enrollment";
-import {
-  getStoredFheKeys,
-  persistFheKeyId,
-  registerFheKeys,
-} from "@/lib/privacy/fhe/key-store";
 import { prewarmTfheWorker } from "@/lib/privacy/fhe/keygen-client";
-import {
-  type EnrollmentCredential,
-  SECRET_TYPES,
-} from "@/lib/privacy/secrets/catalog";
-import { trpc } from "@/lib/trpc/client";
+import { vaultPasskeySalts } from "@/lib/privacy/secrets/vault";
 
 type EnrollmentMethod =
   | "passkey"
@@ -119,49 +111,6 @@ interface FheEnrollmentDialogProps {
   onOpenChange?: (open: boolean) => void;
   open?: boolean;
   pendingRecoveryKey: boolean;
-}
-
-async function checkExistingEnrollment(): Promise<boolean> {
-  const bundle = await trpc.secrets.getSecretBundle.query({
-    secretType: SECRET_TYPES.FHE_KEYS,
-  });
-
-  const existingKeyId =
-    bundle?.secret?.metadata && typeof bundle.secret.metadata.keyId === "string"
-      ? bundle.secret.metadata.keyId
-      : null;
-
-  if (existingKeyId && bundle?.wrappers?.length) {
-    await setFheEnrollmentComplete(existingKeyId);
-    return true;
-  }
-
-  if (bundle?.secret) {
-    try {
-      const existingKeys = await getStoredFheKeys();
-      if (existingKeys) {
-        const keyId =
-          existingKeys.keyId || (await registerFheKeys(existingKeys));
-
-        await persistFheKeyId(keyId, existingKeys.publicKeyFingerprint);
-        await setFheEnrollmentComplete(keyId);
-        return true;
-      }
-    } catch (loadError) {
-      const message = loadError instanceof Error ? loadError.message : "";
-      if (
-        !(
-          message.includes("No credentials are registered") ||
-          message.includes("Missing envelope format") ||
-          message.includes("Secret envelope format mismatch")
-        )
-      ) {
-        throw loadError;
-      }
-    }
-  }
-
-  return false;
 }
 
 export function FheEnrollmentDialog({
@@ -269,12 +218,14 @@ export function FheEnrollmentDialog({
       }
 
       advanceStage("unlocking");
-      const prfSalt = generatePrfSalt();
-      const signInResult = await signInWithPasskey({
-        prfSalt,
-        requirePrf: true,
-        allowPrfFallback: true,
-      });
+      const salts = await vaultPasskeySalts();
+      const newSalt =
+        Object.keys(salts).length === 0 ? generatePrfSalt() : null;
+      const signInResult = await signInWithPasskey(
+        newSalt
+          ? { prfSalt: newSalt, requirePrf: true }
+          : { credentialIdToSalt: salts }
+      );
       if (!signInResult.ok) {
         throw new Error(signInResult.message);
       }
@@ -288,6 +239,12 @@ export function FheEnrollmentDialog({
       }
 
       const credentialId = signInResult.credentialId;
+      const prfSalt = newSalt ?? salts[credentialId];
+      if (!prfSalt) {
+        throw new Error(
+          "Use a passkey that already opens your encrypted data."
+        );
+      }
       const prfOutput = signInResult.prfOutput;
 
       setCachedBindingMaterial({
@@ -451,11 +408,10 @@ export function FheEnrollmentDialog({
           throw new Error("Please sign in to continue.");
         }
 
-        const alreadyEnrolled =
-          method !== "recovery-key" && (await checkExistingEnrollment());
-        if (alreadyEnrolled) {
+        if (await completeSavedFheEnrollment()) {
+          finishTiming("ok");
           setStage("done");
-          toast.success("Encryption keys already secured.");
+          toast.success("Encryption keys secured.");
           completeEnrollment();
           return;
         }

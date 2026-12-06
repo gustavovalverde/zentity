@@ -21,16 +21,26 @@ import {
 } from "./key-store";
 import { generateFheKeyMaterialForStorage } from "./keygen-client";
 
-export async function setFheEnrollmentComplete(keyId: string): Promise<void> {
+async function completeFheEnrollment(secretId: string, fheKeyId: string) {
   await trpc.identity.setFheStatus.mutate({
-    fheKeyId: keyId,
+    secretId,
+    fheKeyId,
     fheStatus: "complete",
   });
 }
 
+export async function completeSavedFheEnrollment(): Promise<boolean> {
+  const saved = await trpc.credentialBindings.enrollmentStatus.query();
+  if (!(saved?.hasUnlockingWrapper && saved.hasBinding && saved.keyId)) {
+    return false;
+  }
+  await completeFheEnrollment(saved.secretId, saved.keyId);
+  return true;
+}
+
 /**
- * Generate FHE keys, store them as the vault root wrapped by the credential,
- * and register the vault's identity binding. Returns the new vault key.
+ * Resume a saved vault with the same credential, or create one before binding
+ * and registering its FHE keys.
  */
 export async function enrollFheKeys(params: {
   credential: EnrollmentCredential;
@@ -39,44 +49,40 @@ export async function enrollFheKeys(params: {
   const { credential, onStage } = params;
   const userId = credential.context.userId;
   const vaultMaterial = materialFromEnrollment(credential);
+  const existing = await trpc.credentialBindings.enrollmentStatus.query();
 
-  if (vaultMaterial.type === "recovery_key") {
-    const vaultKey = await unlockVaultKey(vaultMaterial, { userId });
-    if (vaultKey) {
-      const keys = await getStoredFheKeys({
-        credential: vaultMaterial,
-        userId,
-        secretId: vaultKey.secretId,
-      });
-      if (!keys) {
-        throw new Error("Couldn't find your saved encryption keys.");
-      }
-      await registerVaultBinding(vaultKey, vaultMaterial);
-      onStage("registering");
-      const keyId = keys.keyId ?? (await registerFheKeys(keys));
-      await persistFheKeyId(keyId, keys.publicKeyFingerprint);
-      await setFheEnrollmentComplete(keyId);
-      return vaultKey;
-    }
+  if (!existing?.hasUnlockingWrapper) {
+    onStage("generating");
+    const material =
+      (await getPreGeneratedKeys()) ??
+      (await generateFheKeyMaterialForStorage());
+    onStage("encrypting");
+    await storeFheKeysWithCredential({ keys: material.storedKeys, credential });
   }
 
-  onStage("generating");
-  const material =
-    (await getPreGeneratedKeys()) ?? (await generateFheKeyMaterialForStorage());
-  const { storedKeys, publicKeyFingerprint: fingerprint } = material;
-
-  onStage("encrypting");
-  await storeFheKeysWithCredential({ keys: storedKeys, credential });
   const vaultKey = await unlockVaultKey(vaultMaterial, { userId });
   if (!vaultKey) {
     throw new Error("Your encryption keys were not saved. Please try again.");
   }
-  await registerVaultBinding(vaultKey, vaultMaterial);
+  const current = existing?.secretId === vaultKey.secretId ? existing : null;
+  if (!current?.hasBinding) {
+    await registerVaultBinding(vaultKey, vaultMaterial);
+  }
 
   onStage("registering");
-  const keyId = await registerFheKeys(storedKeys);
-
-  await persistFheKeyId(keyId, fingerprint);
-  await setFheEnrollmentComplete(keyId);
+  let keyId = current?.keyId;
+  if (!keyId) {
+    const keys = await getStoredFheKeys({
+      credential: vaultMaterial,
+      userId,
+      secretId: vaultKey.secretId,
+    });
+    if (!keys) {
+      throw new Error("Couldn't find your saved encryption keys.");
+    }
+    keyId = await registerFheKeys(vaultKey.secretId, keys);
+    await persistFheKeyId(vaultKey.secretId, keyId, keys.publicKeyFingerprint);
+  }
+  await completeFheEnrollment(vaultKey.secretId, keyId);
   return vaultKey;
 }

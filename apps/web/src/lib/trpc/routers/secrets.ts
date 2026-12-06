@@ -7,6 +7,8 @@
  */
 import "server-only";
 
+import crypto from "node:crypto";
+
 import { TRPCError } from "@trpc/server";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
@@ -23,7 +25,9 @@ import {
   detachVaultCredential,
   getEncryptedSecretByUserAndType,
   getSecretWrappersBySecretId,
+  getVaultEnrollment,
   updateEncryptedSecretMetadata,
+  upsertCredentialBindingCommitment,
   upsertSecretWrapper,
 } from "@/lib/db/queries/privacy";
 import {
@@ -57,6 +61,10 @@ import {
   requireRecoveryFactorChange,
   router,
 } from "../server";
+import {
+  credentialBindingCommitmentSchema,
+  requireFreshCredentialBindingConfirmation,
+} from "./credential-bindings";
 
 const metadataSchema = z.record(z.string(), z.unknown()).nullable().optional();
 const sha256HexSchema = z.string().regex(/^[a-fA-F0-9]{64}$/);
@@ -401,6 +409,8 @@ export const secretsRouter = router({
         kekSource: unlockingKekSourceSchema,
         /** Recovery key only: SHA-256 of `deriveRecoveryKeyVerifier`'s output. */
         verifierHash: sha256HexSchema.optional(),
+        credentialBindingCommitment:
+          credentialBindingCommitmentSchema.optional(),
       })
     )
     .mutation(async ({ ctx, input }) => {
@@ -409,27 +419,71 @@ export const secretsRouter = router({
       if (writesRecoveryKey) {
         await requireRecoveryFactorChange(ctx, "recovery_key");
       }
-      const root = await requireVaultRoot(ctx.userId);
-      if (root.id !== input.secretId) {
+      const commitment = input.credentialBindingCommitment;
+      if (commitment && !writesRecoveryKey) {
         throw new TRPCError({
-          code: "CONFLICT",
-          message: "Encryption keys changed. Please try again.",
+          code: "BAD_REQUEST",
+          message: "Only a recovery key can save a binding with its wrapper.",
         });
       }
+      const authContext = commitment
+        ? await getAuthenticationStateBySessionId(ctx.session.session.id)
+        : null;
 
-      const replacing =
-        writesRecoveryKey &&
-        (await getSecretWrappersBySecretId(root.id)).some(
-          (w) => w.credentialId === input.credentialId
+      const { wrapper, replacing } = await db.transaction(async (tx) => {
+        const enrollment = await getVaultEnrollment(ctx.userId, tx);
+        if (enrollment?.secretId !== input.secretId) {
+          throw new TRPCError({
+            code: "CONFLICT",
+            message: "Encryption keys changed. Please try again.",
+          });
+        }
+        const replacing =
+          writesRecoveryKey &&
+          Boolean(
+            await tx
+              .select({ id: secretWrappers.id })
+              .from(secretWrappers)
+              .where(
+                and(
+                  eq(secretWrappers.secretId, input.secretId),
+                  eq(secretWrappers.credentialId, input.credentialId)
+                )
+              )
+              .get()
+          );
+        if (commitment && !enrollment.commitments.includes(commitment)) {
+          requireFreshCredentialBindingConfirmation(
+            authContext ? authContext.authenticatedAt * 1000 : null
+          );
+        }
+        const wrapper = await upsertSecretWrapper(
+          {
+            secretId: input.secretId,
+            userId: ctx.userId,
+            credentialId: input.credentialId,
+            wrappedDek: input.wrappedDek,
+            prfSalt: input.prfSalt,
+            kekSource: input.kekSource,
+            verifierHash: input.verifierHash?.toLowerCase(),
+          },
+          tx
         );
-      const wrapper = await upsertSecretWrapper({
-        secretId: root.id,
-        userId: ctx.userId,
-        credentialId: input.credentialId,
-        wrappedDek: input.wrappedDek,
-        prfSalt: input.prfSalt,
-        kekSource: input.kekSource,
-        verifierHash: input.verifierHash?.toLowerCase(),
+        if (commitment) {
+          await upsertCredentialBindingCommitment(
+            {
+              id: crypto.randomUUID(),
+              secretId: input.secretId,
+              userId: ctx.userId,
+              credentialId: input.credentialId,
+              credentialKind: "recovery_key",
+              commitment,
+              authContextId: authContext?.id ?? null,
+            },
+            tx
+          );
+        }
+        return { wrapper, replacing };
       });
       if (writesRecoveryKey) {
         await notifyRecoveryFactorChange({
@@ -521,6 +575,7 @@ export const secretsRouter = router({
     .input(
       z.object({
         secretType: secretTypeSchema,
+        secretId: z.string().optional(),
         metadata: metadataSchema,
       })
     )
@@ -529,7 +584,7 @@ export const secretsRouter = router({
         ctx.userId,
         input.secretType
       );
-      if (!existing) {
+      if (!existing || (input.secretId && existing.id !== input.secretId)) {
         throw new TRPCError({
           code: "NOT_FOUND",
           message: "Secret not found.",
@@ -544,6 +599,7 @@ export const secretsRouter = router({
       const updated = await updateEncryptedSecretMetadata({
         userId: ctx.userId,
         secretType: input.secretType,
+        secretId: existing.id,
         metadata: mergedMetadata,
       });
 

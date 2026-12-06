@@ -12,10 +12,15 @@ import type {
 import crypto from "node:crypto";
 
 import { constantTimeEqual } from "better-auth/crypto";
-import { and, desc, eq, isNull } from "drizzle-orm";
+import { and, desc, eq, isNotNull, isNull, or } from "drizzle-orm";
 
 import { getCiphertextHmacKey } from "@/lib/privacy/primitives/derived-keys";
 import { encodeAad } from "@/lib/privacy/primitives/symmetric";
+import {
+  OPAQUE_CREDENTIAL_ID,
+  RECOVERY_KEY_CREDENTIAL_ID,
+  VAULT_ROOT_SECRET_TYPE,
+} from "@/lib/privacy/secrets/catalog";
 
 import { type DbExecutor, db } from "../connection";
 import { isoTimestampNow } from "../schema/auth";
@@ -130,6 +135,7 @@ export async function getSecretWrappersBySecretId(
 export async function updateEncryptedSecretMetadata(data: {
   userId: string;
   secretType: string;
+  secretId?: string;
   metadata: Record<string, unknown> | null;
 }): Promise<EncryptedSecretRecord | null> {
   const row = await db
@@ -140,7 +146,8 @@ export async function updateEncryptedSecretMetadata(data: {
     .where(
       and(
         eq(encryptedSecrets.userId, data.userId),
-        eq(encryptedSecrets.secretType, data.secretType)
+        eq(encryptedSecrets.secretType, data.secretType),
+        data.secretId ? eq(encryptedSecrets.id, data.secretId) : undefined
       )
     )
     .returning()
@@ -149,19 +156,22 @@ export async function updateEncryptedSecretMetadata(data: {
   return row ?? null;
 }
 
-export async function upsertSecretWrapper(data: {
-  secretId: string;
-  userId: string;
-  credentialId: string;
-  wrappedDek: string;
-  prfSalt?: string | null | undefined;
-  kekSource?: string | undefined;
-  verifierHash?: string | null | undefined;
-}): Promise<SecretWrapperRecord> {
+export async function upsertSecretWrapper(
+  data: {
+    secretId: string;
+    userId: string;
+    credentialId: string;
+    wrappedDek: string;
+    prfSalt?: string | null | undefined;
+    kekSource?: string | undefined;
+    verifierHash?: string | null | undefined;
+  },
+  executor: DbExecutor = db
+): Promise<SecretWrapperRecord> {
   const kekSource = data.kekSource ?? "prf";
   const verifierHash = data.verifierHash ?? null;
 
-  const row = await db
+  const row = await executor
     .insert(secretWrappers)
     .values({
       secretId: data.secretId,
@@ -520,6 +530,72 @@ export async function upsertCredentialBindingCommitment(
     throw new Error("Failed to upsert credential binding commitment");
   }
   return row;
+}
+
+export async function getVaultEnrollment(
+  userId: string,
+  executor: DbExecutor = db
+) {
+  const rows = await executor
+    .select({
+      secretId: encryptedSecrets.id,
+      metadata: encryptedSecrets.metadata,
+      wrapperId: secretWrappers.id,
+      commitment: credentialBindingCommitments.commitment,
+    })
+    .from(encryptedSecrets)
+    .leftJoin(
+      secretWrappers,
+      and(
+        eq(secretWrappers.secretId, encryptedSecrets.id),
+        eq(secretWrappers.userId, userId),
+        or(
+          and(
+            eq(secretWrappers.kekSource, "prf"),
+            isNotNull(secretWrappers.prfSalt)
+          ),
+          and(
+            eq(secretWrappers.kekSource, "opaque"),
+            eq(secretWrappers.credentialId, OPAQUE_CREDENTIAL_ID)
+          ),
+          and(
+            eq(secretWrappers.kekSource, "recovery_key"),
+            eq(secretWrappers.credentialId, RECOVERY_KEY_CREDENTIAL_ID)
+          )
+        )
+      )
+    )
+    .leftJoin(
+      credentialBindingCommitments,
+      and(
+        eq(credentialBindingCommitments.secretId, encryptedSecrets.id),
+        eq(credentialBindingCommitments.userId, userId),
+        eq(
+          credentialBindingCommitments.credentialId,
+          secretWrappers.credentialId
+        ),
+        isNull(credentialBindingCommitments.revokedAt)
+      )
+    )
+    .where(
+      and(
+        eq(encryptedSecrets.userId, userId),
+        eq(encryptedSecrets.secretType, VAULT_ROOT_SECRET_TYPE)
+      )
+    )
+    .all();
+  const root = rows[0];
+  if (!root) {
+    return null;
+  }
+  return {
+    secretId: root.secretId,
+    metadata: root.metadata,
+    hasUnlockingWrapper: rows.some((row) => row.wrapperId !== null),
+    commitments: rows.flatMap((row) =>
+      row.commitment ? [row.commitment] : []
+    ),
+  };
 }
 
 export async function getActiveCredentialBindingCommitments(

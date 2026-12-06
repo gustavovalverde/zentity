@@ -7,7 +7,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createSessionAuthenticationContext } from "@/lib/auth/auth-context";
 import { db } from "@/lib/db/connection";
-import { getActiveCredentialBindingCommitments } from "@/lib/db/queries/privacy";
+import {
+  getActiveCredentialBindingCommitments,
+  updateEncryptedSecretMetadata,
+} from "@/lib/db/queries/privacy";
 import { sessions } from "@/lib/db/schema/auth";
 import {
   credentialBindingCommitments,
@@ -30,6 +33,7 @@ import {
 } from "@/lib/privacy/zk/hash-to-field";
 import { AuthMode } from "@/lib/privacy/zk/proof-types";
 import { credentialBindingsRouter } from "@/lib/trpc/routers/credential-bindings";
+import { identityRouter } from "@/lib/trpc/routers/identity";
 import { secretsRouter } from "@/lib/trpc/routers/secrets";
 import { createTestUser, resetDatabase } from "@/test-utils/db-test-utils";
 
@@ -46,9 +50,9 @@ const ORIGINAL_KEY = new Uint8Array(32).fill(1);
 const REPLACEMENT_KEY = new Uint8Array(32).fill(2);
 
 /** A wallet (Sign-In with Ethereum) session, the only sign-in a wallet-only account has. */
-async function walletSession(userId: string): Promise<string> {
+async function walletSession(userId: string, ageMs = 0): Promise<string> {
   const sessionId = crypto.randomUUID();
-  const now = new Date();
+  const now = new Date(Date.now() - ageMs);
   await db
     .insert(sessions)
     .values({
@@ -235,6 +239,89 @@ describe("credentialBindings.register with a recovery key", () => {
       register(userId, sessionId, secretId, commitment, REPLACEMENT_KEY)
     ).resolves.toEqual(original);
     expect(await bindingAccepts(userId, commitment)).toBe(true);
+  });
+
+  it("requires fresh sign-in before registering a recovery key binding", async () => {
+    const secretId = await enrollWithRecoveryKey(userId, sessionId);
+    const agedSession = await walletSession(userId, 6 * 60 * 1000);
+    const commitment = await baseCommitment(vaultKey, userId);
+
+    await expect(
+      register(userId, agedSession, secretId, commitment)
+    ).rejects.toMatchObject({
+      code: "FORBIDDEN",
+      message: "Credential confirmation expired. Please try again.",
+    });
+    expect(await getActiveCredentialBindingCommitments(userId)).toEqual([]);
+  });
+
+  it("requires a binding on the saved vault before completing FHE enrollment", async () => {
+    const secretId = await enrollWithRecoveryKey(userId, sessionId);
+    await updateEncryptedSecretMetadata({
+      userId,
+      secretType: "fhe_keys",
+      metadata: { keyId: "fhe-key" },
+    });
+    const caller = identityRouter.createCaller(context(userId, sessionId));
+    const input = {
+      secretId,
+      fheKeyId: "fhe-key",
+      fheStatus: "complete" as const,
+    };
+    await expect(caller.setFheStatus(input)).rejects.toMatchObject({
+      code: "CONFLICT",
+    });
+
+    await expect(
+      caller.setFheStatus({ ...input, fheStatus: "pending" })
+    ).rejects.toMatchObject({
+      code: "CONFLICT",
+    });
+
+    await register(
+      userId,
+      sessionId,
+      secretId,
+      await baseCommitment(vaultKey, userId)
+    );
+    await expect(
+      caller.setFheStatus({ ...input, secretId: "previous-root" })
+    ).rejects.toMatchObject({
+      code: "CONFLICT",
+    });
+    await expect(caller.setFheStatus(input)).resolves.toEqual({
+      success: true,
+    });
+  });
+
+  it("saves the replacement recovery wrapper and binding together", async () => {
+    const secretId = await enrollWithRecoveryKey(userId, sessionId);
+    const commitment = await baseCommitment(vaultKey, userId);
+    const verifier = await deriveRecoveryKeyVerifier(REPLACEMENT_KEY, userId);
+    const input = {
+      secretId,
+      credentialId: RECOVERY_KEY,
+      wrappedDek: WRAPPED_DEK,
+      kekSource: "recovery_key" as const,
+      verifierHash: await sha256Hex(verifier),
+      credentialBindingCommitment: commitment,
+    };
+    const agedSession = await walletSession(userId, 6 * 60 * 1000);
+    await expect(
+      secretsRouter.createCaller(context(userId, agedSession)).addWrapper(input)
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+
+    await register(userId, sessionId, secretId, commitment);
+    await expect(
+      secretsRouter.createCaller(context(userId, agedSession)).addWrapper(input)
+    ).resolves.toHaveProperty("wrapper");
+    expect(await bindingAccepts(userId, commitment)).toBe(true);
+    await expect(
+      register(userId, sessionId, secretId, commitment)
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(
+      register(userId, sessionId, secretId, commitment, REPLACEMENT_KEY)
+    ).resolves.toHaveProperty("credentialBindingId");
   });
 
   it("refuses a recovery key binding without a recovery key wrapper", async () => {

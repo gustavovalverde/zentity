@@ -3,7 +3,7 @@ import { z } from "zod";
 
 import { requireBrowserSession } from "@/lib/auth/resource-auth";
 import {
-  getEncryptedSecretByUserAndType,
+  getVaultEnrollment,
   updateEncryptedSecretMetadata,
 } from "@/lib/db/queries/privacy";
 import { fheLimiter, rateLimitResponse } from "@/lib/http/rate-limit";
@@ -18,6 +18,7 @@ export const runtime = "nodejs";
 
 const nonEmptyBytes = z.instanceof(Uint8Array).refine((v) => v.byteLength > 0);
 const registerFheKeySchema = z.object({
+  secretId: z.string().min(1),
   publicKey: nonEmptyBytes,
   serverKey: nonEmptyBytes,
 });
@@ -51,11 +52,11 @@ export async function POST(req: Request) {
     return rateLimitResponse(retryAfter);
   }
 
-  const existingSecret = await getEncryptedSecretByUserAndType(
-    userId,
-    "fhe_keys"
-  );
-  if (!existingSecret) {
+  const existingSecret = await getVaultEnrollment(userId);
+  if (
+    !existingSecret?.hasUnlockingWrapper ||
+    existingSecret.secretId !== payload.secretId
+  ) {
     return jsonError(
       "Secure your encryption keys before registering them.",
       409
@@ -74,12 +75,16 @@ export async function POST(req: Request) {
       flowId: req.headers.get("x-zentity-flow-id") ?? undefined,
     });
 
-    await updateEncryptedSecretMetadata({
+    const updated = await updateEncryptedSecretMetadata({
       userId,
       secretType: "fhe_keys",
+      secretId: existingSecret.secretId,
       metadata: { ...existingSecret.metadata, keyId },
     });
 
+    if (!updated) {
+      return jsonError("Encryption keys changed. Please try again.", 409);
+    }
     return msgpackResponse({ keyId });
   } catch (error) {
     const ref = sanitizeAndLogApiError(error, req, {

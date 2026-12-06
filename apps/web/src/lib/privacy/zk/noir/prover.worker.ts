@@ -608,8 +608,7 @@ async function generateNationalityProofClient(
 /**
  * Generate an identity binding proof
  *
- * PRIVACY: The binding secret (derived from passkey PRF, OPAQUE export key,
- * or wallet signature) stays in this worker. Only the ZK proof is returned.
+ * PRIVACY: The vault binding secret stays in this worker. Only the ZK proof is returned.
  */
 async function generateIdentityBindingProof(
   payload: IdentityBindingPayload
@@ -645,7 +644,6 @@ async function generateIdentityBindingProof(
   ]);
 
   logWorker("proof", "Reduced field values", {
-    bindingSecret: `${bindingSecretReduced.slice(0, 20)}...`,
     userIdHash: `${userIdHashReduced.slice(0, 20)}...`,
     documentHash: `${documentHashReduced.slice(0, 20)}...`,
     msgSenderHash: `${msgSenderHashField.slice(0, 20)}...`,

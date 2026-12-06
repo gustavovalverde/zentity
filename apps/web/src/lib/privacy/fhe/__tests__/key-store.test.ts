@@ -98,10 +98,11 @@ describe("fhe-key-store", () => {
         },
       },
     });
-    await persistFheKeyId("key-123");
+    await persistFheKeyId("secret-123", "key-123");
 
     expect(trpcMocks.secrets.updateSecretMetadata.mutate).toHaveBeenCalledWith({
       secretType: "fhe_keys",
+      secretId: "secret-123",
       metadata: {
         keyId: "key-123",
         publicKeyFingerprint: expect.stringMatching(SHA256_HEX_RE),

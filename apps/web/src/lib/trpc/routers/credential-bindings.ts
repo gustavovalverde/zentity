@@ -11,7 +11,10 @@ import { z } from "zod";
 import { getAuthenticationStateBySessionId } from "@/lib/auth/auth-context";
 import { matchesRecoveryKeyVerifier } from "@/lib/auth/recovery-factors";
 import { db } from "@/lib/db/connection";
-import { upsertCredentialBindingCommitment } from "@/lib/db/queries/privacy";
+import {
+  getVaultEnrollment,
+  upsertCredentialBindingCommitment,
+} from "@/lib/db/queries/privacy";
 import { passkeys } from "@/lib/db/schema/auth";
 import { encryptedSecrets, secretWrappers } from "@/lib/db/schema/privacy";
 import { RECOVERY_KEY_CREDENTIAL_ID } from "@/lib/privacy/secrets/catalog";
@@ -20,7 +23,7 @@ import { protectedProcedure, router } from "../server";
 
 const CREDENTIAL_BINDING_FRESHNESS_MS = 5 * 60 * 1000;
 
-const credentialBindingCommitmentSchema = z
+export const credentialBindingCommitmentSchema = z
   .string()
   .regex(/^0x[0-9a-fA-F]+$/)
   .transform((value) => value.toLowerCase());
@@ -43,16 +46,37 @@ async function passkeyRegisteredAt(
 async function credentialConfirmedAt(params: {
   authContext: AuthenticationState | null;
   credentialId: string;
-  credentialKind: "passkey" | "opaque";
+  credentialKind: "passkey" | "opaque" | "recovery_key";
   userId: string;
 }): Promise<number | null> {
   const { authContext, credentialKind } = params;
-  if (authContext?.loginMethod === credentialKind) {
+  if (
+    authContext &&
+    (authContext.loginMethod === credentialKind ||
+      credentialKind === "recovery_key")
+  ) {
     return authContext.authenticatedAt * 1000;
   }
   return credentialKind === "passkey"
     ? await passkeyRegisteredAt(params.userId, params.credentialId)
     : null;
+}
+
+export function requireFreshCredentialBindingConfirmation(
+  confirmedAtMs: number | null
+) {
+  if (confirmedAtMs === null) {
+    throw new TRPCError({
+      code: "FORBIDDEN",
+      message: "Fresh credential confirmation is required.",
+    });
+  }
+  if (Date.now() - confirmedAtMs > CREDENTIAL_BINDING_FRESHNESS_MS) {
+    throw new TRPCError({
+      code: "FORBIDDEN",
+      message: "Credential confirmation expired. Please try again.",
+    });
+  }
 }
 
 const bindingInput = z.object({
@@ -62,6 +86,20 @@ const bindingInput = z.object({
 });
 
 export const credentialBindingsRouter = router({
+  enrollmentStatus: protectedProcedure.query(async ({ ctx }) => {
+    const enrollment = await getVaultEnrollment(ctx.userId);
+    return (
+      enrollment && {
+        secretId: enrollment.secretId,
+        keyId:
+          typeof enrollment.metadata?.keyId === "string"
+            ? enrollment.metadata.keyId
+            : null,
+        hasUnlockingWrapper: enrollment.hasUnlockingWrapper,
+        hasBinding: enrollment.commitments.length > 0,
+      }
+    );
+  }),
   register: protectedProcedure
     .input(
       z.discriminatedUnion("credentialKind", [
@@ -78,26 +116,13 @@ export const credentialBindingsRouter = router({
         (await getAuthenticationStateBySessionId(ctx.session.session.id)) ??
         ctx.authContext ??
         null;
-      if (input.credentialKind !== "recovery_key") {
-        const confirmedAtMs = await credentialConfirmedAt({
-          authContext,
-          credentialId: input.credentialId,
-          credentialKind: input.credentialKind,
-          userId: ctx.userId,
-        });
-        if (confirmedAtMs === null) {
-          throw new TRPCError({
-            code: "FORBIDDEN",
-            message: "Fresh credential confirmation is required.",
-          });
-        }
-        if (Date.now() - confirmedAtMs > CREDENTIAL_BINDING_FRESHNESS_MS) {
-          throw new TRPCError({
-            code: "FORBIDDEN",
-            message: "Credential confirmation expired. Please try again.",
-          });
-        }
-      }
+      const confirmedAtMs = await credentialConfirmedAt({
+        authContext,
+        credentialId: input.credentialId,
+        credentialKind: input.credentialKind,
+        userId: ctx.userId,
+      });
+      requireFreshCredentialBindingConfirmation(confirmedAtMs);
 
       return await db.transaction(async (tx) => {
         const wrapper = await tx

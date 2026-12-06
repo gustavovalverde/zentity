@@ -101,14 +101,21 @@ export async function storeFheKeysWithCredential(params: {
   return { secretId: result.secretId };
 }
 
-export async function registerFheKeys(storedKeys: {
-  serverKey: Uint8Array;
-  publicKey: Uint8Array;
-}): Promise<string> {
+export async function registerFheKeys(
+  secretId: string,
+  storedKeys: {
+    serverKey: Uint8Array;
+    publicKey: Uint8Array;
+  }
+): Promise<string> {
   const { fetchMsgpack } = await import("@/lib/http/binary-transport");
   const { keyId } = await fetchMsgpack<{ keyId: string }>(
     "/api/fhe/keys/register",
-    { serverKey: storedKeys.serverKey, publicKey: storedKeys.publicKey },
+    {
+      secretId,
+      serverKey: storedKeys.serverKey,
+      publicKey: storedKeys.publicKey,
+    },
     { credentials: "include" }
   );
   return keyId;
@@ -154,6 +161,7 @@ export async function getStoredFheKeys(confirmed?: {
 }
 
 export async function persistFheKeyId(
+  secretId: string,
   keyId: string,
   publicKeyFingerprint?: string
 ): Promise<void> {
@@ -163,6 +171,7 @@ export async function persistFheKeyId(
   }
 
   await trpc.secrets.updateSecretMetadata.mutate({
+    secretId,
     secretType: SECRET_TYPE,
     metadata: {
       keyId,
@@ -170,7 +179,7 @@ export async function persistFheKeyId(
     },
   });
 
-  if (cached) {
+  if (cached?.secretId === secretId) {
     cached.keys.keyId = keyId;
     if (fingerprint) {
       cached.keys.publicKeyFingerprint = fingerprint;

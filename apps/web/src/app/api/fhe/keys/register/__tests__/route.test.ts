@@ -12,7 +12,7 @@ const fheMocks = vi.hoisted(() => ({
 vi.mock("@/lib/privacy/fhe/backend", () => fheMocks);
 
 const dbMocks = vi.hoisted(() => ({
-  getEncryptedSecretByUserAndType: vi.fn(),
+  getVaultEnrollment: vi.fn(),
   updateEncryptedSecretMetadata: vi.fn(),
 }));
 
@@ -44,7 +44,7 @@ describe("fhe keys/register route", () => {
         { status: 401, headers: { "content-type": "application/json" } }
       ),
     } as never);
-    dbMocks.getEncryptedSecretByUserAndType.mockResolvedValue(null);
+    dbMocks.getVaultEnrollment.mockResolvedValue(null);
   });
 
   it("rejects invalid msgpack", async () => {
@@ -64,6 +64,7 @@ describe("fhe keys/register route", () => {
   it("requires non-empty key bytes", async () => {
     authenticate();
     const req = makeRequest({
+      secretId: "root-1",
       serverKey: new Uint8Array([]),
       publicKey: new Uint8Array([1]),
     });
@@ -103,6 +104,7 @@ describe("fhe keys/register route", () => {
 
   it("requires authentication", async () => {
     const req = makeRequest({
+      secretId: "root-1",
       serverKey: new Uint8Array([1]),
       publicKey: new Uint8Array([2]),
     });
@@ -120,12 +122,15 @@ describe("fhe keys/register route", () => {
       ok: true,
       session: { user: { id: "user-1" } },
     } as never);
-    dbMocks.getEncryptedSecretByUserAndType.mockResolvedValue({
+    dbMocks.getVaultEnrollment.mockResolvedValue({
+      secretId: "root-1",
+      hasUnlockingWrapper: true,
       metadata: { keyId: "existing-key" },
     });
 
     const response = await POST(
       makeRequest({
+        secretId: "root-1",
         serverKey: new Uint8Array([1]),
         publicKey: new Uint8Array([2]),
       })
@@ -143,6 +148,27 @@ describe("fhe keys/register route", () => {
     authenticate();
     const response = await POST(
       makeRequest({
+        secretId: "root-1",
+        serverKey: new Uint8Array([9]),
+        publicKey: new Uint8Array([8]),
+      })
+    );
+
+    expect(response.status).toBe(409);
+    expect(fheMocks.registerFheKey).not.toHaveBeenCalled();
+  });
+
+  it("requires a supported wrapper on the current vault", async () => {
+    authenticate();
+    dbMocks.getVaultEnrollment.mockResolvedValue({
+      secretId: "root-1",
+      hasUnlockingWrapper: false,
+      metadata: { keyId: "previous-key" },
+    });
+
+    const response = await POST(
+      makeRequest({
+        secretId: "root-1",
         serverKey: new Uint8Array([9]),
         publicKey: new Uint8Array([8]),
       })
@@ -157,13 +183,17 @@ describe("fhe keys/register route", () => {
       ok: true,
       session: { user: { id: "user-2" } },
     } as never);
-    dbMocks.getEncryptedSecretByUserAndType.mockResolvedValue({
+    dbMocks.getVaultEnrollment.mockResolvedValue({
+      secretId: "root-1",
+      hasUnlockingWrapper: true,
       metadata: { envelopeFormat: "msgpack" },
     });
+    dbMocks.updateEncryptedSecretMetadata.mockResolvedValue({ id: "root-1" });
     fheMocks.registerFheKey.mockResolvedValue({ keyId: "new-key" });
 
     const response = await POST(
       makeRequest({
+        secretId: "root-1",
         serverKey: new Uint8Array([9]),
         publicKey: new Uint8Array([8]),
       })
@@ -177,6 +207,7 @@ describe("fhe keys/register route", () => {
     expect(dbMocks.updateEncryptedSecretMetadata).toHaveBeenCalledWith({
       userId: "user-2",
       secretType: "fhe_keys",
+      secretId: "root-1",
       metadata: { envelopeFormat: "msgpack", keyId: "new-key" },
     });
   });

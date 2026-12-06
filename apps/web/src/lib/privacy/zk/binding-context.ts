@@ -248,16 +248,9 @@ export async function getBindingContext(
   }
 }
 
-/**
- * Register the identity-binding commitment of the vault under the credential
- * that just unlocked or wrapped it, so identity binding proofs verify. The
- * session must have just confirmed the password or passkey, or prove
- * possession of the recovery key in this request.
- */
-export async function registerVaultBinding(
-  vaultKey: VaultKey,
-  material: VaultCredentialMaterial
-): Promise<void> {
+export async function deriveVaultBindingCommitment(
+  vaultKey: VaultKey
+): Promise<string> {
   const secret = await deriveBindingSecret({
     authMode: AuthMode.VAULT,
     vaultKey: vaultKey.key,
@@ -265,10 +258,20 @@ export async function registerVaultBinding(
     documentHash: "0x00",
   });
   const inputs = prepareBindingProofInputs(secret);
-  const commitment = await generateBaseCommitment(
+  return await generateBaseCommitment(
     inputs.bindingSecretField,
     inputs.userIdHashField
   );
+}
+
+/**
+ * Register the identity-binding commitment for the credential opening the vault.
+ */
+export async function registerVaultBinding(
+  vaultKey: VaultKey,
+  material: VaultCredentialMaterial
+): Promise<void> {
+  const commitment = await deriveVaultBindingCommitment(vaultKey);
   const binding = {
     secretId: vaultKey.secretId,
     credentialId: vaultCredentialId(material),

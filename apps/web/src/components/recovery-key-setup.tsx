@@ -13,7 +13,7 @@ import { asyncHandler } from "@/lib/async-handler";
 import { withPasskeyConfirmation } from "@/lib/auth/passkey/client";
 import { generateRecoveryKey } from "@/lib/privacy/credentials/recovery-key";
 import { addVaultCredential, type VaultKey } from "@/lib/privacy/secrets/vault";
-import { registerVaultBinding } from "@/lib/privacy/zk/binding-context";
+import { deriveVaultBindingCommitment } from "@/lib/privacy/zk/binding-context";
 
 function recoveryKeyText(words: string[]): string {
   const numbered = words.map((word, index) => `${index + 1}. ${word}`);
@@ -37,8 +37,12 @@ export async function addRecoveryKey(
   recoveryKey: Uint8Array
 ): Promise<void> {
   const material = { type: "recovery_key", recoveryKey } as const;
-  await withPasskeyConfirmation(() => addVaultCredential(vaultKey, material));
-  await registerVaultBinding(vaultKey, material);
+  const commitment = await deriveVaultBindingCommitment(vaultKey);
+  await withPasskeyConfirmation(() =>
+    addVaultCredential(vaultKey, material, {
+      credentialBindingCommitment: commitment,
+    })
+  );
 }
 
 /**

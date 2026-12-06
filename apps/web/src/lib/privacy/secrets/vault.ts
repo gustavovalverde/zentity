@@ -648,7 +648,8 @@ export async function loadSecretWithCredential(
  */
 export async function addVaultCredential(
   vaultKey: VaultKey,
-  material: VaultCredentialMaterial
+  material: VaultCredentialMaterial,
+  binding?: { credentialBindingCommitment: string }
 ): Promise<void> {
   const wrappedDek = await wrapForCredential(material, {
     secretId: vaultKey.secretId,
@@ -661,6 +662,7 @@ export async function addVaultCredential(
     credentialId: vaultCredentialId(material),
     wrappedDek,
     kekSource: vaultKekSource(material),
+    ...binding,
     ...(material.type === "passkey"
       ? { prfSalt: bytesToBase64(material.prfSalt) }
       : {}),

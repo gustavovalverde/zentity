@@ -288,11 +288,10 @@ export async function generateFaceMatchProof(
 /**
  * Generate a zero-knowledge proof of identity binding (CLIENT-SIDE)
  *
- * PRIVACY: The binding secret (derived from passkey PRF, OPAQUE export key,
- * or wallet signature) NEVER leaves the browser. Only the ZK proof and
+ * PRIVACY: The binding secret derives from the vault key and stays in the browser. Only the ZK proof and
  * binding commitment are returned. Auth mode is NOT revealed.
  *
- * @param bindingSecret - Auth-mode-specific secret as hex field
+ * @param bindingSecret - Vault binding secret as a hex field
  * @param userIdHash - Hashed user ID as hex field
  * @param documentHash - Document commitment as hex field
  * @param options.nonce - Server-issued nonce for replay resistance
