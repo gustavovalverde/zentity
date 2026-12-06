@@ -7,7 +7,10 @@ import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { toast } from "sonner";
 
-import { RecoveryKeySetup } from "@/components/recovery-key-setup";
+import {
+  addRecoveryKey,
+  RecoveryKeySetup,
+} from "@/components/recovery-key-setup";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import {
   AlertDialog,
@@ -176,7 +179,7 @@ export function RecoveryKeySection({
                 router.refresh();
               }}
               replacing={Boolean(recoveryKey)}
-              vaultKey={setupKey}
+              save={(key) => addRecoveryKey(setupKey, key)}
             />
           ) : null}
         </DialogContent>
@@ -188,7 +191,8 @@ export function RecoveryKeySection({
             <AlertDialogTitle>Remove your recovery key?</AlertDialogTitle>
             <AlertDialogDescription>
               The saved words will stop working. You'll only be able to open
-              your encrypted data with your passkeys, password, or wallet.
+              your encrypted data with a passkey or password that already opens
+              your vault.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

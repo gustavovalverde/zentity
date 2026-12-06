@@ -1,5 +1,6 @@
 "use client";
 
+import type { AuthMode } from "@/lib/auth/session";
 import type { SecurityBadgeInput } from "./_components/client-security-badges";
 
 import { AlertTriangle, ExternalLink } from "lucide-react";
@@ -90,7 +91,6 @@ export function OAuthConsentClient({
   scopeParam,
   securityBadgeInput,
   authMode,
-  wallet,
 }: Readonly<{
   clientId: string | null;
   clientHostname: string | null;
@@ -100,8 +100,7 @@ export function OAuthConsentClient({
   optionalScopes: string[];
   scopeParam: string;
   securityBadgeInput: SecurityBadgeInput | null;
-  authMode: "passkey" | "opaque" | "wallet" | null;
-  wallet: { address: string; chainId: number } | null;
+  authMode: AuthMode;
 }>) {
   const rawClientName = clientMeta?.name ?? clientId ?? "Unknown app";
   const clientName =
@@ -475,7 +474,6 @@ export function OAuthConsentClient({
             authMode={authMode}
             disabled={isSubmitting}
             vault={vault}
-            wallet={wallet}
           />
 
           {missingIdentityFields.length > 0 && (

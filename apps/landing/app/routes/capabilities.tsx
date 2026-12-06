@@ -83,7 +83,7 @@ const architecturalProperties: Array<{
     title: "Custody Without Exposure",
     enables: "Breach immunity, credential-wrapped storage, user sovereignty",
     description:
-      "All sensitive data is encrypted with keys derived from the user's own credential: passkey, password, or wallet signature. The server stores encrypted blobs it cannot decrypt. A breach yields ciphertexts that are useless without the user's credential.",
+      "All sensitive data is encrypted with keys derived from the user's own passkey, password, or recovery key. The server stores encrypted blobs it cannot decrypt. A breach yields ciphertexts that are useless without the user's credential.",
   },
 ];
 

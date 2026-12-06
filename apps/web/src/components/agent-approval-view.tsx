@@ -360,7 +360,6 @@ export function AgentApprovalView({
   registeredAgent,
   requestId,
   userTier = 0,
-  wallet,
 }: Readonly<{
   agentIdentity?: AgentIdentitySummary | null;
   authMode: AuthMode;
@@ -370,7 +369,6 @@ export function AgentApprovalView({
   registeredAgent?: RegisteredAgentInfo | null;
   requestId: string;
   userTier?: 0 | 1 | 2 | 3;
-  wallet: { address: string; chainId: number } | null;
 }>) {
   const router = useRouter();
   const trpc = useTRPC();
@@ -1005,7 +1003,6 @@ export function AgentApprovalView({
             authMode={authMode}
             disabled={state === "approving"}
             vault={vault}
-            wallet={wallet}
           />
 
           {passkeyMissing && (

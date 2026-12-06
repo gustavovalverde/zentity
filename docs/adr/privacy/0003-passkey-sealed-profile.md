@@ -17,19 +17,19 @@ We need a single, privacy-preserving way to store user PII without allowing the 
 * No server-decryptable PII at rest
 * Single, consistent encryption mechanism for profile data
 * Keep email available for auth and recovery when provided
-* Support all credential types: passkey (PRF), password (OPAQUE), and wallet (EIP-712)
+* Support every vault credential: passkey (PRF), password (OPAQUE), and recovery key
 
 ## Decision Outcome
 
 Chosen option: move all profile PII into a credential-sealed secret (`PROFILE`) stored in `encrypted_secrets` with per-credential wrappers.
 
-The server stores only encrypted blobs and metadata; plaintext profile values are decrypted only in the browser after explicit user action. The user's credential type (passkey, password, or wallet) determines the key derivation method, but the envelope format and storage model are identical across all three.
+The server stores only encrypted blobs and metadata; plaintext profile values are decrypted only in the browser after explicit user action. The user's credential type (passkey, password, or recovery key) determines the key derivation method, but the envelope format and storage model are identical across all three.
 
 ### Expected Consequences
 
 * Strong privacy boundary: server cannot recover plaintext profile data.
 * Unified secret storage and simpler data governance.
-* Requires credential unlock (passkey prompt, password entry, or wallet signature) to access profile data.
+* Requires credential unlock (passkey prompt, password entry, or recovery key entry) to access profile data. A wallet signature never unlocks it.
 
 ## Alternatives Considered
 
@@ -45,3 +45,4 @@ The server stores only encrypted blobs and metadata; plaintext profile values ar
 ## Revision History
 
 * 2026-09-25: Recovery IDs removed. Email is the only identifier for password sign-in and password reset.
+* 2026-12-06: Wallet signatures no longer seal the profile. Wallet-only accounts open it with a passkey or a recovery key.

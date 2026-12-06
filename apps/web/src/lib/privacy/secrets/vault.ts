@@ -5,10 +5,10 @@
  *
  * The vault is the set of a user's encrypted secrets. The root secret's DEK
  * (the vault key) is wrapped once per unlocking credential: passkey PRF,
- * OPAQUE export key, wallet EIP-712 signature, or recovery key. Every other
- * secret's DEK is wrapped under a KEK derived from the vault key, so any
- * unlocking credential opens every secret, including ones stored after the
- * credential was added.
+ * OPAQUE export key, or recovery key. A wallet only signs in; it never opens
+ * the vault. Every other secret's DEK is wrapped under a KEK derived from the
+ * vault key, so any unlocking credential opens every secret, including ones
+ * stored after the credential was added.
  *
  * Credential material is NEVER cached — each operation prompts for fresh material.
  */
@@ -40,13 +40,8 @@ import {
   deriveKekFromPrf,
   deriveKekFromRecoveryKey,
   deriveKekFromVaultKey,
-  deriveKekFromWalletSignature,
   deriveRecoveryKeyVerifier,
 } from "@/lib/privacy/credentials/derivation";
-import {
-  getWalletCredentialId,
-  WALLET_CREDENTIAL_PREFIX,
-} from "@/lib/privacy/credentials/wallet";
 import { unwrapDek, wrapDek } from "@/lib/privacy/credentials/wrap";
 import {
   base64ToBytes,
@@ -80,12 +75,6 @@ export type VaultCredentialMaterial =
       prfSalt: Uint8Array;
     }
   | { type: "opaque"; exportKey: Uint8Array }
-  | {
-      type: "wallet";
-      address: string;
-      chainId: number;
-      signatureBytes: Uint8Array;
-    }
   | { type: "recovery_key"; recoveryKey: Uint8Array };
 
 /**
@@ -216,14 +205,12 @@ async function resolvePasskeyUnlock(
   }
 }
 
-function vaultCredentialId(material: VaultCredentialMaterial): string {
+export function vaultCredentialId(material: VaultCredentialMaterial): string {
   switch (material.type) {
     case "passkey":
       return material.credentialId;
     case "opaque":
       return OPAQUE_CREDENTIAL_ID;
-    case "wallet":
-      return getWalletCredentialId(material);
     case "recovery_key":
       return RECOVERY_KEY_CREDENTIAL_ID;
     default: {
@@ -251,8 +238,6 @@ function deriveCredentialKek(
       );
     case "opaque":
       return deriveKekFromOpaqueExport(material.exportKey, userId);
-    case "wallet":
-      return deriveKekFromWalletSignature(material.signatureBytes, userId);
     case "recovery_key":
       return deriveKekFromRecoveryKey(material.recoveryKey, userId);
     default: {
@@ -260,6 +245,24 @@ function deriveCredentialKek(
       throw new Error("Unknown credential type");
     }
   }
+}
+
+/**
+ * What the server keeps to check a recovery key in an account recovery
+ * (`/recovery-key/verify`), for the wrapper of a recovery key.
+ */
+async function recoveryKeyVerifierHash(
+  material: VaultCredentialMaterial,
+  userId: string
+): Promise<{ verifierHash: string } | Record<string, never>> {
+  if (material.type !== "recovery_key") {
+    return {};
+  }
+  return {
+    verifierHash: await sha256Hex(
+      await deriveRecoveryKeyVerifier(material.recoveryKey, userId)
+    ),
+  };
 }
 
 async function wrapForCredential(
@@ -287,7 +290,6 @@ async function unwrapForCredential(
 const MISMATCH_MESSAGES: Record<VaultCredentialMaterial["type"], string> = {
   passkey: "This passkey can't open your encrypted data.",
   opaque: "This password can't open your encrypted data.",
-  wallet: "This wallet signature can't open your encrypted data.",
   recovery_key:
     "This recovery key doesn't match your account. Check the words and try again.",
 };
@@ -305,12 +307,10 @@ export function materialFromEnrollment(
       };
     case "opaque":
       return { type: "opaque", exportKey: credential.context.exportKey };
-    case "wallet":
+    case "recovery_key":
       return {
-        type: "wallet",
-        address: credential.context.address,
-        chainId: credential.context.chainId,
-        signatureBytes: credential.context.signatureBytes,
+        type: "recovery_key",
+        recoveryKey: credential.context.recoveryKey,
       };
     default: {
       const _exhaustive: never = credential;
@@ -518,6 +518,7 @@ export async function storeSecretWithCredential(params: {
     credentialId: string;
     kekSource: UnlockingKekSource | "vault";
     prfSalt?: string;
+    verifierHash?: string;
     wrappedDek: string;
   };
 
@@ -529,6 +530,7 @@ export async function storeSecretWithCredential(params: {
       ...(material.type === "passkey"
         ? { prfSalt: bytesToBase64(material.prfSalt) }
         : {}),
+      ...(await recoveryKeyVerifierHash(material, userId)),
     };
   } else {
     const vaultKey = await unlockVaultKey(material, { userId });
@@ -584,7 +586,7 @@ export async function storeSecretWithCredential(params: {
 
 /**
  * Load a secret, prompting for a passkey when the vault has passkey
- * wrappers. OPAQUE/wallet-only vaults throw requesting re-authentication
+ * wrappers. Password and recovery key vaults throw asking for that credential
  * (credential material is never cached).
  */
 export async function loadSecret(
@@ -610,20 +612,16 @@ export async function loadSecret(
     return vaultKey ? openVaultSecret(vaultKey, params) : null;
   }
 
-  if (
-    root.wrappers.some((w) =>
-      w.credentialId.startsWith(WALLET_CREDENTIAL_PREFIX)
-    )
-  ) {
-    throw new Error(
-      `Please sign the key access request with your wallet to access your ${label}.`
-    );
-  }
-
   if (root.wrappers.some((w) => w.credentialId === OPAQUE_CREDENTIAL_ID)) {
     throw new Error(
       `Please sign in again to access your ${label}. Your session key has expired.`
     );
+  }
+
+  if (
+    root.wrappers.some((w) => w.credentialId === RECOVERY_KEY_CREDENTIAL_ID)
+  ) {
+    throw new Error(`Enter your recovery key to access your ${label}.`);
   }
 
   throw new Error(`No credentials are registered for this ${label}.`);
@@ -666,16 +664,7 @@ export async function addVaultCredential(
     ...(material.type === "passkey"
       ? { prfSalt: bytesToBase64(material.prfSalt) }
       : {}),
-    ...(material.type === "recovery_key"
-      ? {
-          verifierHash: await sha256Hex(
-            await deriveRecoveryKeyVerifier(
-              material.recoveryKey,
-              vaultKey.userId
-            )
-          ),
-        }
-      : {}),
+    ...(await recoveryKeyVerifierHash(material, vaultKey.userId)),
   });
 }
 

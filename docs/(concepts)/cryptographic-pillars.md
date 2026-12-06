@@ -9,14 +9,14 @@ Zentity eliminates plaintext data handling through four interlocking cryptograph
 
 | Pillar | What it protects | Where it runs | Why it exists |
 |---|---|---|---|
-| **Auth + key custody (Passkeys + OPAQUE + Wallet)** | Authentication + key custody | Browser + authenticator / wallet | Passkeys for passwordless login, OPAQUE for privacy-preserving passwords, and wallet signatures (Sign-In with Ethereum to authenticate, EIP-712 to derive keys) for Web3-native auth; all three yield client-held keys that seal profiles and wrap FHE keys. |
+| **Auth + key custody (Passkeys + OPAQUE + recovery key)** | Authentication + key custody | Browser + authenticator / wallet | Passkeys for passwordless login, OPAQUE for privacy-preserving passwords, and Sign-In with Ethereum for Web3-native sign-in. Passkey PRF, the OPAQUE export key, or a recovery key yields the client-held keys that seal profiles and wrap FHE keys; a wallet only signs in. |
 | **Zero-Knowledge Proofs (ZKPs)** | Eligibility without disclosure | Browser (prove) + server (verify) | Prove age, nationality group, or document validity without revealing the underlying values. |
 | **Fully Homomorphic Encryption (FHE)** | Encrypted computation | Server + fhEVM | Compute on encrypted attributes (age, nationality, compliance level) without decryption. |
 | **Cryptographic Commitments** | Integrity + dedup + erasure | Server DB | One-way hashes bind values without storing them; deleting the salt breaks linkability. |
 
 ## Plain-English snapshot
 
-- **Passkeys + OPAQUE + Wallet**: log in and derive a key that unlocks your encrypted data on the client. Passkeys use hardware-backed PRF, OPAQUE uses password-derived keys, and wallets use EIP-712 signatures. The server stores encrypted blobs only.
+- **Passkeys + OPAQUE + recovery key**: derive a key that unlocks your encrypted data on the client. Passkeys use hardware-backed PRF, OPAQUE uses password-derived keys, and a recovery key is 24 words you write down. A wallet signs you in but never unlocks data. The server stores encrypted blobs only.
 - **ZK proofs**: prove a statement like "over 18" without revealing the birth year.
 - **FHE**: run policy checks on encrypted data without decrypting it.
 - **Commitments**: store one-way hashes so you can verify later without storing plaintext.
@@ -25,7 +25,7 @@ Zentity eliminates plaintext data handling through four interlocking cryptograph
 
 Each pillar addresses a different threat boundary:
 
-- **Passkeys + OPAQUE + Wallet** guarantee user-owned custody of secret material (passwordless, password-based, or Web3-native).
+- **Passkeys + OPAQUE + recovery key** guarantee user-owned custody of secret material (passwordless, password-based, or written down).
 - **ZKPs** prove statements without exposing private inputs.
 - **FHE** enables computation on ciphertext when ZKPs are not practical for repeated policy checks.
 - **Commitments** give integrity and deduplication without storing plaintext.
@@ -36,7 +36,7 @@ Removing any one creates a gap: ZK can prove eligibility but not enable encrypte
 
 ```mermaid
 flowchart LR
-  P["Auth<br/>Passkeys + OPAQUE + Wallet"] --> V["Vault<br/>client-sealed profile"]
+  P["Key custody<br/>Passkeys + OPAQUE + recovery key"] --> V["Vault<br/>client-sealed profile"]
   V --> C["Commitments<br/>hash + salt"]
   V --> Z["ZK Proofs<br/>eligibility"]
   V --> F["FHE Keys<br/>credential-wrapped"]
@@ -48,7 +48,7 @@ flowchart LR
 
 ### Example: Proving age without exposing DOB
 
-1. **Passkey, password, or wallet** unlocks the sealed profile (DOB stays client-side).
+1. **Passkey, password, or recovery key** unlocks the sealed profile (DOB stays client-side).
 2. **ZK proof** shows "age >= 18" without revealing the birth year.
 3. **Commitment** allows later integrity checks without storing DOB.
 4. **FHE** encrypts the full DOB (dobDays) so policy checks can be run later without re-collecting PII.
@@ -74,23 +74,23 @@ FHE allows policy checks on encrypted data:
 2. Store ciphertexts server-side or on-chain.
 3. Evaluate compliance under encryption (no plaintext exposure).
 
-### Passkey + OPAQUE + Wallet Key Custody
+### Passkey + OPAQUE + Recovery Key Custody
 
-Passkeys, OPAQUE, and wallet signatures secure the keys used for encryption and disclosure:
+Passkeys, OPAQUE, and recovery keys secure the keys used for encryption and disclosure:
 
 | Aspect | What we do |
 |---|---|
 | Key generation | Client generates keys in the browser |
 | Key storage | Encrypted blobs stored server-side |
-| Key protection | KEK derived from passkey PRF, OPAQUE export key, or wallet signature (HKDF) wraps a random DEK |
-| Who can decrypt | Only the user with their passkey, password, or wallet |
+| Key protection | KEK derived from passkey PRF, OPAQUE export key, or recovery key (HKDF) wraps a random DEK |
+| Who can decrypt | Only the user with their passkey, password, or recovery key |
 | Result | User-controlled erasure and multi-device access |
 
 | Method | KEK Source | Security Model |
 |--------|-----------|----------------|
 | Passkey | PRF output from WebAuthn | Hardware-backed, phishing-resistant |
 | Password | OPAQUE export key | Zero-knowledge, server never sees password |
-| Wallet | HKDF(EIP-712 signature) | Hardware wallet support, Web3 native |
+| Recovery key | 256-bit entropy shown once as 24 BIP-39 words | Offline backup, and a vault credential for a wallet-only account |
 
 ### ZK Proofs
 
@@ -98,9 +98,9 @@ ZK proofs let a verifier learn only a boolean outcome (e.g., "over 18") while th
 
 ## Where Each Pillar Appears in the Flow
 
-- **Sign-Up + Verification**: Passkeys, OPAQUE passwords, or wallet signatures create the account; commitments + signed claims are stored; ZK proofs are generated client-side.
+- **Sign-Up + Verification**: Passkeys, OPAQUE passwords, or Sign-In with Ethereum create the account; commitments + signed claims are stored; ZK proofs are generated client-side.
 - **Compliance checks**: FHE ciphertexts allow encrypted evaluation; ZK proofs provide eligibility guarantees.
-- **Disclosure**: Passkeys, OPAQUE-derived keys, or wallet signatures authorize decryption and re-encryption to relying parties.
+- **Disclosure**: Passkeys, OPAQUE-derived keys, or recovery keys authorize decryption and re-encryption to relying parties.
 - **Credential issuance**: SD-JWT VCs package derived claims from ZK proofs and signed claims. Signed with the issuer's JWKS signing keys.
 - **Auditability**: Commitments + proof hashes form an evidence pack for compliance.
 
@@ -143,17 +143,17 @@ OPAQUE is an **augmented PAKE** that keeps raw passwords off the server:
 - The client derives an **export key** on registration/login; we use it to derive a KEK (via HKDF) that wraps the DEK, mirroring the passkey PRF flow.
 - Clients verify the server's static public key (pinned in production) to prevent MITM.
 
-### 1c) Wallet (Sign-In with Ethereum and EIP-712 key derivation)
+### 1c) Wallet (Sign-In with Ethereum) and recovery key
 
-Web3 wallets authenticate with Sign-In with Ethereum and derive keys with EIP-712 typed data:
+Web3 wallets authenticate with Sign-In with Ethereum. They never derive keys:
 
 - Sign-in and sign-up sign a server-built **SIWE (EIP-4361)** message with EIP-191 `personal_sign`. It names the app origin, states its purpose, and carries a single-use nonce that expires after five minutes, so a signature collected by another site or for another purpose is refused.
-- The user signs an EIP-712 `KeyDerivation` message during verification preflight to derive a KEK (via HKDF) that wraps/unlocks the DEK, mirroring the passkey PRF flow.
-- At sign-up, we perform a best-effort stability check (sign twice, compare) to reject obviously unstable wallet signers.
-- This check is not a long-term guarantee across wallet firmware/app changes or device migrations. Wallet users should immediately add a backup passkey.
-- The private key never leaves the wallet; the signature stays in the browser.
-- Supports hardware wallets (Ledger/Trezor) for enhanced security.
+- A wallet signature is not key material. ECDSA allows many valid signatures for one message, and a signature does not stay secret once a page has seen it.
+- The private key never leaves the wallet.
+- Supports hardware wallets (Ledger/Trezor).
 - The server stores only the wallet address for account association.
+
+A wallet-only account adds a vault credential at the verification preflight: a passkey, or a **recovery key**. The browser generates 256 bits of entropy and shows them once as 24 BIP-39 words. HKDF derives a KEK from the key, and that KEK wraps the vault key. A separate HKDF output becomes a verifier, and the server stores only its SHA-256. The verifier lets the key confirm an account recovery without the server learning the key.
 
 **Enhanced privacy mode (BBS+)**: Wallet users can optionally receive BBS+ credentials that enable unlinkable presentations. Multiple presentations to the same verifier cannot be correlated, and the wallet address is never revealed.
 
@@ -206,7 +206,7 @@ UltraHonk relies on a universal structured reference string (SRS/CRS). The Barre
 
 Every circuit accepts a public nonce that is issued by the server and consumed on submission.
 
-**Identity binding** is mandatory for all proof sets. The `identity_binding` circuit computes a Poseidon2 commitment over auth-mode-specific secrets (passkey PRF, OPAQUE export key, or wallet signature), hashed user ID, document hash, and caller/audience context hashes (`msg_sender_hash`, `audience_hash`). This ensures proofs cannot be replayed across users, documents, or relying-party audiences, regardless of which authentication method was used. If the user's credential material cache has expired, a re-authentication dialog blocks proof generation until material is re-obtained. See [ZK Architecture: Identity Binding](<../(protocols)/zk-architecture.md#identity-binding-circuit>) for details.
+**Identity binding** is mandatory for all proof sets. The `identity_binding` circuit computes a Poseidon2 commitment over a binding secret derived from the vault key (which a passkey, password, or recovery key unlocks), hashed user ID, document hash, and caller/audience context hashes (`msg_sender_hash`, `audience_hash`). This ensures proofs cannot be replayed across users, documents, or relying-party audiences, regardless of which authentication method was used. If the user's credential material cache has expired, a re-authentication dialog blocks proof generation until material is re-obtained. See [ZK Architecture: Identity Binding](<../(protocols)/zk-architecture.md#identity-binding-circuit>) for details.
 
 **Field constraints**: All circuit inputs must fit within the BN254 scalar field (~254 bits), requiring HKDF-based hash-to-field mapping for cryptographic outputs. See [ZK Architecture](<../(protocols)/zk-architecture.md#bn254-field-constraints>) for details.
 
@@ -233,7 +233,7 @@ The Base compliance mirror is deliberately outside the FHE pillar. It is a publi
 
 ### 5) How the Pillars Bind Together
 
-- Passkeys, OPAQUE passwords, or wallet signatures seal the profile vault and wrap FHE keys.
+- Passkeys, OPAQUE passwords, or recovery keys seal the profile vault and wrap FHE keys.
 - Commitments let the server verify values without storing them.
 - ZK proofs assert eligibility using vault data + server-signed claims.
 - FHE enables repeated encrypted policy checks without re-collecting PII.

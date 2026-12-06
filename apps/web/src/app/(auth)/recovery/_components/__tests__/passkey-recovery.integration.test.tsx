@@ -92,13 +92,14 @@ const vaultMocks = vi.hoisted(() => ({
 vi.mock("@/lib/privacy/secrets/vault", () => vaultMocks);
 
 vi.mock("@/lib/privacy/zk/binding-context", () => ({
-  registerCredentialBinding: vi.fn().mockResolvedValue(undefined),
+  registerVaultBinding: vi.fn().mockResolvedValue(undefined),
 }));
 
 vi.mock("@/lib/auth/redirect", () => ({ redirectTo: vi.fn() }));
 
 vi.mock("@/components/recovery-key-setup", () => ({
   RecoveryKeySetup: () => null,
+  addRecoveryKey: vi.fn(),
 }));
 
 const unlockVaultKey = {
@@ -121,7 +122,6 @@ vi.mock("@/components/vault-unlock", () => ({
       .map((passkey) => passkey.credentialId),
     password: Boolean(access.password?.connected),
     recoveryKey: false,
-    wallet: null,
   }),
   VaultUnlockOptions: ({
     methods,
@@ -190,7 +190,6 @@ const access: VaultAccess = {
   recoveryKey: null,
   secretId: "secret-1",
   unlockingCount: 2,
-  wallet: null,
 };
 
 const newPasskey = {

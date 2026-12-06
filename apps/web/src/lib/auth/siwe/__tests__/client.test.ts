@@ -2,7 +2,6 @@ import { describe, expect, it, vi } from "vitest";
 
 import { siweAuthClient } from "../client";
 
-const WALLET_NONDETERMINISTIC_ERROR = /wallet_nondeterministic/i;
 const ADDRESS = "0x0000000000000000000000000000000000000001";
 const MESSAGE =
   "localhost:3000 wants you to sign in with your Ethereum account";
@@ -39,44 +38,15 @@ function respondWith(routes: Record<string, unknown>) {
   );
 }
 
-describe("siweAuthClient signUp determinism", () => {
-  it("blocks registration when signatures are non-deterministic", async () => {
-    const fetchMock = respondWith({
-      "/sign-up/siwe/challenge": { message: MESSAGE },
-    });
-    const signMessage = vi
-      .fn<(message: string) => Promise<string>>()
-      .mockResolvedValueOnce("0xaaa")
-      .mockResolvedValueOnce("0xbbb");
-
-    await expect(
-      createActions(fetchMock).signUp.siwe({
-        address: ADDRESS,
-        chainId: 1,
-        signMessage,
-      })
-    ).rejects.toThrow(WALLET_NONDETERMINISTIC_ERROR);
-
-    expect(signMessage).toHaveBeenCalledTimes(2);
-    expect(signMessage).toHaveBeenCalledWith(MESSAGE);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(fetchMock).toHaveBeenCalledWith(
-      "/sign-up/siwe/challenge",
-      expect.objectContaining({
-        method: "POST",
-        body: { address: ADDRESS, chainId: 1 },
-      })
-    );
-  });
-
-  it("registers with the signed message and both identical signatures", async () => {
+describe("siweAuthClient signUp", () => {
+  it("signs the server's message once and registers with that signature", async () => {
     const fetchMock = respondWith({
       "/sign-up/siwe/challenge": { message: MESSAGE },
       "/sign-up/siwe/complete": { token: "token-1", user: { id: "user-1" } },
     });
     const signMessage = vi
       .fn<(message: string) => Promise<string>>()
-      .mockResolvedValue("0xsame");
+      .mockResolvedValue("0xsig");
 
     const result = await createActions(fetchMock).signUp.siwe({
       address: ADDRESS,
@@ -85,10 +55,17 @@ describe("siweAuthClient signUp determinism", () => {
     });
 
     expect(result).toEqual({ token: "token-1", user: { id: "user-1" } });
-    expect(signMessage).toHaveBeenCalledTimes(2);
+    expect(signMessage).toHaveBeenCalledExactlyOnceWith(MESSAGE);
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/sign-up/siwe/challenge",
+      expect.objectContaining({
+        method: "POST",
+        body: { address: ADDRESS, chainId: 1 },
+      })
+    );
     expect(fetchMock).toHaveBeenLastCalledWith("/sign-up/siwe/complete", {
       method: "POST",
-      body: { message: MESSAGE, signature: "0xsame", signature2: "0xsame" },
+      body: { message: MESSAGE, signature: "0xsig" },
     });
   });
 });

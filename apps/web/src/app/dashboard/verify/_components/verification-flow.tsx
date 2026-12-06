@@ -25,7 +25,7 @@ interface VerificationFlowProps {
   hasPasskeys: boolean;
   hasPassword: boolean;
   initialStep: VerificationStep;
-  wallet: { address: string; chainId: number } | null;
+  pendingRecoveryKey: boolean;
   zkPassportEnabled: boolean;
 }
 
@@ -44,7 +44,7 @@ export function VerificationFlow({
   documentOcrEnabled,
   hasPasskeys,
   hasPassword,
-  wallet,
+  pendingRecoveryKey,
   zkPassportEnabled,
 }: VerificationFlowProps) {
   const router = useRouter();
@@ -83,7 +83,7 @@ export function VerificationFlow({
           hasPassword={hasPassword}
           inline
           onComplete={handleEnrollmentComplete}
-          wallet={wallet}
+          pendingRecoveryKey={pendingRecoveryKey}
         />
       );
 
@@ -112,17 +112,10 @@ export function VerificationFlow({
       );
 
     case "liveness":
-      return (
-        <LivenessOrchestrator
-          onComplete={navigateToDashboard}
-          wallet={wallet}
-        />
-      );
+      return <LivenessOrchestrator onComplete={navigateToDashboard} />;
 
     case "passport-chip":
-      return (
-        <ZkPassportFlow onComplete={navigateToDashboard} wallet={wallet} />
-      );
+      return <ZkPassportFlow onComplete={navigateToDashboard} />;
 
     default: {
       const _exhaustive: never = stepper.currentStep;

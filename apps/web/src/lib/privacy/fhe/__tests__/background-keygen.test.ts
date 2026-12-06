@@ -31,8 +31,8 @@ describe("background-keygen", () => {
     generateFheKeyMaterialInWorker.mockResolvedValue({
       storedKeys: mockStoredKeys,
       durationMs: 30_000,
+      publicKeyFingerprint: "test-fingerprint",
     });
-    fetchMsgpack.mockResolvedValue({ keyId: "test-key-id" });
   });
 
   it("is idempotent — second call is a no-op", async () => {
@@ -47,7 +47,7 @@ describe("background-keygen", () => {
 
     expect(generateFheKeyMaterialInWorker).toHaveBeenCalledOnce();
     expect(result).not.toBeNull();
-    expect(result?.keyId).toBe("test-key-id");
+    expect(result?.publicKeyFingerprint).toBe("test-fingerprint");
   });
 
   it("returns cached result on success", async () => {
@@ -60,7 +60,8 @@ describe("background-keygen", () => {
 
     expect(result).toEqual({
       storedKeys: mockStoredKeys,
-      keyId: "test-key-id",
+      durationMs: 30_000,
+      publicKeyFingerprint: "test-fingerprint",
     });
   });
 
@@ -110,9 +111,7 @@ describe("background-keygen", () => {
     expect(result).toBeNull();
   });
 
-  it("returns null on registration failure", async () => {
-    fetchMsgpack.mockRejectedValue(new Error("FHE service unavailable"));
-
+  it("keeps generated keys local until enrollment", async () => {
     const { startBackgroundKeygen, getPreGeneratedKeys } = await import(
       "@/lib/privacy/fhe/background-keygen"
     );
@@ -120,7 +119,8 @@ describe("background-keygen", () => {
     startBackgroundKeygen();
     const result = await getPreGeneratedKeys();
 
-    expect(result).toBeNull();
+    expect(result?.storedKeys).toEqual(mockStoredKeys);
+    expect(fetchMsgpack).not.toHaveBeenCalled();
   });
 
   it("records duration metric on success", async () => {

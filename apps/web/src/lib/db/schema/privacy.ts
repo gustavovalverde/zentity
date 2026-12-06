@@ -271,7 +271,7 @@ export const credentialBindingCommitments = sqliteTable(
       .references(() => users.id, { onDelete: "cascade" }),
     credentialId: text("credential_id").notNull(),
     credentialKind: text("credential_kind", {
-      enum: ["passkey", "opaque", "wallet"],
+      enum: ["passkey", "opaque", "recovery_key"],
     }).notNull(),
     commitment: text("commitment").notNull(),
     authContextId: text("auth_context_id"),

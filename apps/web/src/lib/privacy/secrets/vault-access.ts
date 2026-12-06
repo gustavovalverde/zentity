@@ -3,7 +3,6 @@ import "server-only";
 import { and, eq } from "drizzle-orm";
 
 import { db } from "@/lib/db/connection";
-import { getPrimaryWalletAddress } from "@/lib/db/queries/auth";
 import {
   getEncryptedSecretByUserAndType,
   getSecretWrappersBySecretId,
@@ -33,19 +32,6 @@ export interface VaultAccess {
   secretId: string;
   /** Sign-in credentials plus the recovery key that can open the vault. */
   unlockingCount: number;
-  wallet: { address: string; chainId: number; connected: boolean } | null;
-}
-
-function walletCredentialId(wallet: { address: string; chainId: number }) {
-  return `wallet:${wallet.chainId}:${wallet.address}`.toLowerCase();
-}
-
-function hasWalletWrapper(
-  wrapperIds: Set<string>,
-  wallet: { address: string; chainId: number }
-): boolean {
-  const expected = walletCredentialId(wallet);
-  return [...wrapperIds].some((id) => id.toLowerCase() === expected);
 }
 
 /**
@@ -63,7 +49,7 @@ export async function getVaultAccess(
     return null;
   }
 
-  const [wrappers, passkeyRows, opaqueAccount, wallet] = await Promise.all([
+  const [wrappers, passkeyRows, opaqueAccount] = await Promise.all([
     getSecretWrappersBySecretId(root.id),
     db
       .select({
@@ -83,7 +69,6 @@ export async function getVaultAccess(
       )
       .limit(1)
       .get(),
-    getPrimaryWalletAddress(userId),
   ]);
 
   const wrapperIds = new Set(wrappers.map((w) => w.credentialId));
@@ -101,9 +86,6 @@ export async function getVaultAccess(
     password: opaqueAccount
       ? { connected: wrapperIds.has(OPAQUE_CREDENTIAL_ID) }
       : null,
-    wallet: wallet
-      ? { ...wallet, connected: hasWalletWrapper(wrapperIds, wallet) }
-      : null,
     recoveryKey: recoveryWrapper
       ? {
           confirmsRecovery: recoveryWrapper.verifierHash !== null,
@@ -116,7 +98,6 @@ export async function getVaultAccess(
   access.unlockingCount =
     access.passkeys.filter((p) => p.connected).length +
     (access.password?.connected ? 1 : 0) +
-    (access.wallet?.connected ? 1 : 0) +
     (access.recoveryKey ? 1 : 0);
 
   return access;

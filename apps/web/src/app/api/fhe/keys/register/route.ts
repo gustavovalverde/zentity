@@ -55,12 +55,14 @@ export async function POST(req: Request) {
     userId,
     "fhe_keys"
   );
-  const existingKeyId =
-    existingSecret?.metadata &&
-    typeof existingSecret.metadata.keyId === "string"
-      ? existingSecret.metadata.keyId
-      : null;
-  if (existingKeyId) {
+  if (!existingSecret) {
+    return jsonError(
+      "Secure your encryption keys before registering them.",
+      409
+    );
+  }
+  const existingKeyId = existingSecret.metadata?.keyId;
+  if (typeof existingKeyId === "string" && existingKeyId) {
     return msgpackResponse({ keyId: existingKeyId });
   }
 
@@ -75,7 +77,7 @@ export async function POST(req: Request) {
     await updateEncryptedSecretMetadata({
       userId,
       secretType: "fhe_keys",
-      metadata: { keyId },
+      metadata: { ...existingSecret.metadata, keyId },
     });
 
     return msgpackResponse({ keyId });

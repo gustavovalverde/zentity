@@ -48,7 +48,7 @@ The security value of OPAQUE is most visible under breach scenarios. The three l
 - **DB + server setup compromise**: Attackers can attempt offline guesses; Argon2 key stretching increases the cost of each guess.
 - **Server logs**: Never contain plaintext passwords, because the server never receives them.
 
-All three auth methods (passkey, OPAQUE, wallet) provide equivalent key custody guarantees. Current OPAQUE ciphersuites are not post-quantum; if PQ requirements arise, alternative PAKEs or future OPAQUE suites will be evaluated.
+All three vault credentials (passkey, OPAQUE password, and recovery key) provide equivalent key custody guarantees. A wallet signs in but holds no keys. Current OPAQUE ciphersuites are not post-quantum; if PQ requirements arise, alternative PAKEs or future OPAQUE suites will be evaluated.
 
 ---
 

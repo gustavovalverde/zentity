@@ -13,7 +13,7 @@ The system separates identity data into distinct artifact types, each stored in 
 - **FHE ciphertexts**: DOB days for server-side threshold computation, liveness score for threshold checks.
 - **Commitments + hashes**: document hash, name commitment, DOB commitment, address commitment, proof hashes.
 - **Screening attestations**: PEP/sanctions screening results as signed claims.
-- **Credential-wrapped secrets**: FHE keys and profile data encrypted with passkey PRF, OPAQUE export key, or wallet signature; only the user can unwrap them in the browser. See [FHE Key Lifecycle](<../(protocols)/fhe-key-lifecycle.md>) for the full encryption hierarchy.
+- **Credential-wrapped secrets**: FHE keys and profile data encrypted under keys derived from passkey PRF, OPAQUE export key, or recovery key; only the user can unwrap them in the browser. A wallet signs in but never derives a key. See [FHE Key Lifecycle](<../(protocols)/fhe-key-lifecycle.md>) for the full encryption hierarchy.
 - **Evidence pack**: `policy_hash` + `proof_set_hash` for durable auditability.
 - **Public compliance mirror**: wallet address, active mirrored attestation state, and current numeric compliance level for Base `isCompliant(address,uint8)` reads.
 
@@ -43,8 +43,8 @@ Zentity provides the cryptographic infrastructure; the relying party determines 
 ### Core trust model
 
 - **Browser is untrusted for integrity**: users can tamper with client code.
-- **Browser is best for privacy**: ZK proofs and passkey/OPAQUE/wallet-based key custody run locally.
-- **Passkeys, OPAQUE, and wallets anchor auth and key custody**: WebAuthn signatures prove user presence; PRF outputs, OPAQUE export keys, and wallet signatures derive KEKs locally and never leave the client.
+- **Browser is best for privacy**: ZK proofs and passkey, OPAQUE, and recovery-key custody run locally.
+- **Passkeys, OPAQUE, and recovery keys anchor key custody**: WebAuthn signatures prove user presence; PRF outputs, OPAQUE export keys, and recovery keys derive KEKs locally and never leave the client. Wallets authenticate through Sign-In with Ethereum only, because a signature is neither unique per message nor secret.
 - **Server is trusted for integrity**: verification, signing, and policy enforcement.
 - **Server is not trusted for plaintext access**: only commitments and ciphertext.
 - **Client storage (sessionStorage/localStorage) is not used for PII**. Verification data exists only in memory during the active flow. If the user refreshes, the state is lost and they restart verification. Long-term PII is stored only as credential-encrypted secrets (profile vault).
@@ -56,7 +56,7 @@ Zentity provides the cryptographic infrastructure; the relying party determines 
 | **Web2 (off-chain)** | TFHE encryption via FHE service using client public key | **User only** (client key in browser) | Server can compute on ciphertext without decryption. |
 | **Web3 (on-chain)** | Attestation encryption via registrar (server relayer SDK); client SDK used for wallet-initiated ops (transfers, decrypt) | **User only** (wallet signature auth) | On-chain compliance checks operate on ciphertext; decryption is user-authorized. |
 
-**Important**: The server persists encrypted key bundles (passkey-, OPAQUE-, or wallet-wrapped) and registers public + server keys with the FHE service under a `key_id`. Client keys are only decryptable in the browser.
+**Important**: The server persists encrypted key bundles (passkey-, OPAQUE-, or recovery-key-wrapped) and registers public + server keys with the FHE service under a `key_id`. Client keys are only decryptable in the browser.
 
 ### Why the server can't decrypt
 
@@ -71,7 +71,7 @@ Zentity provides the cryptographic infrastructure; the relying party determines 
 - Proofs are **verified server-side**; on-chain InputVerifier validates FHE input proofs.
 - High-risk measurements (OCR results, liveness, face match) are **server-signed claims**.
 - Proofs are **bound to a claim hash** to prevent client tampering.
-- **Identity binding proofs** cryptographically link proofs to a specific user via Poseidon2 commitment, preventing proof replay across users or documents. No proofs can be generated without binding. Works with all three auth modes (passkey PRF, OPAQUE export key, wallet signature).
+- **Identity binding proofs** cryptographically link proofs to a specific user via Poseidon2 commitment, preventing proof replay across users or documents. No proofs can be generated without binding. The binding secret derives from the vault key, so every credential that opens the vault (passkey PRF, OPAQUE export key, or recovery key) proves the same commitment.
 - **Credential binding commitments** are stored separately from encrypted secret wrappers. A commitment is accepted only after a fresh matching credential ceremony and only if the same credential already wraps the user's FHE key secret. This keeps identity-proof admission separate from key-custody storage.
 - **ZKPassport proof sessions** bind NFC proof responses to a short-lived server session using stable `scope` plus one-time `custom_data`. The stable scope preserves duplicate-detection nullifiers; the one-time binding prevents replay into a different session.
 - Passkey authentication is **origin-bound** and uses **signature counters** to reduce replay and phishing risk.
@@ -179,14 +179,14 @@ Current validity state itself lives on `identity_bundles.validityStatus`, while 
 
 ## Storage Boundaries
 
-This system intentionally splits data across server storage and client-only access. The vault is stored server-side in encrypted form, but only the user can decrypt it using their passkey, OPAQUE export key, or wallet signature.
+This system intentionally splits data across server storage and client-only access. The vault is stored server-side in encrypted form, but only the user can decrypt it using their passkey, OPAQUE export key, or recovery key.
 
 ### Summary view
 
 | Location | What lives there | Access & encryption | Why |
 |---|---|---|---|
 | **Server DB (plaintext)** | Account email, auth metadata (passkey public keys, wallet addresses), OPAQUE registration records, OAuth operational metadata (client/consent/token records), pushed authorization requests (short-lived `verification` rows), OID4VP session state (`haip_vp_session`), status fields | Server readable | Required for basic UX, auth, and workflow state |
-| **Server DB (encrypted)** | Passkey‑sealed profile, passkey/OPAQUE/wallet‑wrapped FHE keys, FHE ciphertexts, JWKS private keys (AES-256-GCM envelope via `KEY_ENCRYPTION_KEY`, format `{"v":1,"iv":"...","ct":"..."}`) | Client‑decrypt only for user secrets (PRF‑, OPAQUE‑, or wallet‑derived keys); server‑decrypt for JWKS (server‑held KEK) | User‑controlled privacy + encrypted computation + key-at-rest protection |
+| **Server DB (encrypted)** | Passkey‑sealed profile, passkey/OPAQUE/recovery‑key‑wrapped FHE keys, FHE ciphertexts, JWKS private keys (AES-256-GCM envelope via `KEY_ENCRYPTION_KEY`, format `{"v":1,"iv":"...","ct":"..."}`) | Client‑decrypt only for user secrets (PRF‑, OPAQUE‑, or recovery‑key‑derived keys); server‑decrypt for JWKS (server‑held KEK) | User‑controlled privacy + encrypted computation + key-at-rest protection |
 | **Server DB (non‑reversible)** | Commitments, credential binding commitments, proof hashes, evidence pack hashes | Irreversible hashes | Auditability, dedup, integrity checks |
 | **Client memory (ephemeral)** | Plaintext profile data, decrypted secrets, OCR previews | In‑memory only, cleared after session | Prevent persistent PII exposure |
 | **On‑chain (optional)** | Encrypted attestations, public metadata, and Base mirror attested/level state | User‑decrypt only for encrypted attestations; public for mirror reads | Auditable compliance checks and payment-time predicates without PII |
@@ -198,7 +198,7 @@ This system intentionally splits data across server storage and client-only acce
 
 ### What "vault" means here
 
-The vault is a server-stored encrypted blob (`encrypted_secrets` + `secret_wrappers`) that can only be decrypted client-side after WebAuthn + PRF, OPAQUE export-key derivation, wallet signature + HKDF derivation, or the user's recovery key.
+The vault is a server-stored encrypted blob (`encrypted_secrets` + `secret_wrappers`) that can only be decrypted client-side after WebAuthn + PRF, OPAQUE export-key derivation, or the user's recovery key.
 
 The recovery key's wrapper also stores `verifier_hash`: the SHA-256 of a 32-byte verifier the browser derives from the key under its own HKDF info (`zentity:verifier:recovery-key`), separate from the key's KEK (`zentity:kek:recovery-key`). It lets the server confirm that the user holds the key during account recovery. It reveals neither the key nor anything that unwraps the vault, and the browser never receives it back. The server clears it once the key confirms a recovery.
 

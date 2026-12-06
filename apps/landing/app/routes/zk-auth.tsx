@@ -358,8 +358,8 @@ export default function ZkAuthPage() {
                 <p className="landing-body">
                   When a service legally needs actual personal data (e.g., a
                   bank opening an account), the user unlocks their credential
-                  vault with their passkey, password, or wallet and approves
-                  exactly which fields to share.{" "}
+                  vault with their passkey, password, or recovery key and
+                  approves exactly which fields to share.{" "}
                   <strong>
                     Zentity cannot release PII without the user actively
                     participating

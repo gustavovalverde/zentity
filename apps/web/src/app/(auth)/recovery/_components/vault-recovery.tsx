@@ -12,7 +12,10 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useId, useState } from "react";
 
-import { RecoveryKeySetup } from "@/components/recovery-key-setup";
+import {
+  addRecoveryKey,
+  RecoveryKeySetup,
+} from "@/components/recovery-key-setup";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -41,7 +44,7 @@ import {
   type VaultKey,
   verifyVaultCredential,
 } from "@/lib/privacy/secrets/vault";
-import { registerCredentialBinding } from "@/lib/privacy/zk/binding-context";
+import { registerVaultBinding } from "@/lib/privacy/zk/binding-context";
 import { trpc } from "@/lib/trpc/client";
 
 type PasskeyMaterial = Extract<VaultCredentialMaterial, { type: "passkey" }>;
@@ -76,29 +79,6 @@ function unlockMethodsFor(
     return { ...methods, passkeyCredentialIds: [] };
   }
   return methods;
-}
-
-async function bindCredential(
-  vaultKey: VaultKey,
-  material: VaultCredentialMaterial
-) {
-  if (material.type === "passkey") {
-    await registerCredentialBinding({
-      secretId: vaultKey.secretId,
-      credential: {
-        type: "passkey",
-        context: { userId: vaultKey.userId, ...material },
-      },
-    });
-  } else if (material.type === "opaque") {
-    await registerCredentialBinding({
-      secretId: vaultKey.secretId,
-      credential: {
-        type: "opaque",
-        context: { userId: vaultKey.userId, exportKey: material.exportKey },
-      },
-    });
-  }
 }
 
 async function retirePasskey(passkey: AccessPasskey) {
@@ -164,7 +144,7 @@ export function VaultRecovery({
       }
 
       await addVaultCredential(vaultKey, newPasskey);
-      await bindCredential(vaultKey, newPasskey).catch(reportRejection);
+      await registerVaultBinding(vaultKey, newPasskey).catch(reportRejection);
 
       const candidates = (currentAccess?.passkeys ?? []).filter(
         (passkey) =>
@@ -403,7 +383,7 @@ export function VaultRecovery({
               onCancel={() => setPhase({ ...phase, vaultKey: null })}
               onSaved={() => setPhase({ ...phase, vaultKey: null })}
               replacing
-              vaultKey={vaultKey}
+              save={(key) => addRecoveryKey(vaultKey, key)}
             />
           </div>
         );
@@ -471,7 +451,7 @@ function ConnectCredentials({
     try {
       const material = await resolve();
       await addVaultCredential(vaultKey, material);
-      await bindCredential(vaultKey, material).catch(reportRejection);
+      await registerVaultBinding(vaultKey, material).catch(reportRejection);
       setConnected((prev) => ({
         ids: [...prev.ids, id],
         last: { material, label },

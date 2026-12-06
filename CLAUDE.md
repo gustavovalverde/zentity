@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Zentity is a privacy-preserving compliance/KYC platform using passkeys, OPAQUE passwords, or wallet signatures (Sign-In with Ethereum to authenticate, EIP-712 to wrap keys) for authentication and key custody, zero-knowledge proofs (ZKPs), fully homomorphic encryption (FHE), and cryptographic commitments. The platform enables identity verification without storing or exposing sensitive personal information.
+Zentity is a privacy-preserving compliance/KYC platform using passkeys, OPAQUE passwords, or wallets (Sign-In with Ethereum) for authentication, with key custody by passkey PRF, OPAQUE export key, or a recovery key, zero-knowledge proofs (ZKPs), fully homomorphic encryption (FHE), and cryptographic commitments. The platform enables identity verification without storing or exposing sensitive personal information.
 
 ## Key Documentation
 
@@ -318,7 +318,7 @@ The system has two distinct flows: **sign-up** (account creation) and **verifica
 3. **Account completion** → `trpc.signUp.completeAccountCreation`, which accepts only a still-anonymous account, sets the email (unverified, with a verification link) or the wallet identity, clears `isAnonymous`, creates identity bundle stub, then client invalidates the session cookie cache so the dashboard reads fresh data. A wallet is accepted only when its Sign-In with Ethereum sign-up already linked it, after verifying the wallet signatures
 4. User lands on dashboard with **Tier 0** (Anonymous: account created, no FHE keys yet). Tier 1 (Account) starts once FHE keys are enrolled at the verification preflight.
 
-FHE key enrollment is **not** part of sign-up — it happens as a verification preflight gate when the user starts identity verification. See [FHE Key Lifecycle](docs/(protocols)/fhe-key-lifecycle.md).
+FHE key enrollment happens at the verification preflight. A wallet-only account adds a PRF-capable passkey or saves a recovery key (24 words, shown once) to open the vault before enrolling. See [FHE Key Lifecycle](docs/(protocols)/fhe-key-lifecycle.md).
 
 **Recovery factor changes**: on an account that holds a passkey, adding another passkey and every change to what can recover the account (the email address, the OPAQUE password, a wallet, a linked social sign-in account, the vault root, and the recovery key) pass `checkRecoveryFactorChange` (`src/lib/auth/recovery-factors.ts`). A change is allowed from a session that holds one of these:
 
@@ -336,7 +336,7 @@ Users choose a verification method via `VerificationMethodCards` (OCR gated by `
 
 1. **Document OCR** → `trpc.identity.prepareDocument` extracts data, generates commitments
 2. **Liveness + Face Match** → `trpc.liveness.*` runs multi-gesture challenges, server verifies
-3. **Profile Secret** → Extracted PII is encrypted with the user's credential (passkey/password/wallet) and stored as a `PROFILE` secret. This is the only persistent copy of the user's PII and is only decryptable by the user.
+3. **Profile Secret** → Extracted PII is encrypted under the user's vault key, which their passkey, password, or recovery key unlocks, and stored as a `PROFILE` secret. This is the only persistent copy of the user's PII and is only decryptable by the user.
 4. **ZK Proofs** → Client-side Noir generates UltraHonk proofs (age, doc validity, nationality, face match)
 5. **FHE Encryption** → Encrypt DOB, country code, compliance level via FHE service
 6. **Compliance derivation** → `deriveComplianceStatus()` pure function (`src/lib/identity/verification/compliance.ts`) computes level from proofs, claims, and flags — no DB access, no mutable booleans
@@ -368,7 +368,7 @@ All API calls from the client use tRPC (`trpc.zk.*`, `trpc.liveness.*`, `trpc.at
 
 **Privacy principle**: Raw PII is never stored. ZK proofs are generated CLIENT-SIDE so private inputs remain in the browser during proving, while OCR runs server-side and is signed. Only cryptographic commitments, FHE ciphertexts, signed claims, and ZK proofs are persisted. Images are processed transiently.
 
-**User-controlled encryption**: FHE keys are generated client-side and stored server-side as credential-wrapped encrypted secrets (passkey PRF, OPAQUE export key, wallet signature, or a browser-generated recovery key, via HKDF). The server cannot decrypt these keys; only the user, with a passkey, password, wallet, or recovery key, can unwrap them. The server receives only public/evaluation keys for computation. See [Attestation & Privacy Architecture](docs/(architecture)/attestation-privacy-architecture.md) and [RFC-0001](docs/rfcs/0001-passkey-wrapped-fhe-keys.md).
+**User-controlled encryption**: FHE keys are generated client-side and stored server-side as credential-wrapped encrypted secrets (passkey PRF, OPAQUE export key, or a browser-generated recovery key, via HKDF; never a wallet signature). The server cannot decrypt these keys; only the user, with a passkey, password, or recovery key, can unwrap them. The server receives only public/evaluation keys for computation. See [Attestation & Privacy Architecture](docs/(architecture)/attestation-privacy-architecture.md) and [RFC-0001](docs/rfcs/0001-passkey-wrapped-fhe-keys.md).
 
 ## Code Conventions
 
@@ -475,7 +475,7 @@ Circuits available:
 - `nationality_membership` — Prove nationality in country group via Merkle proof
 - `address_jurisdiction` — Prove residential address in jurisdiction via Merkle proof
 - `face_match` — Prove face similarity above threshold
-- `identity_binding` — Bind proofs to user identity for replay protection (works with passkey, OPAQUE, and wallet auth)
+- `identity_binding` — Bind proofs to user identity for replay protection. The binding secret derives from the vault key (HKDF info `zentity-binding-vault-v1`, salted with the user ID), so every credential that opens the vault proves the same commitment, and `credentialBindings.register` records it per credential: a passkey or password after a fresh sign-in with it, a recovery key within five minutes of writing its wrapper
 
 **Critical: BN254 field constraints** — All circuit inputs must fit the BN254 scalar field (~254 bits). Cryptographic outputs (passkey PRF, OPAQUE export keys, SHA-256) must use HKDF-based hash-to-field (512-bit expansion, then modulo BN254) before use. See [ZK Architecture](docs/(protocols)/zk-architecture.md#bn254-field-constraints).
 

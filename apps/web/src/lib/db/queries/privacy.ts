@@ -477,16 +477,19 @@ export async function insertSignedClaim(
     .run();
 }
 
-export async function upsertCredentialBindingCommitment(data: {
-  authContextId?: string | null | undefined;
-  commitment: string;
-  credentialId: string;
-  credentialKind: "passkey" | "opaque" | "wallet";
-  id: string;
-  secretId: string;
-  userId: string;
-}): Promise<CredentialBindingCommitmentRecord> {
-  await db
+export async function upsertCredentialBindingCommitment(
+  data: {
+    authContextId?: string | null | undefined;
+    commitment: string;
+    credentialId: string;
+    credentialKind: CredentialBindingCommitmentRecord["credentialKind"];
+    id: string;
+    secretId: string;
+    userId: string;
+  },
+  executor: DbExecutor = db
+): Promise<CredentialBindingCommitmentRecord> {
+  const row = await executor
     .insert(credentialBindingCommitments)
     .values({
       id: data.id,
@@ -510,18 +513,7 @@ export async function upsertCredentialBindingCommitment(data: {
         revokedAt: null,
       },
     })
-    .run();
-
-  const row = await db
-    .select()
-    .from(credentialBindingCommitments)
-    .where(
-      and(
-        eq(credentialBindingCommitments.secretId, data.secretId),
-        eq(credentialBindingCommitments.credentialId, data.credentialId)
-      )
-    )
-    .limit(1)
+    .returning()
     .get();
 
   if (!row) {

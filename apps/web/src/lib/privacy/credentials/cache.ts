@@ -66,7 +66,7 @@ export type CachedBindingMaterial =
       prfSalt: Uint8Array;
     }
   | { mode: "opaque"; exportKey: Uint8Array }
-  | { mode: "wallet"; signatureBytes: Uint8Array };
+  | { mode: "recovery_key"; recoveryKey: Uint8Array };
 
 let bindingMaterial: CachedBindingMaterial | null = null;
 let bindingMaterialTimer: ReturnType<typeof setTimeout> | null = null;
@@ -91,7 +91,7 @@ function wipeBindingMaterial(material: CachedBindingMaterial | null): void {
     return;
   }
 
-  wipeBytes(material.signatureBytes);
+  wipeBytes(material.recoveryKey);
 }
 
 export function setCachedBindingMaterial(
@@ -134,8 +134,8 @@ export function getCachedBindingMaterial(): CachedBindingMaterial | null {
   }
 
   return {
-    mode: "wallet",
-    signatureBytes: bindingMaterial.signatureBytes.slice(),
+    mode: "recovery_key",
+    recoveryKey: bindingMaterial.recoveryKey.slice(),
   };
 }
 

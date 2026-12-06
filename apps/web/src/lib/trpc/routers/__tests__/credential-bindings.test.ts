@@ -24,11 +24,17 @@ const dbMocks = vi.hoisted(() => {
     onConflictDoNothing: vi.fn(() => insertBuilder),
     onConflictDoUpdate: vi.fn(() => insertBuilder),
   };
-  return {
-    builder,
-    get,
+  const executor = {
     insert: vi.fn(() => insertBuilder),
     select: vi.fn(() => builder),
+  };
+  return {
+    builder,
+    executor,
+    get,
+    transaction: vi.fn((run: (tx: typeof executor) => unknown) =>
+      run(executor)
+    ),
   };
 });
 
@@ -48,8 +54,8 @@ vi.mock("@/lib/auth/auth-context", async (importOriginal) => {
 
 vi.mock("@/lib/db/connection", () => ({
   db: {
-    insert: dbMocks.insert,
-    select: dbMocks.select,
+    ...dbMocks.executor,
+    transaction: dbMocks.transaction,
   },
 }));
 
@@ -102,7 +108,7 @@ describe("credentialBindings.register", () => {
       authenticatedAt: Math.floor(Date.now() / 1000),
       sourceKind: "better_auth",
     });
-    dbMocks.get.mockResolvedValue({ secretId: "secret-123" });
+    dbMocks.get.mockReset().mockResolvedValue({ verifierHash: null });
     privacyMocks.upsertCredentialBindingCommitment.mockResolvedValue({
       id: "binding-123",
     });
@@ -115,7 +121,7 @@ describe("credentialBindings.register", () => {
       credentialBindingId: "binding-123",
     });
 
-    expect(dbMocks.select).toHaveBeenCalled();
+    expect(dbMocks.executor.select).toHaveBeenCalled();
     expect(privacyMocks.upsertCredentialBindingCommitment).toHaveBeenCalledWith(
       expect.objectContaining({
         authContextId: "auth-context-123",
@@ -124,7 +130,8 @@ describe("credentialBindings.register", () => {
         credentialKind: "passkey",
         secretId: "secret-123",
         userId: "user-123",
-      })
+      }),
+      dbMocks.executor
     );
   });
 
@@ -163,7 +170,7 @@ describe("credentialBindings.register", () => {
       .mockResolvedValueOnce({
         createdAt: new Date(Date.now() - 30 * 1000),
       })
-      .mockResolvedValueOnce({ secretId: "secret-123" });
+      .mockResolvedValueOnce({ verifierHash: null });
 
     const caller = await createCaller();
 

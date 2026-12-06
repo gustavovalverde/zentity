@@ -46,7 +46,6 @@ interface DisclosedData {
 
 interface ZkPassportFlowProps {
   onComplete?: () => void;
-  wallet: { address: string; chainId: number } | null;
 }
 
 type VaultStoreOutcome = "stored" | "pending";
@@ -68,10 +67,7 @@ function bypassClientProofVerification(zkpassport: object): void {
   });
 }
 
-export function ZkPassportFlow({
-  onComplete,
-  wallet,
-}: Readonly<ZkPassportFlowProps>) {
+export function ZkPassportFlow({ onComplete }: Readonly<ZkPassportFlowProps>) {
   const router = useRouter();
   const queryClient = useQueryClient();
   const trpc = useTRPC();
@@ -125,20 +121,13 @@ export function ZkPassportFlow({
         );
       }
 
-      const outcome = await storeProfileSecretWithMaterial({
+      await storeProfileSecretWithMaterial({
         cachedBindingMaterial,
         profileData: buildProfileSecretDataFromPassportDisclosure(disclosed),
         userId,
-        wallet,
       });
-
-      if (outcome !== "stored") {
-        throw new Error(
-          "The credential required to encrypt your identity data is unavailable."
-        );
-      }
     },
-    [session, wallet]
+    [session]
   );
 
   /**
@@ -169,7 +158,7 @@ export function ZkPassportFlow({
           return "pending";
         }
 
-        if (authModeInfo.mode === "passkey" && authModeInfo.passkeyCreds) {
+        if (authModeInfo.mode === "passkey") {
           const material = await acquirePasskeyMaterial(
             authModeInfo.passkeyCreds
           );
@@ -184,9 +173,9 @@ export function ZkPassportFlow({
             return "pending";
           }
         } else {
-          // OPAQUE or wallet — need dialog for re-auth
+          // Password or recovery key: ask for it again
           disclosedRef.current = disclosed;
-          requestBindingAuth(authModeInfo.mode as "opaque" | "wallet");
+          requestBindingAuth(authModeInfo.mode);
           return "pending";
         }
       }
@@ -551,7 +540,6 @@ export function ZkPassportFlow({
             onSuccess={asyncHandler(handleBindingAuthSuccess)}
             open={bindingAuthOpen}
             userId={userId}
-            wallet={wallet}
           />
         )}
       </div>
@@ -589,7 +577,6 @@ export function ZkPassportFlow({
           onSuccess={asyncHandler(handleBindingAuthSuccess)}
           open={bindingAuthOpen}
           userId={userId}
-          wallet={wallet}
         />
       )}
     </div>

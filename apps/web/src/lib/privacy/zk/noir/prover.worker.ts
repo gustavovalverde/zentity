@@ -97,6 +97,7 @@ let moduleCache: ModuleCache | null = null;
 let bbApiPromise: Promise<
   import("@aztec-foundation/bb.js").Barretenberg
 > | null = null;
+let bbSrsPromise: Promise<void> | null = null;
 let noirRuntimeInitPromise: Promise<void> | null = null;
 
 type CircuitName = ProofType;
@@ -315,11 +316,11 @@ function ensureNoirRuntimeReady(): Promise<void> {
 async function getBarretenbergApi(): Promise<
   import("@aztec-foundation/bb.js").Barretenberg
 > {
+  const { Barretenberg } = await getModules();
   if (bbApiPromise) {
     return bbApiPromise;
   }
 
-  const { Barretenberg } = await getModules();
   const { canUseThreads, sharedArrayBuffer, crossOriginIsolated } =
     getIsolationSupport();
 
@@ -337,6 +338,10 @@ async function getBarretenbergApi(): Promise<
 
   bbApiPromise = Barretenberg.new({
     wasmPath: BB_WASM_PATH,
+    skipSrsInit: true,
+  }).catch((error: unknown) => {
+    bbApiPromise = null;
+    throw error;
   });
 
   return bbApiPromise;
@@ -420,6 +425,12 @@ async function getProverBackend(circuit: CircuitName) {
   }
   const { UltraHonkBackend } = await getModules();
   const api = await getBarretenbergApi();
+  // Poseidon2 commitments only need the WASM. Load the SRS when proving.
+  bbSrsPromise ??= api.initSRSChonk().catch((error: unknown) => {
+    bbSrsPromise = null;
+    throw error;
+  });
+  await bbSrsPromise;
   const artifact = getCircuitArtifact(circuit) as { bytecode: string };
   const backend = new UltraHonkBackend(artifact.bytecode, api);
   proverBackendCache.set(circuit, backend);

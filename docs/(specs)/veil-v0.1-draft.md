@@ -198,7 +198,7 @@ The same person receives the same nullifier at one RP but different nullifiers a
 
 ## 6. Transient Disclosure
 
-Identity claims (PII) reach the relying party through an in-memory store with single-consume semantics, bound to a user-initiated intent flow. The profile mandates the delivery semantics; the unlock mechanism (passkey PRF, password-derived key, wallet signature) is implementation-specific.
+Identity claims (PII) reach the relying party through an in-memory store with single-consume semantics, bound to a user-initiated intent flow. The profile mandates the delivery semantics. The unlock mechanism is implementation-specific.
 
 ### 6.1 Single-Consume Properties
 

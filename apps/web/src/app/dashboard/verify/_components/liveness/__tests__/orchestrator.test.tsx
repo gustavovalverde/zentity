@@ -114,7 +114,7 @@ vi.mock("../provider", () => ({
 }));
 
 async function renderMatchedOrchestrator(onComplete: () => void) {
-  render(<LivenessOrchestrator onComplete={onComplete} wallet={null} />);
+  render(<LivenessOrchestrator onComplete={onComplete} />);
   fireEvent.click(screen.getByText(SELFIE_DONE_BUTTON));
   const button = screen.getByRole("button", { name: COMPLETE_BUTTON });
   await waitFor(() =>

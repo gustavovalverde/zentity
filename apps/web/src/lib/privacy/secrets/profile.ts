@@ -316,19 +316,14 @@ export async function storeProfileSecret(params: {
 }
 
 /**
- * Get stored profile using explicit credential material (wallet or OPAQUE).
- * Unlike `getStoredProfile` which auto-prompts passkey or throws,
- * this accepts credential material directly.
+ * Get stored profile using explicit credential material (password or
+ * recovery key). Unlike `getStoredProfile` which auto-prompts passkey or
+ * throws, this accepts credential material directly.
  */
 export async function getStoredProfileWithCredential(
   credential:
     | { type: "opaque"; exportKey: Uint8Array }
-    | {
-        type: "wallet";
-        address: string;
-        chainId: number;
-        signatureBytes: Uint8Array;
-      }
+    | { type: "recovery_key"; recoveryKey: Uint8Array }
 ): Promise<ProfileSecretPayload | null> {
   const cachedProfile = getCachedProfile();
   if (cachedProfile) {

@@ -6,16 +6,14 @@ import { TierBadge } from "@/components/tier-badge";
 import { env } from "@/env";
 import { getSecurityPostureForSession } from "@/lib/assurance/posture";
 import { getCachedSession } from "@/lib/auth/session";
-import {
-  getPrimaryWalletAddress,
-  userHasPassword,
-} from "@/lib/db/queries/auth";
+import { userHasPassword } from "@/lib/db/queries/auth";
 import { getIdentityBundleByUserId } from "@/lib/db/queries/identity";
 import {
   computeInitialStep,
   type VerificationStep,
 } from "@/lib/identity/verification/steps";
 import { buildCountryDocumentList } from "@/lib/identity/verification/zkpassport-registry";
+import { getVaultAccess } from "@/lib/privacy/secrets/vault-access";
 
 import { VerificationFlow } from "./_components/verification-flow";
 
@@ -56,11 +54,10 @@ export default async function VerifyPage() {
     redirect("/sign-in");
   }
 
-  const [posture, bundle, hasPassword, wallet, countries] = await Promise.all([
+  const [posture, bundle, hasPassword, countries] = await Promise.all([
     getSecurityPostureForSession(userId, session),
     getIdentityBundleByUserId(userId),
     userHasPassword(userId),
-    getPrimaryWalletAddress(userId),
     buildCountryDocumentList(),
   ]);
   const assurance = posture.assurance;
@@ -76,6 +73,9 @@ export default async function VerifyPage() {
     redirect("/dashboard");
   }
 
+  const pendingRecoveryKey =
+    result.step === "enrollment" &&
+    Boolean((await getVaultAccess(userId))?.recoveryKey);
   const documentOcrEnabled = env.DOCUMENT_OCR_ENABLED;
   const pageMeta =
     result.step === "method" && !documentOcrEnabled
@@ -108,7 +108,7 @@ export default async function VerifyPage() {
         hasPasskeys={posture.capabilities.hasPasskeys}
         hasPassword={hasPassword}
         initialStep={result.step}
-        wallet={wallet}
+        pendingRecoveryKey={pendingRecoveryKey}
         zkPassportEnabled={zkPassportEnabled}
       />
     </div>

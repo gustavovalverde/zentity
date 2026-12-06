@@ -525,7 +525,7 @@ export default function AgentsPage() {
                   },
                   {
                     title: "Review and approve",
-                    body: "If identity scopes are requested, the human unlocks their vault with passkey, password, or wallet. PII is sealed client-side.",
+                    body: "If identity scopes are requested, the human unlocks their vault with a passkey, password, or recovery key. PII is sealed client-side.",
                   },
                   {
                     title: "Agent receives delegated token",

@@ -86,7 +86,7 @@ Most integrations need only proof scopes.
    - The server signs extracted measurements as tamper-evident claims.
 2. **Encryption and storage**:
    - Sensitive attributes are encrypted before storage.
-   - All three auth methods (passkey, OPAQUE password, wallet) derive KEKs to seal profiles and wrap FHE keys.
+   - Passkey PRF, the OPAQUE export key, or a recovery key derives the key that protects the vault root.
 3. **Proof generation**:
    - ZK proofs are generated client-side over server-signed claims.
    - Proofs are verified server-side; private inputs never leave the browser.
@@ -108,7 +108,7 @@ Most integrations need only proof scopes.
 | --- | --- | --- | --- |
 | ZK proving and verification | Noir + Barretenberg (bb.js + bb-worker) | Modern DSL, efficient proving, browser-capable client proofs with server verification | [ZK Architecture](docs/%28protocols%29/zk-architecture.md), [ADR ZK](docs/adr/zk/0001-client-side-zk-proving.md) |
 | Encrypted computation and payment-time compliance | TFHE-rs + Zama confidential chain + Base mirror | Compute on encrypted attributes, support optional on-chain attestations, and expose a narrow public predicate for x402/resource-server reads | [Web3 Architecture](docs/%28architecture%29/web3-architecture.md), [ADR FHE](docs/adr/fhe/0001-fhevm-onchain-attestations.md), [ADR-0005](docs/adr/fhe/0005-base-compliance-mirror-for-payment-reads.md) |
-| Auth + key custody | Passkey PRF + OPAQUE + Wallet (SIWE sign-in, EIP-712 keys) | Passwordless, password-based, or Web3-native auth with user-held keys for sealing profiles and wrapping FHE keys | [ADR Privacy](docs/adr/privacy/0001-passkey-first-auth-prf-custody.md), [ADR Privacy](docs/adr/privacy/0003-passkey-sealed-profile.md), [ADR Privacy](docs/adr/privacy/0010-opaque-password-auth.md) |
+| Auth + key custody | Passkeys + OPAQUE + Sign-In with Ethereum + recovery keys | Passwordless, password-based, or Web3-native auth with user-held keys for sealing profiles and wrapping FHE keys | [ADR Privacy](docs/adr/privacy/0001-passkey-first-auth-prf-custody.md), [ADR Privacy](docs/adr/privacy/0003-passkey-sealed-profile.md), [ADR Privacy](docs/adr/privacy/0010-opaque-password-auth.md) |
 | Verifiable credentials | OIDC4VCI + OIDC4VP + SD-JWT + DCQL + JARM | Standards-based wallet interoperability with selective disclosure and encrypted responses | [SSI Architecture](docs/%28architecture%29/ssi-architecture.md), [RFC-0016](docs/rfcs/0016-oidc-vc-issuance-and-presentation.md) |
 | HAIP compliance | DPoP, PAR, wallet attestation, DCQL, JARM, x5c | High Assurance Interoperability Profile for regulated wallet integrations (eIDAS 2.0 alignment) | [OAuth Integrations](docs/%28protocols%29/oauth-integrations.md) |
 | Data integrity | SHA256 commitments + salts | Bind data without storing it and allow erasure by deleting salt | [Tamper Model](docs/%28architecture%29/tamper-model.md), [ADR Privacy](docs/adr/privacy/0005-hash-only-claims-and-audit-hashes.md) |
@@ -278,8 +278,8 @@ The system stores a mix of auth data and cryptographic artifacts; it does **not*
 - Public chain mirror: wallet address, active attestation state, and numeric compliance level on Base for `isCompliant(address,uint8)` reads
 
 **User-controlled privacy:** The credential vault derives encryption keys using
-WebAuthn PRF, OPAQUE export keys, or wallet signatures via HKDF. These keys seal the profile and wrap FHE keys, so the
-server never holds a decryption secret. FHE keys are generated in the browser
+WebAuthn PRF, OPAQUE export keys, or a recovery key via HKDF. A wallet signs in but never derives a key. These keys
+seal the profile and wrap FHE keys, so the server never holds a decryption secret. FHE keys are generated in the browser
 and stored server-side as credential-wrapped encrypted secrets with per-credential
 wrappers. The server registers only public + server keys (evaluation keys) for
 computation and cannot decrypt user data. Only the user can decrypt their own

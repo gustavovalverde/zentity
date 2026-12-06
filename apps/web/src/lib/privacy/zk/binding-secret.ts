@@ -5,15 +5,11 @@ import "client-only";
 /**
  * Binding Secret Derivation
  *
- * Derives binding secrets for identity binding proofs across all three
- * authentication modes (passkey, OPAQUE, wallet). Each mode produces
- * different cryptographic material, but the binding commitment formula
- * is the same: Poseidon2(binding_secret || user_id_hash || document_hash)
- *
- * Privacy characteristics per mode:
- * - Passkey: Highest privacy (PRF is opaque, device-bound)
- * - OPAQUE:  Medium privacy (deterministic, password-based)
- * - Wallet:  Lower privacy (signature publicly verifiable, linkable by address)
+ * Derives the secret behind identity binding proofs from the vault key, the
+ * DEK of the vault root. Every credential that opens the vault (passkey,
+ * password, or recovery key) unwraps the same vault key, so each one proves
+ * the same base commitment. The proof also commits to the document and its
+ * verification context.
  */
 
 import {
@@ -30,40 +26,20 @@ import { AuthMode } from "./proof-types";
  * Separate from KEK derivation to prevent cross-use attacks.
  */
 const BINDING_HKDF_INFO = {
-  PASSKEY: "zentity-binding-passkey-v1",
-  OPAQUE: "zentity-binding-opaque-v1",
-  WALLET: "zentity-binding-wallet-v1",
+  VAULT: "zentity-binding-vault-v1",
   WALLET_BBS: "zentity-binding-wallet-bbs-v1",
 } as const;
 
-/**
- * Parameters for deriving a binding secret from passkey PRF.
- */
-interface PasskeyBindingParams {
-  authMode: typeof AuthMode.PASSKEY;
-  documentHash: string;
-  prfOutput: Uint8Array;
-  userId: string;
-}
+const VAULT_KEY_BYTES = 32;
 
 /**
- * Parameters for deriving a binding secret from OPAQUE export key.
+ * Parameters for deriving a binding secret from the vault key.
  */
-interface OpaqueBindingParams {
-  authMode: typeof AuthMode.OPAQUE;
+interface VaultBindingParams {
+  authMode: typeof AuthMode.VAULT;
   documentHash: string;
-  exportKey: Uint8Array;
   userId: string;
-}
-
-/**
- * Parameters for deriving a binding secret from wallet signature.
- */
-interface WalletBindingParams {
-  authMode: typeof AuthMode.WALLET;
-  documentHash: string;
-  signatureBytes: Uint8Array;
-  userId: string;
+  vaultKey: Uint8Array;
 }
 
 /**
@@ -79,11 +55,7 @@ interface WalletBbsBindingParams {
   userId: string;
 }
 
-type BindingParams =
-  | PasskeyBindingParams
-  | OpaqueBindingParams
-  | WalletBindingParams
-  | WalletBbsBindingParams;
+type BindingParams = VaultBindingParams | WalletBbsBindingParams;
 
 /**
  * Result of binding secret derivation.
@@ -97,9 +69,9 @@ export interface BindingSecretResult {
 /**
  * Derive HKDF key material from input.
  *
- * @param input - Source key material (PRF output, export key, or signature)
+ * @param input - Source key material
  * @param info - Domain separation string
- * @param salt - Optional salt (userId for wallet binding)
+ * @param salt - Optional salt (the user ID)
  * @returns 32-byte derived key
  */
 function deriveHkdf(
@@ -115,57 +87,19 @@ function deriveHkdf(
 }
 
 /**
- * Derive binding secret from passkey PRF output.
- *
- * The PRF output is already high-entropy (32 bytes from the authenticator).
- * We apply HKDF with domain separation to derive a purpose-specific secret.
+ * Derive binding secret from the vault key, salted with the user ID.
  */
-async function deriveFromPasskey(
-  prfOutput: Uint8Array,
+async function deriveFromVaultKey(
+  vaultKey: Uint8Array,
   userId: string,
   documentHash: string
 ): Promise<BindingSecretResult> {
-  const bindingSecret = await deriveHkdf(prfOutput, BINDING_HKDF_INFO.PASSKEY);
-  const userIdHash = await sha256Bytes(userId);
-  const documentHashBytes = hexToBytes(documentHash);
-
-  return { bindingSecret, userIdHash, documentHashBytes };
-}
-
-/**
- * Derive binding secret from OPAQUE export key.
- *
- * The export key is 64 bytes of deterministic material from the OPAQUE protocol.
- * We apply HKDF with domain separation to derive a purpose-specific secret.
- */
-async function deriveFromOpaque(
-  exportKey: Uint8Array,
-  userId: string,
-  documentHash: string
-): Promise<BindingSecretResult> {
-  const bindingSecret = await deriveHkdf(exportKey, BINDING_HKDF_INFO.OPAQUE);
-  const userIdHash = await sha256Bytes(userId);
-  const documentHashBytes = hexToBytes(documentHash);
-
-  return { bindingSecret, userIdHash, documentHashBytes };
-}
-
-/**
- * Derive binding secret from wallet EIP-712 signature.
- *
- * The signature is 65 bytes from ECDSA signing. We include userId as HKDF salt
- * to ensure different users with the same wallet derive different secrets
- * (defense in depth). The EIP-712 message is deterministic (no timestamp) so
- * the same wallet+userId+chainId always produces the same signature and KEK.
- */
-async function deriveFromWallet(
-  signatureBytes: Uint8Array,
-  userId: string,
-  documentHash: string
-): Promise<BindingSecretResult> {
+  if (vaultKey.length !== VAULT_KEY_BYTES) {
+    throw new Error(`Vault key must be ${VAULT_KEY_BYTES} bytes.`);
+  }
   const bindingSecret = await deriveHkdf(
-    signatureBytes,
-    BINDING_HKDF_INFO.WALLET,
+    vaultKey,
+    BINDING_HKDF_INFO.VAULT,
     userId
   );
   const userIdHash = await sha256Bytes(userId);
@@ -204,35 +138,10 @@ async function deriveFromWalletBbs(
 /**
  * Derive binding secret for identity binding proof.
  *
- * This is the main entry point for binding secret derivation. It dispatches
- * to the appropriate derivation function based on auth mode.
- *
- * @param params - Auth-mode-specific parameters
- * @returns Binding secret and related data for proof generation
- *
  * @example
- * // Passkey binding
  * const result = await deriveBindingSecret({
- *   authMode: AuthMode.PASSKEY,
- *   prfOutput: prfBytes,
- *   userId: 'user-123',
- *   documentHash: '0x...',
- * });
- *
- * @example
- * // OPAQUE binding
- * const result = await deriveBindingSecret({
- *   authMode: AuthMode.OPAQUE,
- *   exportKey: exportKeyBytes,
- *   userId: 'user-123',
- *   documentHash: '0x...',
- * });
- *
- * @example
- * // Wallet binding
- * const result = await deriveBindingSecret({
- *   authMode: AuthMode.WALLET,
- *   signatureBytes: sigBytes,
+ *   authMode: AuthMode.VAULT,
+ *   vaultKey: vaultKey.key,
  *   userId: 'user-123',
  *   documentHash: '0x...',
  * });
@@ -241,23 +150,9 @@ export async function deriveBindingSecret(
   params: BindingParams
 ): Promise<BindingSecretResult> {
   switch (params.authMode) {
-    case AuthMode.PASSKEY:
-      return await deriveFromPasskey(
-        params.prfOutput,
-        params.userId,
-        params.documentHash
-      );
-
-    case AuthMode.OPAQUE:
-      return await deriveFromOpaque(
-        params.exportKey,
-        params.userId,
-        params.documentHash
-      );
-
-    case AuthMode.WALLET:
-      return await deriveFromWallet(
-        params.signatureBytes,
+    case AuthMode.VAULT:
+      return await deriveFromVaultKey(
+        params.vaultKey,
         params.userId,
         params.documentHash
       );

@@ -75,6 +75,7 @@ import {
   type VaultKey,
   vaultPasskeySalts,
 } from "@/lib/privacy/secrets/vault";
+import { registerVaultBinding } from "@/lib/privacy/zk/binding-context";
 
 interface PasskeyCredential {
   backedUp?: boolean | undefined;
@@ -236,12 +237,14 @@ export function PasskeyManagementSection({
         ? await openVaultAfterRegistration(confirmation, salts)
         : null);
     if (opened) {
-      await addVaultCredential(opened, {
+      const material = {
         type: "passkey",
         credentialId: registration.credentialId,
         prfOutput: registration.prfOutput,
         prfSalt,
-      });
+      } as const;
+      await addVaultCredential(opened, material);
+      await registerVaultBinding(opened, material);
     }
     router.refresh();
     return "registered";
@@ -257,8 +260,7 @@ export function PasskeyManagementSection({
     setPasswordError(null);
     setIsAdding(true);
     try {
-      // Before the first passkey, the password or wallet opens the vault so
-      // the new passkey can open it too.
+      // Open an existing vault so the first passkey can open it too.
       let vaultKey: VaultKey | null = null;
       if (optimisticPasskeys.length === 0) {
         const request = await requestVaultKey();

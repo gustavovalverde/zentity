@@ -1,0 +1,257 @@
+import type { Session } from "@/lib/auth/auth-config";
+
+import crypto from "node:crypto";
+
+import { eq } from "drizzle-orm";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import { createSessionAuthenticationContext } from "@/lib/auth/auth-context";
+import { db } from "@/lib/db/connection";
+import { getActiveCredentialBindingCommitments } from "@/lib/db/queries/privacy";
+import { sessions } from "@/lib/db/schema/auth";
+import {
+  credentialBindingCommitments,
+  secretWrappers,
+} from "@/lib/db/schema/privacy";
+import { deriveRecoveryKeyVerifier } from "@/lib/privacy/credentials/derivation";
+import { poseidon2Hash } from "@/lib/privacy/primitives/barretenberg";
+import {
+  bytesToBase64Url,
+  sha256Hex,
+} from "@/lib/privacy/primitives/symmetric";
+import { computeSecretBlobRef } from "@/lib/privacy/secrets/storage.server";
+import {
+  deriveBindingSecret,
+  prepareBindingProofInputs,
+} from "@/lib/privacy/zk/binding-secret";
+import {
+  HASH_TO_FIELD_INFO,
+  hashToFieldHexFromHex,
+} from "@/lib/privacy/zk/hash-to-field";
+import { AuthMode } from "@/lib/privacy/zk/proof-types";
+import { credentialBindingsRouter } from "@/lib/trpc/routers/credential-bindings";
+import { secretsRouter } from "@/lib/trpc/routers/secrets";
+import { createTestUser, resetDatabase } from "@/test-utils/db-test-utils";
+
+vi.mock("@/lib/email/transport", () => ({ sendEmail: vi.fn() }));
+
+const APP = "http://localhost:3000";
+const WRAPPED_DEK = JSON.stringify({
+  alg: "A256GCM",
+  iv: "aa",
+  ciphertext: "bb",
+});
+const RECOVERY_KEY = "recovery_key";
+const ORIGINAL_KEY = new Uint8Array(32).fill(1);
+const REPLACEMENT_KEY = new Uint8Array(32).fill(2);
+
+/** A wallet (Sign-In with Ethereum) session, the only sign-in a wallet-only account has. */
+async function walletSession(userId: string): Promise<string> {
+  const sessionId = crypto.randomUUID();
+  const now = new Date();
+  await db
+    .insert(sessions)
+    .values({
+      id: sessionId,
+      token: crypto.randomUUID(),
+      userId,
+      expiresAt: new Date(Date.now() + 3_600_000),
+      createdAt: now,
+      updatedAt: now,
+    })
+    .run();
+  await createSessionAuthenticationContext({
+    userId,
+    loginMethod: "eip712",
+    sourceKind: "better_auth",
+    sessionId,
+  });
+  return sessionId;
+}
+
+function context(userId: string, sessionId: string) {
+  return {
+    authContext: null,
+    authenticatedWith: "session_cookie" as const,
+    flowId: null,
+    flowIdSource: "none" as const,
+    req: new Request(`${APP}/api/trpc`),
+    requestId: "test-request-id",
+    session: {
+      user: { id: userId, email: `${userId}@example.com` },
+      session: { id: sessionId },
+    } as unknown as Session,
+  };
+}
+
+/** The base commitment an identity binding proof made from this vault key carries. */
+async function baseCommitment(
+  vaultKey: Uint8Array,
+  userId: string
+): Promise<string> {
+  const inputs = prepareBindingProofInputs(
+    await deriveBindingSecret({
+      authMode: AuthMode.VAULT,
+      vaultKey,
+      userId,
+      documentHash: "0x00",
+    })
+  );
+  const [secret, userIdHash] = await Promise.all([
+    hashToFieldHexFromHex(
+      inputs.bindingSecretField,
+      HASH_TO_FIELD_INFO.IDENTITY_BINDING_SECRET
+    ),
+    hashToFieldHexFromHex(
+      inputs.userIdHashField,
+      HASH_TO_FIELD_INFO.IDENTITY_USER_ID_HASH
+    ),
+  ]);
+  const commitment = await poseidon2Hash([BigInt(secret), BigInt(userIdHash)]);
+  return `0x${commitment.toString(16)}`;
+}
+
+/** Whether `zk` would accept an identity binding proof carrying this commitment. */
+async function bindingAccepts(
+  userId: string,
+  commitment: string
+): Promise<boolean> {
+  const active = await getActiveCredentialBindingCommitments(userId);
+  return active.map((hex) => BigInt(hex)).includes(BigInt(commitment));
+}
+
+/** Enrolls a vault whose root only the recovery key opens. */
+async function enrollWithRecoveryKey(
+  userId: string,
+  sessionId: string
+): Promise<string> {
+  const secretId = crypto.randomUUID();
+  const verifier = await deriveRecoveryKeyVerifier(ORIGINAL_KEY, userId);
+  await secretsRouter.createCaller(context(userId, sessionId)).storeSecret({
+    secretId,
+    secretType: "fhe_keys",
+    blobRef: computeSecretBlobRef(secretId),
+    blobHash: "a".repeat(64),
+    blobSize: 1,
+    wrappedDek: WRAPPED_DEK,
+    credentialId: RECOVERY_KEY,
+    kekSource: "recovery_key",
+    verifierHash: await sha256Hex(verifier),
+  });
+  return secretId;
+}
+
+async function register(
+  userId: string,
+  sessionId: string,
+  secretId: string,
+  commitment: string,
+  recoveryKey = ORIGINAL_KEY
+) {
+  const verifier = await deriveRecoveryKeyVerifier(recoveryKey, userId);
+  return credentialBindingsRouter
+    .createCaller(context(userId, sessionId))
+    .register({
+      secretId,
+      credentialId: RECOVERY_KEY,
+      credentialKind: "recovery_key",
+      credentialBindingCommitment: commitment,
+      recoveryKeyVerifier: bytesToBase64Url(verifier),
+    });
+}
+
+describe("credentialBindings.register with a recovery key", () => {
+  let userId: string;
+  let sessionId: string;
+  const vaultKey = crypto.getRandomValues(new Uint8Array(32));
+
+  beforeEach(async () => {
+    await resetDatabase();
+    userId = await createTestUser();
+    sessionId = await walletSession(userId);
+  });
+
+  it("binds a vault that only a recovery key opens", async () => {
+    const secretId = await enrollWithRecoveryKey(userId, sessionId);
+    const commitment = await baseCommitment(vaultKey, userId);
+
+    await expect(
+      register(userId, sessionId, secretId, commitment)
+    ).resolves.toMatchObject({ credentialBindingId: expect.any(String) });
+
+    const rows = await db
+      .select({
+        credentialId: credentialBindingCommitments.credentialId,
+        credentialKind: credentialBindingCommitments.credentialKind,
+      })
+      .from(credentialBindingCommitments)
+      .where(eq(credentialBindingCommitments.userId, userId))
+      .all();
+    expect(rows).toEqual([
+      { credentialId: RECOVERY_KEY, credentialKind: "recovery_key" },
+    ]);
+    expect(await bindingAccepts(userId, commitment)).toBe(true);
+  });
+
+  it("requires the current recovery key to register from a fresh session", async () => {
+    const secretId = await enrollWithRecoveryKey(userId, sessionId);
+    const commitment = await baseCommitment(vaultKey, userId);
+    const laterSession = await walletSession(userId);
+
+    await expect(
+      register(userId, laterSession, secretId, commitment, REPLACEMENT_KEY)
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+
+    await expect(
+      register(userId, laterSession, secretId, commitment)
+    ).resolves.toMatchObject({ credentialBindingId: expect.any(String) });
+    expect(await bindingAccepts(userId, commitment)).toBe(true);
+    expect(
+      await bindingAccepts(
+        userId,
+        await baseCommitment(crypto.getRandomValues(new Uint8Array(32)), userId)
+      )
+    ).toBe(false);
+  });
+
+  it("accepts the replacement recovery key for the same vault binding", async () => {
+    const secretId = await enrollWithRecoveryKey(userId, sessionId);
+    const commitment = await baseCommitment(vaultKey, userId);
+    const original = await register(userId, sessionId, secretId, commitment);
+    const verifier = await deriveRecoveryKeyVerifier(REPLACEMENT_KEY, userId);
+
+    await secretsRouter.createCaller(context(userId, sessionId)).addWrapper({
+      secretId,
+      credentialId: RECOVERY_KEY,
+      wrappedDek: WRAPPED_DEK,
+      kekSource: "recovery_key",
+      verifierHash: await sha256Hex(verifier),
+    });
+
+    await expect(
+      register(userId, sessionId, secretId, commitment)
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(
+      register(userId, sessionId, secretId, commitment, REPLACEMENT_KEY)
+    ).resolves.toEqual(original);
+    expect(await bindingAccepts(userId, commitment)).toBe(true);
+  });
+
+  it("refuses a recovery key binding without a recovery key wrapper", async () => {
+    const secretId = await enrollWithRecoveryKey(userId, sessionId);
+    await db
+      .delete(secretWrappers)
+      .where(eq(secretWrappers.secretId, secretId))
+      .run();
+
+    await expect(
+      register(
+        userId,
+        sessionId,
+        secretId,
+        await baseCommitment(vaultKey, userId)
+      )
+    ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    expect(await getActiveCredentialBindingCommitments(userId)).toEqual([]);
+  });
+});

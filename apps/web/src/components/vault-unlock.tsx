@@ -1,15 +1,14 @@
 "use client";
 
+import type { AuthMode } from "@/lib/auth/session";
 import type { VaultAccess } from "@/lib/privacy/secrets/vault-access";
 
-import { useAppKit, useAppKitAccount } from "@reown/appkit/react";
 import {
   AlertTriangle,
   FileKey,
   Fingerprint,
   KeyRound,
   Lock,
-  Wallet,
 } from "lucide-react";
 import {
   useCallback,
@@ -19,8 +18,6 @@ import {
   useRef,
   useState,
 } from "react";
-import { toast } from "sonner";
-import { useChainId, useSignTypedData } from "wagmi";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -38,8 +35,6 @@ import { Textarea } from "@/components/ui/textarea";
 import { asyncHandler, reportRejection } from "@/lib/async-handler";
 import { authClient } from "@/lib/auth/auth-client";
 import { parseRecoveryKey } from "@/lib/privacy/credentials/recovery-key";
-import { buildKekSignatureTypedData } from "@/lib/privacy/credentials/wallet";
-import { hexToBytes } from "@/lib/privacy/primitives/symmetric";
 import {
   getStoredProfile,
   getStoredProfileWithCredential,
@@ -60,8 +55,6 @@ type VaultErrorCategory =
   | "browser_unsupported"
   | "cancelled"
   | "session_expired"
-  | "wallet_needed"
-  | "wallet_nondeterministic"
   | "unknown";
 
 export interface VaultError {
@@ -100,15 +93,6 @@ export const VAULT_ERRORS: Record<
     title: "Your session key has expired.",
     remedy: "Sign in again to unlock your vault.",
   },
-  wallet_needed: {
-    title: "Wallet signature needed to unlock your vault.",
-    remedy: "Connect your wallet and approve the access request.",
-  },
-  wallet_nondeterministic: {
-    title: "This wallet does not produce deterministic signatures.",
-    remedy:
-      "Use a passkey/password unlock method, or switch wallets and set up backup recovery.",
-  },
   unknown: {
     title: "Unable to unlock your identity vault.",
     remedy: "",
@@ -142,14 +126,6 @@ export function classifyVaultError(error: unknown): VaultError {
     msg.includes("sign in again")
   ) {
     category = "session_expired";
-  } else if (
-    msg.includes("wallet_nondeterministic") ||
-    msg.includes("deterministic signatures") ||
-    msg.includes("RFC 6979")
-  ) {
-    category = "wallet_nondeterministic";
-  } else if (msg.includes("sign the key access request with your wallet")) {
-    category = "wallet_needed";
   }
 
   const { title, remedy } = VAULT_ERRORS[category];
@@ -195,7 +171,6 @@ export function buildScopeKey(scopes: string[]): string {
 
 const RETRYABLE_CATEGORIES = new Set<VaultErrorCategory>([
   "cancelled",
-  "wallet_needed",
   "unknown",
 ]);
 
@@ -207,9 +182,7 @@ export function VaultErrorAlert({
   onRetry: () => void;
 }) {
   const Icon =
-    error.category === "cancelled" ||
-    error.category === "wallet_needed" ||
-    error.category === "unknown"
+    error.category === "cancelled" || error.category === "unknown"
       ? Lock
       : AlertTriangle;
 
@@ -228,137 +201,6 @@ export function VaultErrorAlert({
         )}
       </AlertDescription>
     </Alert>
-  );
-}
-
-const WALLET_NONDETERMINISTIC_MESSAGE =
-  "wallet_nondeterministic: Wallet signatures are not stable for this message. " +
-  "Use passkey/password unlock, or switch wallets and set up backup recovery.";
-
-/**
- * Sign the deterministic KEK-derivation message with the linked wallet.
- * Resolves null when the user first has to connect or switch wallets.
- */
-export function useWalletKekSignature(wallet: {
-  address: string;
-  chainId: number;
-}): () => Promise<Uint8Array | null> {
-  const { open: openWalletModal } = useAppKit();
-  const { address, isConnected } = useAppKitAccount();
-  const chainId = useChainId();
-  const { mutateAsync: signTypedData } = useSignTypedData();
-
-  return useCallback(async () => {
-    if (!(isConnected && address)) {
-      openWalletModal().catch(() => undefined);
-      return null;
-    }
-
-    if (address.toLowerCase() !== wallet.address.toLowerCase()) {
-      toast.error(
-        `Connect wallet ${wallet.address.slice(0, 6)}...${wallet.address.slice(-4)}`
-      );
-      openWalletModal().catch(() => undefined);
-      return null;
-    }
-
-    if (chainId && chainId !== wallet.chainId) {
-      toast.error("Switch to the linked wallet network");
-      return null;
-    }
-
-    const session = await authClient.getSession();
-    const userId = session.data?.user?.id;
-    if (!userId) {
-      throw new Error("Session expired. Please sign in again.");
-    }
-
-    const typedData = buildKekSignatureTypedData({
-      userId,
-      chainId: wallet.chainId,
-    });
-    const signArgs = {
-      domain: typedData.domain as Record<string, unknown>,
-      types: typedData.types as Record<
-        string,
-        Array<{ name: string; type: string }>
-      >,
-      primaryType: typedData.primaryType,
-      message: typedData.message as Record<string, unknown>,
-    };
-
-    const signature1 = await signTypedData(signArgs);
-    const signature2 = await signTypedData(signArgs);
-    if (signature1 !== signature2) {
-      throw new Error(WALLET_NONDETERMINISTIC_MESSAGE);
-    }
-
-    return hexToBytes(signature1);
-  }, [isConnected, address, wallet, chainId, signTypedData, openWalletModal]);
-}
-
-export function WalletVaultUnlockButton({
-  wallet,
-  onSuccess,
-  onError,
-  disabled,
-}: Readonly<{
-  wallet: { address: string; chainId: number };
-  onSuccess: (profile: ProfileSecretPayload) => void;
-  onError: (error: unknown) => void;
-  disabled: boolean;
-}>) {
-  const signKekMessage = useWalletKekSignature(wallet);
-  const [signing, setSigning] = useState(false);
-
-  const handleClick = useCallback(async () => {
-    if (signing || disabled) {
-      return;
-    }
-
-    setSigning(true);
-    try {
-      const signatureBytes = await signKekMessage();
-      if (!signatureBytes) {
-        return;
-      }
-
-      const profile = await getStoredProfileWithCredential({
-        type: "wallet",
-        address: wallet.address,
-        chainId: wallet.chainId,
-        signatureBytes,
-      });
-
-      if (!profile) {
-        throw new Error(
-          "No profile data found. Complete identity verification first."
-        );
-      }
-
-      onSuccess(profile);
-    } catch (error) {
-      onError(error);
-    } finally {
-      setSigning(false);
-    }
-  }, [signing, disabled, signKekMessage, wallet, onSuccess, onError]);
-
-  return (
-    <Button
-      disabled={signing || disabled}
-      onClick={asyncHandler(handleClick)}
-      size="sm"
-      type="button"
-      variant="outline"
-    >
-      {signing ? (
-        <Spinner aria-hidden="true" className="mr-2" size="sm" />
-      ) : (
-        <Wallet className="mr-2 size-3" />
-      )}
-      {signing ? "Signing..." : "Sign with Wallet"}
-    </Button>
   );
 }
 
@@ -437,6 +279,94 @@ export function OpaqueVaultUnlockForm({
         {verifying ? "Verifying..." : "Unlock"}
       </Button>
     </div>
+  );
+}
+
+export function RecoveryKeyVaultUnlockForm({
+  onSuccess,
+  onError,
+  disabled,
+}: Readonly<{
+  onSuccess: (profile: ProfileSecretPayload) => void;
+  onError: (error: unknown) => void;
+  disabled: boolean;
+}>) {
+  const [words, setWords] = useState("");
+  const [verifying, setVerifying] = useState(false);
+  const wordsId = useId();
+
+  const handleSubmit = useCallback(async () => {
+    if (!words.trim() || verifying || disabled) {
+      return;
+    }
+
+    setVerifying(true);
+    try {
+      const recoveryKey = parseRecoveryKey(words);
+      if (!recoveryKey) {
+        throw new Error(
+          "Enter all 24 words of your recovery key, separated by spaces."
+        );
+      }
+
+      const profile = await getStoredProfileWithCredential({
+        type: "recovery_key",
+        recoveryKey,
+      });
+      recoveryKey.fill(0);
+
+      if (!profile) {
+        throw new Error(
+          "No profile data found. Complete identity verification first."
+        );
+      }
+
+      setWords("");
+      onSuccess(profile);
+    } catch (error) {
+      onError(error);
+    } finally {
+      setVerifying(false);
+    }
+  }, [words, verifying, disabled, onSuccess, onError]);
+
+  return (
+    <form
+      className="space-y-2"
+      onSubmit={(event) => {
+        event.preventDefault();
+        handleSubmit().catch(reportRejection);
+      }}
+    >
+      <Label className="sr-only" htmlFor={wordsId}>
+        Recovery key
+      </Label>
+      <Textarea
+        autoCapitalize="none"
+        autoComplete="off"
+        className="text-sm"
+        disabled={verifying || disabled}
+        id={wordsId}
+        onChange={(e) => setWords(e.target.value)}
+        placeholder="Enter the 24 words, separated by spaces"
+        rows={3}
+        spellCheck={false}
+        value={words}
+      />
+      <Button
+        disabled={verifying || disabled || !words.trim()}
+        size="sm"
+        type="submit"
+        variant="outline"
+      >
+        {verifying ? (
+          <Spinner aria-hidden="true" className="mr-2" size="sm" />
+        ) : (
+          <FileKey className="mr-2 size-3" />
+        )}
+        {verifying ? "Verifying..." : "Unlock"}
+      </Button>
+    </form>
   );
 }
 
@@ -660,10 +590,9 @@ export function useVaultUnlock({
 
 interface VaultUnlockPanelProps {
   active: boolean;
-  authMode: "passkey" | "opaque" | "wallet" | null;
+  authMode: AuthMode;
   disabled: boolean;
   vault: UseVaultUnlockReturn;
-  wallet: { address: string; chainId: number } | null;
 }
 
 export function VaultUnlockPanel({
@@ -671,7 +600,6 @@ export function VaultUnlockPanel({
   authMode,
   disabled,
   vault,
-  wallet,
 }: Readonly<VaultUnlockPanelProps>) {
   if (!active) {
     return null;
@@ -784,24 +712,19 @@ export function VaultUnlockPanel({
     );
   }
 
-  if (authMode === "wallet" && wallet) {
-    return (
-      <Alert>
-        <Lock className="size-4" />
-        <AlertDescription className="space-y-2">
-          <p>Sign with your wallet to share your information.</p>
-          <WalletVaultUnlockButton
-            disabled={disabled}
-            onError={handleVaultError}
-            onSuccess={handleProfileLoaded}
-            wallet={wallet}
-          />
-        </AlertDescription>
-      </Alert>
-    );
-  }
-
-  return null;
+  return (
+    <Alert>
+      <Lock className="size-4" />
+      <AlertDescription className="space-y-2">
+        <p>Enter your recovery key to share your information.</p>
+        <RecoveryKeyVaultUnlockForm
+          disabled={disabled}
+          onError={handleVaultError}
+          onSuccess={handleProfileLoaded}
+        />
+      </AlertDescription>
+    </Alert>
+  );
 }
 
 // ── Vault key unlock (any credential) ──────────────────────
@@ -810,7 +733,6 @@ export interface VaultUnlockMethods {
   passkeyCredentialIds: string[];
   password: boolean;
   recoveryKey: boolean;
-  wallet: { address: string; chainId: number } | null;
 }
 
 export function vaultUnlockMethods(access: VaultAccess): VaultUnlockMethods {
@@ -820,9 +742,6 @@ export function vaultUnlockMethods(access: VaultAccess): VaultUnlockMethods {
       .map((passkey) => passkey.credentialId),
     password: Boolean(access.password?.connected),
     recoveryKey: Boolean(access.recoveryKey),
-    wallet: access.wallet?.connected
-      ? { address: access.wallet.address, chainId: access.wallet.chainId }
-      : null,
   };
 }
 
@@ -830,12 +749,11 @@ export function hasVaultUnlockMethod(methods: VaultUnlockMethods): boolean {
   return (
     methods.passkeyCredentialIds.length > 0 ||
     methods.password ||
-    methods.recoveryKey ||
-    methods.wallet !== null
+    methods.recoveryKey
   );
 }
 
-type UnlockOption = "passkey" | "password" | "wallet" | "recovery_key";
+type UnlockOption = "passkey" | "password" | "recovery_key";
 
 function isCancellation(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
@@ -846,43 +764,9 @@ function isCancellation(error: unknown): boolean {
   );
 }
 
-function WalletUnlockOption({
-  wallet,
-  busy,
-  disabled,
-  onUnlock,
-}: Readonly<{
-  wallet: { address: string; chainId: number };
-  busy: boolean;
-  disabled: boolean;
-  onUnlock: (resolve: () => Promise<VaultUnlock | null>) => void;
-}>) {
-  const signKekMessage = useWalletKekSignature(wallet);
-
-  return (
-    <Button
-      className="w-full justify-start gap-3"
-      disabled={disabled}
-      onClick={() =>
-        onUnlock(async () => {
-          const signatureBytes = await signKekMessage();
-          return signatureBytes
-            ? { type: "wallet", ...wallet, signatureBytes }
-            : null;
-        })
-      }
-      type="button"
-      variant="outline"
-    >
-      {busy ? <Spinner aria-hidden="true" size="sm" /> : <Wallet />}
-      Sign with your wallet
-    </Button>
-  );
-}
-
 /**
  * Lets the user open their vault with any credential that can still unlock
- * it: a passkey, their password, their wallet, or their recovery key.
+ * it: a passkey, their password, or their recovery key.
  */
 export function VaultUnlockOptions({
   methods,
@@ -890,7 +774,7 @@ export function VaultUnlockOptions({
   disabled = false,
 }: Readonly<{
   methods: VaultUnlockMethods;
-  onUnlocked: (vaultKey: VaultKey) => Promise<void> | void;
+  onUnlocked: (vaultKey: VaultKey, unlock: VaultUnlock) => Promise<void> | void;
   disabled?: boolean;
 }>) {
   const [busy, setBusy] = useState<UnlockOption | null>(null);
@@ -919,7 +803,7 @@ export function VaultUnlockOptions({
         if (!vaultKey) {
           throw new Error("There is no encrypted data to open.");
         }
-        await onUnlocked(vaultKey);
+        await onUnlocked(vaultKey, unlock);
       } catch (err) {
         if (!isCancellation(err)) {
           setError(err instanceof Error ? err.message : String(err));
@@ -984,17 +868,6 @@ export function VaultUnlockOptions({
           )}
           Use a passkey
         </Button>
-      )}
-
-      {methods.wallet && (
-        <WalletUnlockOption
-          busy={busy === "wallet"}
-          disabled={isDisabled}
-          onUnlock={(resolve) => {
-            run("wallet", resolve).catch(reportRejection);
-          }}
-          wallet={methods.wallet}
-        />
       )}
 
       {methods.password &&
@@ -1125,7 +998,7 @@ export function useVaultKeyPrompt(): {
     const available = vaultUnlockMethods(access);
     const onlyPasskeys =
       available.passkeyCredentialIds.length > 0 &&
-      !(available.password || available.wallet || available.recoveryKey);
+      !(available.password || available.recoveryKey);
     if (onlyPasskeys) {
       try {
         const vaultKey = await unlockVaultKey({

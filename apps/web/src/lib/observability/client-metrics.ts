@@ -51,10 +51,6 @@ export const CLIENT_METRIC_DEFINITIONS = {
     unit: "ms",
     attributes: ["result", "flow_present"],
   },
-  "client.wallet.sign.duration": {
-    unit: "ms",
-    attributes: ["result", "flow_present"],
-  },
   "client.fhe.enrollment.stage.duration": {
     unit: "ms",
     attributes: ["stage", "method", "result", "flow_present"],

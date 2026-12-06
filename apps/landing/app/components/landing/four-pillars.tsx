@@ -54,7 +54,7 @@ const pillars: Array<{
     title: "Multi-Credential Key Custody",
     subtitle: "Your keys, your control",
     description:
-      "The server stores encrypted blobs it cannot read. Only the user's credential, whether passkey, password, or wallet, unlocks them. Three paths, one custody model.",
+      "The server stores encrypted blobs it cannot read. You can unlock them with your passkey, password, or recovery key.",
     example:
       "Encrypted profile data remains locked unless the user approves credential-based unlock.",
   },

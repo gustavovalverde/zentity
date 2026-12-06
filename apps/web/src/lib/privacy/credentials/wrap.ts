@@ -2,7 +2,7 @@
  * Shared DEK Wrapping Module
  *
  * Centralizes the AES-GCM wrapping/unwrapping pattern used by all credential types.
- * Each credential (passkey, OPAQUE, wallet, recovery key, vault key) derives
+ * Each credential (passkey, OPAQUE, recovery key, vault key) derives
  * its KEK differently, but the wrapping/unwrapping logic is identical.
  */
 

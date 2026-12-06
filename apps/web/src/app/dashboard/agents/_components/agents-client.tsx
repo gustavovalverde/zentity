@@ -15,7 +15,6 @@ import { useCallback, useState } from "react";
 
 import { AgentApprovalView } from "@/components/agent-approval-view";
 import { PageHeader } from "@/components/chrome/page-header";
-import { Web3Provider } from "@/components/providers/web3-provider";
 import {
   Sheet,
   SheetContent,
@@ -112,20 +111,16 @@ function deriveRequestDetails(row: CibaRequestRow): CibaRequestDetails {
 
 export function AgentsClient({
   authMode,
-  cookies,
   defaultTab,
   mailpitUrl,
   requests,
   userTier,
-  wallet,
 }: Readonly<{
   authMode: AuthMode;
-  cookies: string | null;
   defaultTab: AgentsTab;
   mailpitUrl: string | null;
   requests: CibaRequestRow[];
   userTier: 0 | 1 | 2 | 3;
-  wallet: { address: string; chainId: number } | null;
 }>) {
   const router = useRouter();
   const [selectedRequestId, setSelectedRequestId] = useState<string | null>(
@@ -187,18 +182,15 @@ export function AgentsClient({
             <SheetTitle>Authorization Request</SheetTitle>
           </SheetHeader>
           {selectedRequest && (
-            <Web3Provider cookies={cookies}>
-              <AgentApprovalView
-                agentIdentity={deriveAgentIdentity(selectedRequest)}
-                authMode={authMode}
-                initialRequest={deriveRequestDetails(selectedRequest)}
-                onClose={handleSheetClose}
-                registeredAgent={deriveRegisteredAgent(selectedRequest)}
-                requestId={selectedRequest.id}
-                userTier={userTier}
-                wallet={wallet}
-              />
-            </Web3Provider>
+            <AgentApprovalView
+              agentIdentity={deriveAgentIdentity(selectedRequest)}
+              authMode={authMode}
+              initialRequest={deriveRequestDetails(selectedRequest)}
+              onClose={handleSheetClose}
+              registeredAgent={deriveRegisteredAgent(selectedRequest)}
+              requestId={selectedRequest.id}
+              userTier={userTier}
+            />
           )}
         </SheetContent>
       </Sheet>

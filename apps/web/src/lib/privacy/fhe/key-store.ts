@@ -8,7 +8,9 @@ import { SECRET_TYPES } from "@/lib/privacy/secrets/catalog";
 import {
   type EnrollmentCredential,
   loadSecret,
+  loadSecretWithCredential,
   storeSecretWithCredential,
+  type VaultCredentialMaterial,
 } from "@/lib/privacy/secrets/vault";
 import { trpc } from "@/lib/trpc/client";
 
@@ -112,17 +114,27 @@ export async function registerFheKeys(storedKeys: {
   return keyId;
 }
 
-export async function getStoredFheKeys(): Promise<StoredFheKeys | null> {
-  const cachedKeys = getCachedKeys();
+export async function getStoredFheKeys(confirmed?: {
+  credential: VaultCredentialMaterial;
+  userId: string;
+  secretId: string;
+}): Promise<StoredFheKeys | null> {
+  const cachedKeys =
+    !confirmed || confirmed.secretId === cached?.secretId
+      ? getCachedKeys()
+      : null;
   if (cachedKeys) {
     return cachedKeys;
   }
 
-  const result = await loadSecret({
+  const options = {
     secretType: SECRET_TYPE,
     expectedEnvelopeFormat: FHE_ENVELOPE_FORMAT,
     secretLabel: "encryption keys",
-  });
+  };
+  const result = confirmed
+    ? await loadSecretWithCredential({ ...options, ...confirmed })
+    : await loadSecret(options);
 
   if (!result) {
     return null;

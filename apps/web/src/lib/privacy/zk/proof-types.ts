@@ -33,18 +33,13 @@ export const ProofType = {
 export type ProofType = (typeof ProofType)[keyof typeof ProofType];
 
 /**
- * Auth modes that can generate binding secrets.
- * Each mode derives cryptographic material differently.
+ * Sources of identity binding secrets.
  *
- * - PASSKEY: Uses PRF output from WebAuthn
- * - OPAQUE: Uses OPAQUE export key
- * - WALLET: Uses EIP-712 signature
+ * - VAULT: Uses the vault key, which every vault credential unwraps
  * - WALLET_BBS: Uses BBS+ credential proof hash
  */
 export const AuthMode = {
-  PASSKEY: "passkey",
-  OPAQUE: "opaque",
-  WALLET: "wallet",
+  VAULT: "vault",
   WALLET_BBS: "wallet_bbs",
 } as const;
 

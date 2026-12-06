@@ -59,13 +59,12 @@ export default async function AgentsPage({
 
   const params = await searchParams;
   const defaultTab = parseDefaultTab(params.tab);
-  const cookies = hdrs.get("cookie");
 
   const mailpitUrl =
     process.env.NODE_ENV === "production" ? null : resolveLocalMailpitUrl();
 
   const userId = session.user.id;
-  const [pending, decided, detected, assurance, userHasPasskey] =
+  const [pending, decided, authMode, assurance, userHasPasskey] =
     await Promise.all([
       db
         .select({
@@ -175,13 +174,11 @@ export default async function AgentsPage({
 
   return (
     <AgentsClient
-      authMode={detected.authMode}
-      cookies={cookies}
+      authMode={authMode}
       defaultTab={defaultTab}
       mailpitUrl={mailpitUrl}
       requests={requests}
       userTier={assurance.tier}
-      wallet={detected.wallet}
     />
   );
 }

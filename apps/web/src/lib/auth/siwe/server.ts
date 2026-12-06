@@ -265,32 +265,16 @@ export const siweAuth = (options: { emailDomainName: string }) => {
           body: z.object({
             message: z.string().min(1),
             signature: z.string().min(1),
-            signature2: z.string().min(1),
             email: z.email().optional(),
           }),
         },
         async (ctx) => {
-          const { message, signature, signature2, email } = ctx.body;
+          const { message, signature, email } = ctx.body;
 
           const { address, chainId } = await redeemOrThrow(
             ctx.context.internalAdapter,
             { message, purpose: "sign-up", signature }
           );
-          if (!(await isWalletSignature(address, message, signature2))) {
-            throw new APIError("UNAUTHORIZED", {
-              message: REDEMPTION_ERRORS.invalid_signature,
-            });
-          }
-
-          // Enforce deterministic signatures server-side
-          if (signature !== signature2) {
-            throw new APIError("BAD_REQUEST", {
-              message:
-                "Wallet signatures are not stable for this message. " +
-                "Use passkey/password sign-up, or switch wallets and set up backup recovery.",
-            });
-          }
-
           // Check wallet not already registered
           const existingWallets = await ctx.context.adapter.findMany({
             model: "walletAddress",

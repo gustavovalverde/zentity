@@ -30,6 +30,7 @@ import { authClient } from "@/lib/auth/auth-client";
 import { withPasskeyConfirmation } from "@/lib/auth/passkey/client";
 import { getPasswordLengthError } from "@/lib/auth/password";
 import { addVaultCredential } from "@/lib/privacy/secrets/vault";
+import { registerVaultBinding } from "@/lib/privacy/zk/binding-context";
 
 interface SetPasswordSectionProps {
   onPasswordSet?: () => void;
@@ -87,10 +88,12 @@ export function SetPasswordSection({
         }
 
         if (request.status === "unlocked") {
-          await addVaultCredential(request.vaultKey, {
+          const material = {
             type: "opaque",
             exportKey: result.data.exportKey,
-          });
+          } as const;
+          await addVaultCredential(request.vaultKey, material);
+          await registerVaultBinding(request.vaultKey, material);
         }
 
         toast.success("Password set successfully", {

@@ -3,30 +3,6 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const appKitMocks = vi.hoisted(() => ({
-  open: vi.fn(),
-  address: undefined as string | undefined,
-  isConnected: false,
-}));
-
-vi.mock("@reown/appkit/react", () => ({
-  useAppKit: () => ({ open: appKitMocks.open }),
-  useAppKitAccount: () => ({
-    address: appKitMocks.address,
-    isConnected: appKitMocks.isConnected,
-  }),
-}));
-
-const wagmiMocks = vi.hoisted(() => ({
-  chainId: undefined as number | undefined,
-  signTypedData: vi.fn(),
-}));
-
-vi.mock("wagmi", () => ({
-  useChainId: () => wagmiMocks.chainId,
-  useSignTypedData: () => ({ mutateAsync: wagmiMocks.signTypedData }),
-}));
-
 const authClientMocks = vi.hoisted(() => ({
   getSession: vi.fn(),
   oauth2: {
@@ -68,20 +44,15 @@ vi.mock("sonner", () => ({
   },
 }));
 
+import { generateRecoveryKey } from "@/lib/privacy/credentials/recovery-key";
+
 import { OAuthConsentClient } from "../consent-client";
 
-const WALLET_NONDETERMINISTIC_TEXT =
-  /wallet does not produce deterministic signatures/i;
+const WALLET_BUTTON = /wallet/i;
 
 describe("OAuthConsentClient identity hardening", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-
-    appKitMocks.address = undefined;
-    appKitMocks.isConnected = false;
-
-    wagmiMocks.chainId = undefined;
-    wagmiMocks.signTypedData.mockReset();
 
     authClientMocks.getSession.mockResolvedValue({
       data: { user: { id: "u1" } },
@@ -136,7 +107,6 @@ describe("OAuthConsentClient identity hardening", () => {
         optionalScopes={[]}
         scopeParam="openid identity.name"
         securityBadgeInput={null}
-        wallet={null}
       />
     );
 
@@ -188,7 +158,6 @@ describe("OAuthConsentClient identity hardening", () => {
         optionalScopes={[]}
         scopeParam="openid identity.name"
         securityBadgeInput={null}
-        wallet={null}
       />
     );
 
@@ -203,17 +172,19 @@ describe("OAuthConsentClient identity hardening", () => {
     await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
   });
 
-  it("shows deterministic-wallet remediation when signatures mismatch", async () => {
-    appKitMocks.address = "0xabc123";
-    appKitMocks.isConnected = true;
-    wagmiMocks.chainId = 1;
-    wagmiMocks.signTypedData
-      .mockResolvedValueOnce("0xdeadbeef")
-      .mockResolvedValueOnce("0xbeefdead");
+  it("opens a recovery-key vault with the entered words", async () => {
+    const recoveryKey = generateRecoveryKey();
+    let entered: Uint8Array | null = null;
+    profileMocks.getStoredProfileWithCredential.mockImplementationOnce(
+      (credential: { type: string; recoveryKey: Uint8Array }) => {
+        entered = credential.recoveryKey.slice();
+        return Promise.resolve({ firstName: "Ada", lastName: "Lovelace" });
+      }
+    );
 
     render(
       <OAuthConsentClient
-        authMode="wallet"
+        authMode="recovery_key"
         clientHostname={null}
         clientId="client-1"
         clientMeta={{
@@ -227,17 +198,28 @@ describe("OAuthConsentClient identity hardening", () => {
         optionalScopes={[]}
         scopeParam="openid identity.name"
         securityBadgeInput={null}
-        wallet={{ address: "0xabc123", chainId: 1 }}
       />
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Sign with Wallet" }));
+    expect(
+      screen.getByText("Enter your recovery key to share your information.")
+    ).toBeTruthy();
+    expect(screen.queryByRole("button", { name: WALLET_BUTTON })).toBeNull();
+
+    fireEvent.change(screen.getByLabelText("Recovery key"), {
+      target: { value: recoveryKey.words.join(" ") },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Unlock" }));
 
     await waitFor(() => {
-      expect(screen.getByText(WALLET_NONDETERMINISTIC_TEXT)).toBeTruthy();
+      expect(profileMocks.getStoredProfileWithCredential).toHaveBeenCalledTimes(
+        1
+      );
     });
-
-    expect(profileMocks.getStoredProfileWithCredential).not.toHaveBeenCalled();
+    expect(profileMocks.getStoredProfileWithCredential).toHaveBeenCalledWith(
+      expect.objectContaining({ type: "recovery_key" })
+    );
+    expect(entered).toEqual(recoveryKey.key);
   });
 
   it("renders server-derived consent display metadata without recomputing it", () => {
@@ -260,7 +242,6 @@ describe("OAuthConsentClient identity hardening", () => {
           isPairwise: true,
           requiresDpop: true,
         }}
-        wallet={null}
       />
     );
 
@@ -290,7 +271,6 @@ describe("OAuthConsentClient identity hardening", () => {
         optionalScopes={[]}
         scopeParam="openid email"
         securityBadgeInput={null}
-        wallet={null}
       />
     );
 
@@ -318,7 +298,6 @@ describe("OAuthConsentClient identity hardening", () => {
         optionalScopes={[]}
         scopeParam="openid email agent:host.register agent:session.register agent:session.revoke"
         securityBadgeInput={null}
-        wallet={null}
       />
     );
 
@@ -359,7 +338,6 @@ describe("OAuthConsentClient identity hardening", () => {
         optionalScopes={["agent:host.register", "agent:session.register"]}
         scopeParam="openid email agent:host.register agent:session.register"
         securityBadgeInput={null}
-        wallet={null}
       />
     );
 
@@ -400,7 +378,6 @@ describe("OAuthConsentClient identity hardening", () => {
         optionalScopes={["agent:session.register"]}
         scopeParam="openid email agent:host.register agent:session.register"
         securityBadgeInput={null}
-        wallet={null}
       />
     );
 
@@ -489,7 +466,6 @@ describe("OAuthConsentClient identity hardening", () => {
         optionalScopes={[]}
         scopeParam="openid identity.name identity.address identity.dob"
         securityBadgeInput={null}
-        wallet={null}
       />
     );
 

@@ -139,11 +139,27 @@ describe("fhe keys/register route", () => {
     expect(fheMocks.registerFheKey).not.toHaveBeenCalled();
   });
 
+  it("requires a saved vault before registering keys", async () => {
+    authenticate();
+    const response = await POST(
+      makeRequest({
+        serverKey: new Uint8Array([9]),
+        publicKey: new Uint8Array([8]),
+      })
+    );
+
+    expect(response.status).toBe(409);
+    expect(fheMocks.registerFheKey).not.toHaveBeenCalled();
+  });
+
   it("registers key and updates metadata for authenticated users", async () => {
     vi.mocked(requireBrowserSession).mockResolvedValue({
       ok: true,
       session: { user: { id: "user-2" } },
     } as never);
+    dbMocks.getEncryptedSecretByUserAndType.mockResolvedValue({
+      metadata: { envelopeFormat: "msgpack" },
+    });
     fheMocks.registerFheKey.mockResolvedValue({ keyId: "new-key" });
 
     const response = await POST(
@@ -161,7 +177,7 @@ describe("fhe keys/register route", () => {
     expect(dbMocks.updateEncryptedSecretMetadata).toHaveBeenCalledWith({
       userId: "user-2",
       secretType: "fhe_keys",
-      metadata: { keyId: "new-key" },
+      metadata: { envelopeFormat: "msgpack", keyId: "new-key" },
     });
   });
 });

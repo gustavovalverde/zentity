@@ -67,11 +67,8 @@ const VAULT_RESET_FRESHNESS_MS = 15 * 60 * 1000;
 const UNLOCKING_FACTORS: Partial<Record<string, RecoveryFactorChange>> = {
   prf: "passkey",
   opaque: "password",
-  wallet: "wallet",
   recovery_key: "recovery_key",
 } satisfies Record<UnlockingKekSource, RecoveryFactorChange>;
-
-const WALLET_CREDENTIAL_PREFIX = "wallet:";
 
 /**
  * Ids that name a factor other than a passkey. A passkey wrapper under one
@@ -82,8 +79,7 @@ function isReservedCredentialId(credentialId: string): boolean {
   return (
     credentialId === OPAQUE_CREDENTIAL_ID ||
     credentialId === RECOVERY_KEY_CREDENTIAL_ID ||
-    credentialId === VAULT_KEY_CREDENTIAL_ID ||
-    credentialId.startsWith(WALLET_CREDENTIAL_PREFIX)
+    credentialId === VAULT_KEY_CREDENTIAL_ID
   );
 }
 
@@ -98,8 +94,6 @@ function assertUnlockingWrapper(input: {
       !isReservedCredentialId(input.credentialId)) ||
     (input.kekSource === "opaque" &&
       input.credentialId === OPAQUE_CREDENTIAL_ID) ||
-    (input.kekSource === "wallet" &&
-      input.credentialId.startsWith(WALLET_CREDENTIAL_PREFIX)) ||
     (input.kekSource === "recovery_key" &&
       input.credentialId === RECOVERY_KEY_CREDENTIAL_ID);
   if (!valid) {
@@ -130,13 +124,28 @@ function assertWrapperForSecretType(input: {
   }
 
   const kekSource = unlockingKekSourceSchema.safeParse(input.kekSource);
-  if (!kekSource.success || kekSource.data === "recovery_key") {
+  if (!kekSource.success) {
     throw new TRPCError({
       code: "BAD_REQUEST",
-      message: "The vault root must be wrapped by a sign-in credential.",
+      message: "The vault root must be wrapped by a credential that opens it.",
     });
   }
   assertUnlockingWrapper({ ...input, kekSource: kekSource.data });
+}
+
+/** Only a recovery key wrapper carries a verifier, and it must. */
+function assertRecoveryKeyVerifier(input: {
+  credentialId: string;
+  verifierHash?: string | undefined;
+}): boolean {
+  const writesRecoveryKey = input.credentialId === RECOVERY_KEY_CREDENTIAL_ID;
+  if (writesRecoveryKey !== Boolean(input.verifierHash)) {
+    throw new TRPCError({
+      code: "BAD_REQUEST",
+      message: "Only a recovery key carries a verifier, and it must.",
+    });
+  }
+  return writesRecoveryKey;
 }
 
 /** A wrapper as the browser sees it: the recovery key verifier stays here. */
@@ -198,6 +207,8 @@ export const secretsRouter = router({
         credentialId: z.string().min(1),
         metadata: metadataSchema,
         kekSource: kekSourceSchema,
+        /** Recovery key root only: SHA-256 of `deriveRecoveryKeyVerifier`'s output. */
+        verifierHash: sha256HexSchema.optional(),
       })
     )
     .mutation(async ({ ctx, input }) => {
@@ -222,6 +233,10 @@ export const secretsRouter = router({
       }
 
       assertWrapperForSecretType(input);
+      const writesRecoveryKey = assertRecoveryKeyVerifier(input);
+      if (writesRecoveryKey) {
+        await requireRecoveryFactorChange(ctx, "recovery_key");
+      }
       const isRoot = input.secretType === VAULT_ROOT_SECRET_TYPE;
       let mayReplaceRoot = false;
       if (isRoot) {
@@ -321,6 +336,7 @@ export const secretsRouter = router({
             wrappedDek: input.wrappedDek,
             prfSalt: input.prfSalt ?? null,
             kekSource: input.kekSource,
+            verifierHash: input.verifierHash?.toLowerCase() ?? null,
           })
           .onConflictDoUpdate({
             target: [secretWrappers.secretId, secretWrappers.credentialId],
@@ -328,6 +344,7 @@ export const secretsRouter = router({
               wrappedDek: input.wrappedDek,
               prfSalt: input.prfSalt ?? null,
               kekSource: input.kekSource,
+              verifierHash: input.verifierHash?.toLowerCase() ?? null,
             },
           })
           .run();
@@ -343,6 +360,12 @@ export const secretsRouter = router({
       if (mayReplaceRoot) {
         await notifyRecoveryFactorChange({
           notice: "vault_root_replaced",
+          userId: ctx.userId,
+        });
+      }
+      if (writesRecoveryKey) {
+        await notifyRecoveryFactorChange({
+          notice: "recovery_key_added",
           userId: ctx.userId,
         });
       }
@@ -382,14 +405,7 @@ export const secretsRouter = router({
     )
     .mutation(async ({ ctx, input }) => {
       assertUnlockingWrapper(input);
-      const writesRecoveryKey =
-        input.credentialId === RECOVERY_KEY_CREDENTIAL_ID;
-      if (writesRecoveryKey !== Boolean(input.verifierHash)) {
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message: "Only a recovery key carries a verifier, and it must.",
-        });
-      }
+      const writesRecoveryKey = assertRecoveryKeyVerifier(input);
       if (writesRecoveryKey) {
         await requireRecoveryFactorChange(ctx, "recovery_key");
       }

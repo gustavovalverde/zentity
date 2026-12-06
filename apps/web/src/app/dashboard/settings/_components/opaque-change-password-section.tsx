@@ -32,7 +32,7 @@ import {
   addVaultCredential,
   unlockVaultKey,
 } from "@/lib/privacy/secrets/vault";
-import { registerCredentialBinding } from "@/lib/privacy/zk/binding-context";
+import { registerVaultBinding } from "@/lib/privacy/zk/binding-context";
 
 async function reconnectPassword(params: {
   userId: string;
@@ -46,17 +46,9 @@ async function reconnectPassword(params: {
   if (!vaultKey) {
     return;
   }
-  await addVaultCredential(vaultKey, {
-    type: "opaque",
-    exportKey: params.exportKey,
-  });
-  await registerCredentialBinding({
-    secretId: vaultKey.secretId,
-    credential: {
-      type: "opaque",
-      context: { userId: params.userId, exportKey: params.exportKey },
-    },
-  });
+  const material = { type: "opaque", exportKey: params.exportKey } as const;
+  await addVaultCredential(vaultKey, material);
+  await registerVaultBinding(vaultKey, material);
 }
 
 interface OpaqueChangePasswordSectionProps {

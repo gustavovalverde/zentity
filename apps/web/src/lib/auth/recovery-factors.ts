@@ -1072,6 +1072,20 @@ async function afterDeletePasskey(ctx: HookCtx) {
 
 const RECOVERY_KEY_VERIFIER_BYTES = 32;
 
+export function matchesRecoveryKeyVerifier(
+  encodedVerifier: string,
+  verifierHash: string
+): boolean {
+  const verifier = Buffer.from(encodedVerifier, "base64url");
+  return (
+    verifier.byteLength === RECOVERY_KEY_VERIFIER_BYTES &&
+    timingSafeEqual(
+      createHash("sha256").update(verifier).digest(),
+      Buffer.from(verifierHash, "hex")
+    )
+  );
+}
+
 /**
  * Proves the recovery key without revealing it: the browser derives a
  * verifier from the key (`deriveRecoveryKeyVerifier`), and the server keeps
@@ -1096,14 +1110,7 @@ const verifyRecoveryKey = createAuthEndpoint(
           "Your account has no recovery key that can confirm a recovery. A recovery key confirms one recovery; create a new one in Settings.",
       });
     }
-    const verifier = Buffer.from(ctx.body.verifier, "base64url");
-    const matches =
-      verifier.byteLength === RECOVERY_KEY_VERIFIER_BYTES &&
-      timingSafeEqual(
-        createHash("sha256").update(verifier).digest(),
-        Buffer.from(stored, "hex")
-      );
-    if (!matches) {
+    if (!matchesRecoveryKeyVerifier(ctx.body.verifier, stored)) {
       throw new APIError("UNAUTHORIZED", {
         code: "INVALID_RECOVERY_KEY",
         message:

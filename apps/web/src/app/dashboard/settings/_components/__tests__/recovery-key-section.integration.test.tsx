@@ -20,6 +20,10 @@ vi.mock("@/lib/privacy/secrets/vault", () => ({
   removeVaultCredential: vi.fn(),
 }));
 
+vi.mock("@/lib/privacy/zk/binding-context", () => ({
+  registerVaultBinding: vi.fn(),
+}));
+
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ refresh: vi.fn() }),
 }));
@@ -35,7 +39,6 @@ function access(confirmsRecovery: boolean): VaultAccess {
     recoveryKey: { confirmsRecovery, createdAt: "2026-11-01T00:00:00.000Z" },
     secretId: "secret-1",
     unlockingCount: 2,
-    wallet: null,
   };
 }
 

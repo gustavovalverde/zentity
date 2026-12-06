@@ -160,6 +160,7 @@ function ensureDatabaseInitialized(dbUrl: string) {
 async function runSql(dbUrl: string, sql: string) {
   const client = createClient({
     url: dbUrl,
+    timeout: 5000,
     ...(process.env.TURSO_AUTH_TOKEN === undefined
       ? {}
       : { authToken: process.env.TURSO_AUTH_TOKEN }),

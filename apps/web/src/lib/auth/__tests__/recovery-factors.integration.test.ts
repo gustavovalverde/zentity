@@ -237,29 +237,20 @@ async function wrapperIds(rootId: string): Promise<string[]> {
   return rows.map((row) => row.credentialId).sort();
 }
 
-/** Lets the password and a wallet open the vault too. */
-async function addPasswordAndWalletWrappers(
+/** Lets the password open the vault too. */
+async function addPasswordWrapper(
   userId: string,
   rootId: string
 ): Promise<void> {
   await db
     .insert(secretWrappers)
-    .values([
-      {
-        secretId: rootId,
-        userId,
-        credentialId: "opaque",
-        wrappedDek: WRAPPED_DEK,
-        kekSource: "opaque",
-      },
-      {
-        secretId: rootId,
-        userId,
-        credentialId: "wallet:1:0xabc",
-        wrappedDek: WRAPPED_DEK,
-        kekSource: "wallet",
-      },
-    ])
+    .values({
+      secretId: rootId,
+      userId,
+      credentialId: "opaque",
+      wrappedDek: WRAPPED_DEK,
+      kekSource: "opaque",
+    })
     .run();
 }
 
@@ -503,12 +494,7 @@ describe("recovery factor changes on a passkey account", () => {
         .where(eq(secretWrappers.secretId, rootId))
         .all();
 
-      for (const credentialId of [
-        "recovery_key",
-        "opaque",
-        "vault",
-        "wallet:1:0x0000000000000000000000000000000000000001",
-      ]) {
+      for (const credentialId of ["recovery_key", "opaque", "vault"]) {
         await expect(
           caller.addWrapper({
             secretId: rootId,
@@ -529,17 +515,13 @@ describe("recovery factor changes on a passkey account", () => {
       expect(mockSendEmail).not.toHaveBeenCalled();
     });
 
-    it("refuses to detach a passkey, the password, or a wallet from the vault", async () => {
+    it("refuses to detach a passkey or the password from the vault", async () => {
       const rootId = await createVault(userId);
-      await addPasswordAndWalletWrappers(userId, rootId);
+      await addPasswordWrapper(userId, rootId);
       const before = await wrapperIds(rootId);
       const caller = secrets(userId, session);
 
-      for (const credentialId of [
-        "passkey-credential",
-        "opaque",
-        "wallet:1:0xabc",
-      ]) {
+      for (const credentialId of ["passkey-credential", "opaque"]) {
         await expect(
           caller.removeCredential({ credentialId })
         ).rejects.toMatchObject({ code: "FORBIDDEN" });
