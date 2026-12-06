@@ -236,7 +236,9 @@ export async function ingestChainValidityEvents(args: {
         txHash: log.transactionHash,
         consent: call.consent,
       });
-      if (result.eventCreated) {
+      if (result.status === "unmatched") {
+        skippedUnknownAttestation += 1;
+      } else if (result.eventCreated) {
         if (result.status === "confirmed") {
           attestationsConfirmed += 1;
         } else {
@@ -357,7 +359,10 @@ async function applyRegistryRevocation(
   try {
     return await db.transaction(async (tx) => {
       const attestation = await getRegistryIssuance(revocation, tx);
-      if (!attestation) {
+      if (
+        !attestation ||
+        (attestation.txHash && !attestation.chainAttestationId)
+      ) {
         return "held";
       }
       const snapshot = await getIdentityValiditySnapshot(

@@ -487,7 +487,8 @@ export class AttestationProvider implements IAttestationProvider {
     const registry = {
       address: this.getContractAddress(),
       abi: identityRegistryAbi,
-      blockNumber: block.number,
+      blockHash: block.hash,
+      requireCanonical: true,
     };
     const read = { ...registry, args: [userAddress as `0x${string}`] as const };
     const [attestationId, proofSetHash, nonce, latestAttestationId] =

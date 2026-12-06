@@ -87,7 +87,7 @@ const WALLET_ADDRESS = "0x0000000000000000000000000000000000000003";
 const REVOCATION_TX =
   "0x00000000000000000000000000000000000000000000000000000000000000aa";
 const REVOCATION_EVENT_ID = `${mockNetwork.chainId}:${mockNetwork.contracts.identityRegistry}:${REVOCATION_TX}:1`;
-const ISSUED_COMMITMENT = `0x${"a".repeat(64)}`;
+const ISSUED_COMMITMENT = `0x${"a".repeat(64)}` as const;
 const ATTESTATION_TX =
   "0x00000000000000000000000000000000000000000000000000000000000000bb";
 
@@ -546,6 +546,64 @@ describe("ingestChainValidityEvents", () => {
         .where(eq(blockchainAttestations.id, issuance.id))
         .get()
     ).resolves.toMatchObject({ status: "submitted" });
+  });
+
+  it("holds a same-commitment replacement and confirms only the saved transaction", async () => {
+    const userId = await createTestUser();
+    const issuance = await seedIssuance(
+      userId,
+      await seedIdentity(userId),
+      ISSUED_COMMITMENT
+    );
+    await seedLink(userId);
+    await db
+      .update(blockchainAttestations)
+      .set({ txHash: ATTESTATION_TX })
+      .where(eq(blockchainAttestations.id, issuance.id))
+      .run();
+    const loadIssuance = () =>
+      db
+        .select()
+        .from(blockchainAttestations)
+        .where(eq(blockchainAttestations.id, issuance.id))
+        .get();
+    const replacement = log(`0x${"c".repeat(64)}`, 1);
+    const revocation = log(REVOCATION_TX, 2);
+    mockReadContract.mockResolvedValueOnce(7n);
+    setAttestationTransaction(ISSUED_COMMITMENT);
+    mockGetLogs
+      .mockResolvedValueOnce([replacement])
+      .mockResolvedValueOnce([revocation]);
+    await expect(
+      ingestChainValidityEvents({ networkId: mockNetwork.id, fromBlock: 10 })
+    ).resolves.toMatchObject({
+      attestationsConfirmed: 0,
+      skippedUnknownAttestation: 1,
+      heldRevocations: 1,
+    });
+    await expect(loadIssuance()).resolves.toMatchObject({
+      status: "submitted",
+      txHash: ATTESTATION_TX,
+      chainAttestationId: null,
+      reconciliationReason: "receipt_unmatched",
+    });
+
+    mockReadContract.mockResolvedValueOnce(6n).mockResolvedValueOnce(7n);
+    mockGetLogs
+      .mockResolvedValueOnce([
+        { ...log(ATTESTATION_TX, 1), blockNumber: 9n },
+        replacement,
+      ])
+      .mockResolvedValueOnce([revocation]);
+    await expect(
+      ingestChainValidityEvents({ networkId: mockNetwork.id, fromBlock: 9 })
+    ).resolves.toMatchObject({ attestationsConfirmed: 1 });
+    await expect(loadIssuance()).resolves.toMatchObject({
+      status: "confirmed",
+      txHash: ATTESTATION_TX,
+      chainAttestationId: "7",
+      reconciliationReason: null,
+    });
   });
 
   it("rejects an unsupported chain before reading any block", async () => {

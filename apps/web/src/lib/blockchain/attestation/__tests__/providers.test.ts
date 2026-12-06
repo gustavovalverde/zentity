@@ -42,6 +42,7 @@ const MINUTE_MS = 60_000;
 const WALLET = "0x0000000000000000000000000000000000000001";
 const REGISTRY = "0x0000000000000000000000000000000000000002";
 const COMMITMENT = `0x${"a".repeat(64)}` as const;
+const BLOCK_HASH = `0x${"b".repeat(64)}` as const;
 
 function setup() {
   const provider = new AttestationProvider({
@@ -86,6 +87,7 @@ describe("AttestationProvider permit deadlines", () => {
   it("pins registry status and nonce to the same block and signs that nonce", async () => {
     const { provider, readContract, signTypedData } = setup();
     getPublicBlock.mockResolvedValue({
+      hash: BLOCK_HASH,
       number: 42n,
       timestamp: BigInt(BLOCK_TIME),
     });
@@ -109,13 +111,14 @@ describe("AttestationProvider permit deadlines", () => {
     expect(
       readPublicContract.mock.calls.map(([call]) => [
         call.functionName,
-        call.blockNumber,
+        call.blockHash,
+        call.requireCanonical,
       ])
     ).toEqual([
-      ["currentAttestationId", 42n],
-      ["proofSetHashes", 42n],
-      ["nonces", 42n],
-      ["latestAttestationId", 42n],
+      ["currentAttestationId", BLOCK_HASH, true],
+      ["proofSetHashes", BLOCK_HASH, true],
+      ["nonces", BLOCK_HASH, true],
+      ["latestAttestationId", BLOCK_HASH, true],
     ]);
 
     await provider.signPermit({
@@ -134,6 +137,37 @@ describe("AttestationProvider permit deadlines", () => {
         message: expect.objectContaining({ nonce: 7n }),
       })
     );
+  });
+
+  it("rejects a historical registry snapshot when the block stops being canonical", async () => {
+    const { provider } = setup();
+    getPublicBlock.mockResolvedValue({
+      hash: BLOCK_HASH,
+      number: 42n,
+      timestamp: BigInt(BLOCK_TIME),
+    });
+    let canonical = true;
+    readPublicContract.mockImplementation(
+      ({ blockHash, functionName, requireCanonical }) => {
+        if (blockHash === BLOCK_HASH && requireCanonical && !canonical) {
+          return Promise.reject(new Error("Block is no longer canonical"));
+        }
+        if (functionName === "currentAttestationId") {
+          canonical = false;
+          return Promise.resolve(0n);
+        }
+        return Promise.resolve(
+          functionName === "proofSetHashes" ? COMMITMENT : 8n
+        );
+      }
+    );
+
+    await expect(provider.getAttestationStatus(WALLET, 42n)).rejects.toThrow(
+      "Block is no longer canonical"
+    );
+    expect(getPublicBlock).toHaveBeenCalledExactlyOnceWith({
+      blockNumber: 42n,
+    });
   });
 
   it.each([

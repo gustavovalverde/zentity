@@ -669,9 +669,8 @@ describe("attestation router", () => {
       getAttestationStatus: vi.fn().mockResolvedValue({
         isAttested: true,
         proofSetHash: PROOF_SET_HASH,
-        txHash: TX_HASH,
         blockNumber: 321,
-        attestationId: 1n,
+        attestationId: 7n,
       }),
     });
     mockCreateProvider.mockReturnValue(provider);
@@ -698,9 +697,47 @@ describe("attestation router", () => {
     });
 
     expect(mockRecordAttestationIssuance).not.toHaveBeenCalled();
+    expect(provider.checkTransaction).toHaveBeenCalledExactlyOnceWith(TX_HASH);
     expect(mockRecordChainAttestationConfirmed).toHaveBeenCalledWith(
-      expect.objectContaining({ commitment: PROOF_SET_HASH, blockNumber: 321 })
+      expect.objectContaining({
+        commitment: PROOF_SET_HASH,
+        blockNumber: 123,
+        chainAttestationId: "7",
+        txHash: TX_HASH,
+      })
     );
+  });
+
+  it("keeps a submitted issuance bound to its transaction when the active ID changes", async () => {
+    const provider = createProviderMock({
+      getAttestationStatus: vi.fn().mockResolvedValue({
+        isAttested: true,
+        proofSetHash: PROOF_SET_HASH,
+        blockNumber: 321,
+        attestationId: 8n,
+      }),
+    });
+    mockCreateProvider.mockReturnValue(provider);
+    mockGetRegistryIssuance.mockResolvedValue({
+      id: "att-1",
+      userId: "test-user",
+      walletAddress: WALLET_A,
+      issuedVerificationId: "v-1",
+      issuedCommitment: PROOF_SET_HASH,
+      status: "submitted",
+      txHash: TX_HASH,
+      chainAttestationId: null,
+    });
+
+    const caller = await createCaller(authedSession);
+    await expect(
+      caller.createPermit({
+        networkId: "confidential_sepolia",
+        walletAddress: WALLET_A,
+      })
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+    expect(provider.checkTransaction).toHaveBeenCalledExactlyOnceWith(TX_HASH);
+    expect(mockRecordChainAttestationConfirmed).not.toHaveBeenCalled();
   });
 
   it("allows a retry after the previous lifetime failure threshold", async () => {

@@ -729,9 +729,10 @@ export async function getOperatorConfirmedReceipt(
 
 export async function holdUnmatchedAttestationReceipt(
   id: string,
-  txHash: string
+  txHash: string,
+  executor: DbExecutor = db
 ): Promise<void> {
-  const changed = await db
+  const changed = await executor
     .update(blockchainAttestations)
     .set({
       reconciliationReason: "receipt_unmatched",
@@ -744,7 +745,7 @@ export async function holdUnmatchedAttestationReceipt(
         eq(blockchainAttestations.txHash, txHash),
         isNull(blockchainAttestations.reconciliationReason),
         notExists(
-          db
+          executor
             .select({
               issuanceId: attestationReconciliationResolutions.issuanceId,
             })
@@ -757,7 +758,7 @@ export async function holdUnmatchedAttestationReceipt(
   if (changed.rowsAffected) {
     logger.warn(
       { issuanceId: id, txHash },
-      "Successful attestation receipt requires reconciliation"
+      "Attestation transaction requires reconciliation"
     );
   }
 }
@@ -861,6 +862,7 @@ export function reconcileRegistryIssuance(
     if (
       !observation ||
       claimed ||
+      (candidate.txHash && !candidate.chainAttestationId) ||
       (await hasConflictingRegistryIssuance(
         { ...candidate, registryAddress: candidate.registryAddress },
         observation,

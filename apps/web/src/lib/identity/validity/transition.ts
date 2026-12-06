@@ -14,6 +14,7 @@ import { getAddress } from "viem";
 import { type DbExecutor, db } from "@/lib/db/connection";
 import {
   confirmLegacyAttestationFromReceipt,
+  holdUnmatchedAttestationReceipt,
   recordReceiptRegistryEvidence,
   upsertAttestationEvidence,
 } from "@/lib/db/queries/attestation";
@@ -197,6 +198,16 @@ export async function recordChainAttestationConfirmed(args: {
       .where(eq(blockchainAttestations.id, args.attestation.id))
       .get();
     if (!issued) {
+      return { status: "unmatched", event: null } as const;
+    }
+    if (
+      issued.txHash &&
+      issued.txHash !== args.txHash &&
+      (args.txHash || !issued.chainAttestationId)
+    ) {
+      if (args.txHash && !issued.chainAttestationId) {
+        await holdUnmatchedAttestationReceipt(issued.id, issued.txHash, tx);
+      }
       return { status: "unmatched", event: null } as const;
     }
     const receipt = args.txHash

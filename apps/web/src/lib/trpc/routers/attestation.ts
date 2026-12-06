@@ -372,13 +372,14 @@ export const attestationRouter = router({
         input.walletAddress
       );
       if (chainStatus.isAttested) {
+        const activeAttestationId = String(chainStatus.attestationId);
         const issuance = await getRegistryIssuance({
           networkId: input.networkId,
           chainId: network.chainId,
           registryAddress: network.contracts.identityRegistry,
           walletAddress: input.walletAddress,
           commitment: chainStatus.proofSetHash,
-          chainAttestationId: String(chainStatus.attestationId),
+          chainAttestationId: activeAttestationId,
         });
         if (
           issuance?.userId !== ctx.userId ||
@@ -390,11 +391,32 @@ export const attestationRouter = router({
               "This wallet's on-chain attestation does not match your current verification.",
           });
         }
+        const txHash = issuance.txHash ?? undefined;
+        const receipt =
+          txHash && !issuance.chainAttestationId
+            ? await provider.checkTransaction(txHash)
+            : null;
+        const chainAttestationId = receipt
+          ? receipt.attestationId?.toString()
+          : activeAttestationId;
+        if (
+          receipt?.confirmed === false ||
+          chainAttestationId !== activeAttestationId
+        ) {
+          throw new TRPCError({
+            code: "CONFLICT",
+            message:
+              "The saved transaction does not match the wallet's active attestation.",
+          });
+        }
         const confirmed = await recordChainAttestationConfirmed({
           attestation: issuance,
           commitment: chainStatus.proofSetHash,
-          chainAttestationId: String(chainStatus.attestationId),
-          blockNumber: chainStatus.blockNumber,
+          chainAttestationId,
+          blockNumber: receipt
+            ? (receipt.blockNumber ?? null)
+            : chainStatus.blockNumber,
+          ...(receipt && { txHash }),
         });
         if (confirmed.status !== "confirmed") {
           throw new TRPCError({
@@ -402,7 +424,6 @@ export const attestationRouter = router({
             message: "This wallet's attestation cannot be confirmed.",
           });
         }
-        const txHash = issuance.txHash ?? undefined;
         return {
           status: "confirmed" as const,
           alreadyAttested: true,
