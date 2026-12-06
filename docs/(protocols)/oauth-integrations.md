@@ -680,7 +680,7 @@ An agent gets a merchant-mode token from the CIBA access token of an `x402_purch
 - `aud` is the origin of the approved `resource_url`.
 - `sub` is the pairwise value of the user for the sector `T(c, M)`: the agent client's sector, a space, and the merchant origin. It is stable for one client and merchant, differs across merchants and across clients, and never equals a subject any client receives, including a client registered at the merchant's host. It is pairwise even for a client with a public subject type, because the merchant is not that client. `act` appears only when a verified Agent-Assertion bound the request, with the agent session's pairwise value in the same sector.
 - `poh` states only that the user's identity meets the merchant's minimum. The token carries no `client_id`, `azp`, `ba_sub`, item, `resource_description`, identity flags, humanity axis, or PII.
-- `exp` is the earliest of 300 seconds, the requirement's `maxTimeoutSeconds`, and the CIBA token's expiry.
+- `exp` is the earliest of 300 seconds after minting, the requirement's `maxTimeoutSeconds` after minting, the CIBA token's expiry, and the identity evidence deadline.
 - One approval mints one token. The mint sets `ciba_approval.poh_minted_at` only while it is null, so a second or concurrent mint gets `401 invalid_token`. The mint checks the user's identity strength again first; a user below the minimum also gets `401 invalid_token`, and the approval stays unspent.
 
 The agent presents the token to the merchant as `Authorization: DPoP <poh>` with a DPoP proof by the same key, never inside the x402 payment payload. The merchant's checks are in [Web3 Architecture](<../(architecture)/web3-architecture.md>).
@@ -725,7 +725,7 @@ A client-mode token is for the client that holds it. A client checks `aud` again
 - The caller presents a DPoP-bound access token with the `poh` scope and a DPoP proof with a server nonce. The PoH token carries the same key in `cnf.jkt`.
 - The response is `{ "token", "token_type": "DPoP", "expires_in" }` with `Cache-Control: no-store` and the next `DPoP-Nonce`.
 - A token without `poh` gets `403 insufficient_scope`. A bad, inactive, or used token, or an approval that is no longer usable, gets `401 invalid_token`.
-- Client mode returns `403 not_verified` only when **both** axes are empty (`identity.verified=false && humanity.proven=false`). Client-mode tokens live 300 seconds and are not single use at Zentity.
+- Client mode returns `403 not_verified` when current identity verification and active humanity evidence are both absent. A user with active humanity evidence and expired identity evidence receives `identity.verified=false` and `identity.strength="none"`. Client-mode tokens live up to 300 seconds. Tokens that assert identity strength expire by the evidence deadline. The issuer permits repeated presentation of client-mode tokens within their lifetime.
 
 ## Humanity credentials
 

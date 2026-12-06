@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const identity = vi.hoisted(() => ({
   strength: "documentary_full",
   validity: "verified",
+  verificationExpiresAt: null as string | null,
 }));
 vi.mock("@/lib/identity/verification/read-model", async (importOriginal) => {
   const mod =
@@ -26,7 +27,11 @@ vi.mock("@/lib/identity/verification/read-model", async (importOriginal) => {
       const model = await mod.getVerificationReadModel(userId);
       return {
         ...model,
-        bundle: { ...model.bundle, validityStatus: identity.validity },
+        bundle: {
+          ...model.bundle,
+          validityStatus: identity.validity,
+          verificationExpiresAt: identity.verificationExpiresAt,
+        },
         compliance: {
           ...model.compliance,
           identity: {
@@ -48,6 +53,7 @@ import {
 } from "@/lib/auth/oidc/pairwise";
 import { TOKEN_EXCHANGE_GRANT_TYPE } from "@/lib/auth/oidc/token-exchange";
 import { db } from "@/lib/db/connection";
+import { attachHumanityCredential } from "@/lib/db/queries/humanity";
 import { agentHosts, agentSessions } from "@/lib/db/schema/agent";
 import { cibaApprovals, cibaRequests } from "@/lib/db/schema/ciba";
 import { oauthClients } from "@/lib/db/schema/oauth-provider";
@@ -203,6 +209,9 @@ describe("Proof-of-Human mint", () => {
   beforeEach(async () => {
     await resetDatabase();
     userId = await createTestUser();
+    identity.verificationExpiresAt = new Date(
+      Date.now() + 3_600_000
+    ).toISOString();
     authenticator = await new TestAuthenticator().register(userId);
     await insertCibaClient(AGENT_CLIENT);
   });
@@ -210,6 +219,7 @@ describe("Proof-of-Human mint", () => {
   afterEach(() => {
     identity.strength = "documentary_full";
     identity.validity = "verified";
+    vi.useRealTimers();
   });
 
   /**
@@ -515,18 +525,43 @@ describe("Proof-of-Human mint", () => {
     );
   });
 
-  it("refuses the mint when the identity's validity lapses after approval", async () => {
+  it("refuses merchant minting when identity lapses despite active humanity", async () => {
+    await attachHumanityCredential({
+      userId,
+      provider: "world_id_orb",
+      providerSubjectKind: "nullifier",
+      providerSubjectHash: "test-humanity-subject",
+    });
     const approval = await approveX402({});
+    const currentDeadline = identity.verificationExpiresAt;
     identity.validity = "stale";
+    identity.verificationExpiresAt = "2000-01-01T00:00:00.000Z";
 
     const refused = await mint(approval.keyPair, approval.accessToken);
 
     expect(refused.status).toBe(401);
     expect(refused.json.error).toBe("invalid_token");
     identity.validity = "verified";
+    identity.verificationExpiresAt = currentDeadline;
     expect((await mint(approval.keyPair, approval.accessToken)).status).toBe(
       200
     );
+  });
+
+  it("caps the merchant token at the evidence deadline", async () => {
+    const approval = await approveX402({});
+    const now = Math.floor(Date.now() / 1000);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(now * 1000);
+    identity.verificationExpiresAt = new Date(
+      now * 1000 + 12_875
+    ).toISOString();
+
+    const response = await mint(approval.keyPair, approval.accessToken);
+
+    expect(response.status).toBe(200);
+    expect(response.json.expires_in).toBe(12);
+    expect(decodeJwt(response.json.token as string).exp).toBe(now + 12);
   });
 
   it("refuses the mint under another key", async () => {

@@ -36,8 +36,8 @@ import { pairwiseValue, tokenSector } from "./pairwise";
  * - Client mode: any other `poh` token. The PoH token is for the client
  *   itself and carries the user's identity and humanity axes.
  *
- * Both are DPoP-bound to the presenting token's key, so a merchant needs the
- * agent's per-purchase key to use one.
+ * Tokens that assert identity evidence expire by the current verification's
+ * deadline. Both modes are DPoP-bound to the presenting token's key.
  */
 
 const POH_TOKEN_TYPE = "poh+jwt";
@@ -53,6 +53,10 @@ export type ProofOfHumanMintResult =
 
 function issuer(): string {
   return env.NEXT_PUBLIC_APP_URL.replace(TRAILING_SLASHES, "");
+}
+
+function evidenceExpirySeconds(expiresAt: string | null): number {
+  return Math.floor(Date.parse(expiresAt ?? "") / 1000);
 }
 
 function detailType(entry: unknown): unknown {
@@ -86,22 +90,26 @@ async function mintForMerchant(
   principal: ProtectedResourcePrincipal,
   entry: X402PurchaseAuthorization
 ): Promise<ProofOfHumanMintResult> {
+  if (!principal.referenceId) {
+    return { ok: false, error: "invalid_token" };
+  }
+
+  // Read-only checks first, so a refused mint leaves the approval unspent.
+  const model = await getVerificationReadModel(principal.userId);
   const now = Math.floor(Date.now() / 1000);
   const exp = Math.min(
     now + MAX_LIFETIME_SECONDS,
     now + entry.payment_requirements.maxTimeoutSeconds,
-    principal.exp
+    principal.exp,
+    evidenceExpirySeconds(model.bundle.verificationExpiresAt)
   );
-  if (!principal.referenceId || exp <= now) {
-    return { ok: false, error: "invalid_token" };
-  }
-
-  // Read-only check first, so a refused mint leaves the approval unspent.
-  const model = await getVerificationReadModel(principal.userId);
   if (
-    !meetsIdentityStrength(
-      currentIdentityStrength(model),
-      entry.min_identity_strength
+    !(
+      exp > now &&
+      meetsIdentityStrength(
+        currentIdentityStrength(model),
+        entry.min_identity_strength
+      )
     )
   ) {
     return { ok: false, error: "invalid_token" };
@@ -163,28 +171,35 @@ async function mintForMerchant(
 async function mintForClient(
   principal: ProtectedResourcePrincipal
 ): Promise<ProofOfHumanMintResult> {
-  const { compliance } = await getVerificationReadModel(principal.userId);
-  // A user with humanity alone still gets a token; a client that needs a
-  // verified identity reads `identity.verified`.
-  if (!(compliance.identity.verified || compliance.humanity.proven)) {
+  const model = await getVerificationReadModel(principal.userId);
+  const { compliance } = model;
+  const now = Math.floor(Date.now() / 1000);
+  const evidenceExpiry = evidenceExpirySeconds(
+    model.bundle.verificationExpiresAt
+  );
+  const strength =
+    evidenceExpiry > now ? currentIdentityStrength(model) : "none";
+  const verified = strength !== "none" && compliance.identity.verified;
+  if (!(verified || compliance.humanity.proven)) {
     return { ok: false, error: "not_verified" };
   }
-
-  const now = Math.floor(Date.now() / 1000);
+  const maxExpiry = now + MAX_LIFETIME_SECONDS;
+  const exp =
+    strength === "none" ? maxExpiry : Math.min(maxExpiry, evidenceExpiry);
   const token = await signJwt(
     {
       iss: issuer(),
       sub: principal.sub,
       aud: principal.clientId,
       iat: now,
-      exp: now + MAX_LIFETIME_SECONDS,
+      exp,
       jti: crypto.randomBytes(16).toString("base64url"),
       scope: "poh",
       cnf: { jkt: principal.dpopJkt },
       poh: {
         identity: {
-          verified: compliance.identity.verified,
-          strength: compliance.identity.strength,
+          verified,
+          strength,
         },
         humanity: { proven: compliance.humanity.proven },
         policy: { version: compliance.policy.version },
@@ -192,7 +207,7 @@ async function mintForClient(
     },
     { typ: POH_TOKEN_TYPE }
   );
-  return { ok: true, token, expiresIn: MAX_LIFETIME_SECONDS };
+  return { ok: true, token, expiresIn: exp - now };
 }
 
 /** Mints the Proof-of-Human token the presenting access token allows. */
