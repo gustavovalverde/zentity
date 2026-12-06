@@ -11,8 +11,10 @@ const CRS_DIR = env.BB_CRS_PATH;
 // CDN filenames → local pre-warmed filenames
 const FILE_MAP: Record<string, string> = {
   "g1.dat": "bn254_g1.dat",
+  "g1_compressed.dat": "bn254_g1_compressed.dat",
   "g2.dat": "bn254_g2.dat",
   "grumpkin_g1.dat": "grumpkin_g1.flat.dat",
+  "grumpkin_g1_v2.dat": "grumpkin_g1_v2.flat.dat",
 };
 
 const RANGE_PATTERN = /bytes=(\d+)-(\d*)/;
@@ -31,9 +33,8 @@ export async function GET(
   { params }: { params: Promise<{ path: string[] }> }
 ) {
   const { path } = await params;
-  const requested = path.join("/");
-
-  const localFile = resolveLocalFile(requested);
+  const requested = path.length === 1 ? path[0] : undefined;
+  const localFile = requested ? resolveLocalFile(requested) : null;
   if (!localFile) {
     return NextResponse.json({ error: "Not found" }, { status: 404 });
   }
