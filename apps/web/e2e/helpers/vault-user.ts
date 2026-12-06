@@ -106,15 +106,28 @@ export async function storeVaultSecret(
   const blobHash = createHash("sha256")
     .update(envelope.encryptedBlob)
     .digest("hex");
+  const write = {
+    ...wrapper,
+    secretId: params.secretId,
+    secretType: params.secretType,
+    bundleFingerprint: params.bundleFingerprint,
+    vaultSigningPublicKey:
+      params.secretType === "fhe_keys"
+        ? await vaultSigningPublicKey(seed)
+        : undefined,
+    credentialBindingCommitment:
+      params.secretType === "fhe_keys"
+        ? await vaultBindingCommitment(dek, params.userId)
+        : undefined,
+    vaultRootId: params.vaultRootId,
+    blobRef: createHash("sha256").update(params.secretId).digest("hex"),
+    blobHash,
+    blobSize: envelope.encryptedBlob.byteLength,
+    metadata: { envelopeFormat: envelope.envelopeFormat },
+  };
   const proof = await signWrapperChange(
     seed,
-    {
-      secretId: params.secretId,
-      rootId,
-      secretType: params.secretType,
-      blobHash,
-      ...wrapper,
-    },
+    { ...write, rootId, userId: params.userId },
     {
       expectedVersion: 0,
       credentialVersion: params.credentialVersion ?? rootId,
@@ -135,30 +148,7 @@ export async function storeVaultSecret(
 
   await expectOk(
     await api.post("/api/trpc/secrets.storeSecret", {
-      data: {
-        secretId: params.secretId,
-        secretType: params.secretType,
-        bundleFingerprint: params.bundleFingerprint,
-        vaultSigningPublicKey:
-          params.secretType === "fhe_keys"
-            ? await vaultSigningPublicKey(seed)
-            : undefined,
-        proof,
-        credentialBindingCommitment:
-          params.secretType === "fhe_keys"
-            ? await vaultBindingCommitment(dek, params.userId)
-            : undefined,
-        vaultRootId: params.vaultRootId,
-        blobRef: createHash("sha256").update(params.secretId).digest("hex"),
-        blobHash,
-        blobSize: envelope.encryptedBlob.byteLength,
-        wrappedDek: wrapper.wrappedDek,
-        credentialId: wrapper.credentialId,
-        kekSource: wrapper.kekSource,
-        metadata: {
-          envelopeFormat: envelope.envelopeFormat,
-        },
-      },
+      data: { ...write, proof },
     }),
     `${params.secretType} store`
   );

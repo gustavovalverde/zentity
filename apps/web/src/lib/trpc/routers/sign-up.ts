@@ -24,7 +24,7 @@ import { logError } from "@/lib/logging/error-logger";
 import { hashIdentifier } from "@/lib/observability/telemetry";
 
 import {
-  protectedProcedure,
+  browserSessionProcedure,
   requireRecoveryFactorChange,
   router,
 } from "../server";
@@ -60,7 +60,7 @@ async function sendSignUpVerificationEmail(userId: string): Promise<void> {
 }
 
 export const signUpRouter = router({
-  completeAccountCreation: protectedProcedure
+  completeAccountCreation: browserSessionProcedure
     .input(
       z
         .object({

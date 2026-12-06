@@ -21,8 +21,21 @@ export const wrapperProofSchema = z.object({
 export type WrapperProof = z.infer<typeof wrapperProofSchema>;
 type WrapperState = Omit<WrapperProof, "signature">;
 
-export interface WrapperChange {
-  blobHash?: string | undefined;
+interface SecretColumns {
+  blobHash: string;
+  blobRef: string;
+  blobSize: number;
+  secretType: string;
+}
+
+interface SecretDetails {
+  bundleFingerprint?: string | undefined;
+  credentialBindingCommitment?: string | undefined;
+  metadata?: Record<string, unknown> | null | undefined;
+  vaultSigningPublicKey?: string | undefined;
+}
+
+export interface WrapperChange extends Partial<SecretColumns>, SecretDetails {
   credentialId: string;
   deleteCredential?: boolean | undefined;
   kekSource?: string | undefined;
@@ -30,9 +43,54 @@ export interface WrapperChange {
   replacementCredentialVersion?: string | undefined;
   rootId?: string | undefined;
   secretId: string;
-  secretType?: string | undefined;
+  userId: string;
   verifierHash?: string | null | undefined;
   wrappedDek?: string | undefined;
+}
+
+export function secretWriteColumns<T extends Partial<SecretColumns>>(
+  change: T & SecretDetails & Pick<WrapperChange, "secretId" | "userId">
+) {
+  return {
+    id: change.secretId,
+    userId: change.userId,
+    secretType: change.secretType as T["secretType"],
+    blobRef: change.blobRef as T["blobRef"],
+    blobHash: change.blobHash?.toLowerCase() as T["blobHash"],
+    blobSize: change.blobSize as T["blobSize"],
+    bindingCommitment: change.credentialBindingCommitment ?? null,
+    vaultSigningPublicKey: change.vaultSigningPublicKey ?? null,
+    fheBundleFingerprint: change.bundleFingerprint?.toLowerCase() ?? null,
+    metadata: change.metadata ?? null,
+  };
+}
+
+export function wrapperWriteColumns<T extends WrapperChange>(
+  change: T,
+  state: WrapperState
+) {
+  return {
+    secretId: change.secretId,
+    userId: change.userId,
+    credentialId: change.credentialId,
+    credentialVersion:
+      change.replacementCredentialVersion ?? state.credentialVersion,
+    kekSource:
+      change.kekSource ?? (change.wrappedDek === undefined ? null : "prf"),
+    prfSalt: change.prfSalt ?? null,
+    verifierHash: change.verifierHash?.toLowerCase() ?? null,
+    wrappedDek: change.wrappedDek as T["wrappedDek"],
+  };
+}
+
+function canonicalJson(value: unknown): string {
+  return JSON.stringify(value, (_field, item: unknown) =>
+    item && typeof item === "object" && !Array.isArray(item)
+      ? Object.fromEntries(
+          Object.entries(item).sort(([a], [b]) => (a < b ? -1 : Number(a > b)))
+        )
+      : item
+  );
 }
 
 export async function deriveVaultSigningSeed(dek: Uint8Array, rootId: string) {
@@ -68,23 +126,19 @@ export async function vaultSigningPublicKey(seed: string) {
 async function wrapperMessage(change: WrapperChange, state: WrapperState) {
   const digest = await sha256Hex(
     encodeAad([
-      change.secretId,
-      change.secretType ?? "",
-      change.blobHash ?? "",
-      change.wrappedDek ?? "",
-      change.prfSalt ?? "",
-      change.verifierHash ?? "",
-      change.kekSource ?? "",
-      change.replacementCredentialVersion ?? "",
-      change.deleteCredential ? "delete" : "",
+      canonicalJson(secretWriteColumns(change)),
+      canonicalJson(wrapperWriteColumns(change, state)),
     ])
   );
   return toArrayBuffer(
     encodeAad([
+      "zentity:vault:write:v2",
+      change.userId,
       change.rootId ?? change.secretId,
       String(state.expectedVersion),
       change.credentialId,
       state.credentialVersion,
+      change.deleteCredential ? "delete" : "",
       digest,
     ])
   );

@@ -1,7 +1,7 @@
 import { and, eq } from "drizzle-orm";
 import { NextResponse } from "next/server";
 
-import { db } from "@/lib/db/connection";
+import { type DbExecutor, db } from "@/lib/db/connection";
 import {
   type CibaApproval,
   cibaApprovals,
@@ -161,9 +161,10 @@ export async function denyPendingCibaRequest(
 }
 
 export async function denyPendingCibaRequestsForUser(
-  userId: string
+  userId: string,
+  executor: DbExecutor = db
 ): Promise<void> {
-  await db
+  await executor
     .update(cibaRequests)
     .set({ status: "denied" })
     .where(

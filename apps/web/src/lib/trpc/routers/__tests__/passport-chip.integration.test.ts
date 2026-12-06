@@ -150,22 +150,29 @@ async function createFixture() {
           })
           .run();
         const seed = "ab".repeat(32);
-        await secrets.storeSecret({
+        const write = {
           ...input,
           vaultSigningPublicKey: await vaultSigningPublicKey(seed),
-          proof: await signWrapperChange(seed, input, {
-            expectedVersion: 0,
-            credentialVersion: createHash("sha256")
-              .update(registrationRecord)
-              .digest("hex"),
-          }),
+        };
+        await secrets.storeSecret({
+          ...write,
+          proof: await signWrapperChange(
+            seed,
+            { ...write, userId },
+            {
+              expectedVersion: 0,
+              credentialVersion: createHash("sha256")
+                .update(registrationRecord)
+                .digest("hex"),
+            }
+          ),
         });
       } else {
         await secrets.storeSecret({
           ...input,
           proof: await signWrapperChange(
             "ab".repeat(32),
-            { ...input, rootId: binding.vaultRootId },
+            { ...input, userId, rootId: binding.vaultRootId },
             {
               expectedVersion: 0,
               credentialVersion: binding.vaultRootId,

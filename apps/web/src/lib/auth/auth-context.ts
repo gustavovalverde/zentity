@@ -199,10 +199,11 @@ export function createSessionAuthenticationContext(
 }
 
 export function replaceSessionAuthenticationContext(
-  input: CreateSessionAuthenticationContextInput
+  input: CreateSessionAuthenticationContextInput,
+  executor?: DbExecutor
 ): Promise<AuthenticationState> {
   const loginMethod = assertSessionLoginMethod(input.loginMethod);
-  return db.transaction(async (tx) => {
+  const replace = async (tx: DbExecutor) => {
     const session = await tx
       .select({
         id: sessions.id,
@@ -253,7 +254,8 @@ export function replaceSessionAuthenticationContext(
       .run();
 
     return toAuthenticationState(row);
-  });
+  };
+  return executor ? replace(executor) : db.transaction(replace);
 }
 
 async function getAuthenticationStateById(

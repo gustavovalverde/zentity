@@ -20,7 +20,7 @@ import {
   runSecretBlobTransaction,
 } from "@/lib/privacy/secrets/uploads.server";
 
-import { db } from "../connection";
+import { type DbExecutor, db } from "../connection";
 import {
   accounts,
   sessions,
@@ -28,7 +28,9 @@ import {
   verifications,
   walletAddresses,
 } from "../schema/auth";
+import { oidc4vciIssuedCredentials } from "../schema/oidc-credentials";
 import { invitations } from "../schema/organization";
+import { denyPendingCibaRequestsForUser } from "./ciba";
 import { deleteIdentityData } from "./identity";
 
 /**
@@ -170,6 +172,41 @@ export const userHasPassword = cache(async function userHasPassword(
   return Boolean(row.password && row.password.length > 0);
 });
 
+type SessionRevocation =
+  | { userId: string; exceptSessionId?: string | null }
+  | { tokens: string[] };
+
+export function revokeSessions(
+  scope: SessionRevocation,
+  executor?: DbExecutor
+): Promise<number> {
+  const revoke = async (tx: DbExecutor) => {
+    const revoked = await tx
+      .delete(sessions)
+      .where(
+        "userId" in scope
+          ? and(
+              eq(sessions.userId, scope.userId),
+              scope.exceptSessionId
+                ? ne(sessions.id, scope.exceptSessionId)
+                : undefined
+            )
+          : inArray(sessions.token, scope.tokens)
+      )
+      .returning({ userId: sessions.userId })
+      .all();
+    const users =
+      "userId" in scope
+        ? [scope.userId]
+        : new Set(revoked.map(({ userId }) => userId));
+    for (const userId of users) {
+      await denyPendingCibaRequestsForUser(userId, tx);
+    }
+    return revoked.length;
+  };
+  return executor ? revoke(executor) : runSecretBlobTransaction(revoke);
+}
+
 async function deleteUsersWithVaults(where: SQL | undefined): Promise<number> {
   if (!where) {
     throw new Error("User deletion requires a filter.");
@@ -186,6 +223,10 @@ async function deleteUsersWithVaults(where: SQL | undefined): Promise<number> {
         .select({ id: sessions.id })
         .from(sessions)
         .where(eq(sessions.userId, owner.id));
+      const linkedAddresses = tx
+        .select({ address: sql`lower(${walletAddresses.address})` })
+        .from(walletAddresses)
+        .where(eq(walletAddresses.userId, owner.id));
       const payload = sql`case when json_valid(${verifications.value}) then ${verifications.value} else '{}' end`;
       await tx
         .delete(verifications)
@@ -194,6 +235,13 @@ async function deleteUsersWithVaults(where: SQL | undefined): Promise<number> {
             eq(verifications.value, owner.id),
             eq(verifications.identifier, owner.email),
             sql`json_extract(${payload}, '$.userId') = ${owner.id}`,
+            and(
+              sql`substr(${verifications.identifier}, 1, 5) = 'siwe:'`,
+              inArray(
+                sql`lower(json_extract(${payload}, '$.address'))`,
+                linkedAddresses
+              )
+            ),
             sql`json_extract(${payload}, '$.userData.id') = ${owner.id}`,
             sql`json_extract(${payload}, '$.user.id') = ${owner.id}`,
             sql`lower(json_extract(${payload}, '$.email')) = lower(${owner.email})`,
@@ -217,6 +265,15 @@ async function deleteUsersWithVaults(where: SQL | undefined): Promise<number> {
       await tx
         .delete(invitations)
         .where(eq(invitations.email, owner.email))
+        .run();
+      await tx
+        .update(oidc4vciIssuedCredentials)
+        .set({
+          userId: null,
+          status: 1,
+          revokedAt: sql`coalesce(${oidc4vciIssuedCredentials.revokedAt}, ${Date.now()})`,
+        })
+        .where(eq(oidc4vciIssuedCredentials.userId, owner.id))
         .run();
       await deletePairwiseSubjectsForUser(owner.id, tx);
       blobIds.push(...(await deleteIdentityData(owner.id, tx)));

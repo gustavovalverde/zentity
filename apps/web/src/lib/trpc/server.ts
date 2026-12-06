@@ -516,9 +516,24 @@ export const protectedProcedure = trpc.procedure
   .use(withLogging)
   .use(enforceAuth);
 
+export const browserSessionProcedure = protectedProcedure.use(
+  ({ ctx, next }) => {
+    if (ctx.authenticatedWith !== "session_cookie") {
+      throw reverificationRequired();
+    }
+    return next({ ctx: { authenticatedWith: ctx.authenticatedWith } });
+  }
+);
+
 /** Authenticated procedure limited per user by a shared sliding-window limiter. */
-export function rateLimitedProcedure(limiter: RateLimiter) {
-  return protectedProcedure.use(({ ctx, next }) => {
+export function rateLimitedProcedure(
+  limiter: RateLimiter,
+  options?: { browserSession: boolean }
+) {
+  const procedure = options?.browserSession
+    ? browserSessionProcedure
+    : protectedProcedure;
+  return procedure.use(({ ctx, next }) => {
     if (limiter.check(ctx.userId).limited) {
       throw new TRPCError({ code: "TOO_MANY_REQUESTS" });
     }
@@ -625,10 +640,14 @@ export async function requireRecoveryFactorChange(
   change: RecoveryFactorChange,
   executor?: DbExecutor
 ): Promise<void> {
+  const sessionId = browserSessionId(ctx);
+  if (!sessionId) {
+    throw reverificationRequired();
+  }
   const decision = await checkRecoveryFactorChange(
     {
       change,
-      sessionId: browserSessionId(ctx),
+      sessionId,
       userId: ctx.userId,
     },
     executor

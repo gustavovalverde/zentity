@@ -83,6 +83,7 @@ function padToLength(input: string, targetLength: number): string {
 export function encryptServerLoginState(params: {
   serverLoginState: string;
   userId: string | null;
+  credentialVersion: string | null;
   secret: string;
 }): Promise<string> {
   return symmetricEncrypt({
@@ -91,6 +92,7 @@ export function encryptServerLoginState(params: {
       JSON.stringify({
         serverLoginState: params.serverLoginState,
         userId: params.userId,
+        credentialVersion: params.credentialVersion,
         issuedAt: Date.now(),
       }),
       LOGIN_STATE_PAD_LENGTH
@@ -101,7 +103,11 @@ export function encryptServerLoginState(params: {
 export async function decryptServerLoginState(params: {
   encryptedState: string;
   secret: string;
-}): Promise<{ serverLoginState: string; userId: string | null }> {
+}): Promise<{
+  serverLoginState: string;
+  userId: string | null;
+  credentialVersion: string | null;
+}> {
   const decrypted = await symmetricDecrypt({
     key: params.secret,
     data: params.encryptedState,
@@ -109,6 +115,7 @@ export async function decryptServerLoginState(params: {
   const data = JSON.parse(decrypted) as {
     serverLoginState?: string;
     userId?: string | null;
+    credentialVersion?: string | null;
     issuedAt?: number;
   };
 
@@ -126,6 +133,7 @@ export async function decryptServerLoginState(params: {
   return {
     serverLoginState: data.serverLoginState,
     userId: data.userId ?? null,
+    credentialVersion: data.credentialVersion ?? null,
   };
 }
 

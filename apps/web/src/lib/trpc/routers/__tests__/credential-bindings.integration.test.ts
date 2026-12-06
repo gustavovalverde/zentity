@@ -57,10 +57,15 @@ async function rootProof<T extends WrapperChange>(
   expectedVersion = 0
 ) {
   const seed = await deriveVaultSigningSeed(ORIGINAL_KEY, input.secretId);
-  return {
+  const write = {
     ...input,
-    vaultSigningPublicKey: await vaultSigningPublicKey(seed),
-    proof: await signWrapperChange(seed, input, {
+    vaultSigningPublicKey: input.secretType
+      ? await vaultSigningPublicKey(seed)
+      : undefined,
+  };
+  return {
+    ...write,
+    proof: await signWrapperChange(seed, write, {
       expectedVersion,
       credentialVersion: RECOVERY_KEY,
     }),
@@ -160,12 +165,13 @@ async function enrollWithRecoveryKey(
   }
   await secretsRouter.createCaller(context(userId, sessionId)).storeSecret(
     await rootProof({
+      userId,
       secretId,
-      secretType: "fhe_keys",
+      secretType: "fhe_keys" as const,
       ...upload,
       wrappedDek: WRAPPED_DEK,
       credentialId: RECOVERY_KEY,
-      kekSource: "recovery_key",
+      kekSource: "recovery_key" as const,
       verifierHash: await sha256Hex(verifier),
       credentialBindingCommitment: commitment,
       bundleFingerprint: "a".repeat(64),
@@ -200,6 +206,7 @@ describe("vault root identity binding", () => {
       throw new Error("Vault upload failed.");
     }
     const input = await rootProof({
+      userId,
       ...upload,
       secretId,
       secretType: "fhe_keys" as const,
@@ -271,7 +278,7 @@ describe("vault root identity binding", () => {
       caller.addWrapper({
         secretId,
         credentialId: RECOVERY_KEY,
-        kekSource: "recovery_key",
+        kekSource: "recovery_key" as const,
         wrappedDek: WRAPPED_DEK,
         verifierHash: "e".repeat(64),
       })
@@ -282,6 +289,7 @@ describe("vault root identity binding", () => {
     const secretId = await enrollWithRecoveryKey(userId, sessionId, commitment);
     const caller = secretsRouter.createCaller(context(userId, sessionId));
     const earlier = {
+      userId,
       secretId,
       credentialId: RECOVERY_KEY,
       kekSource: "recovery_key" as const,
@@ -302,10 +310,11 @@ describe("vault root identity binding", () => {
     const caller = secretsRouter.createCaller(context(userId, sessionId));
     await caller.addWrapper(
       await rootProof({
+        userId,
         secretId,
         credentialId: RECOVERY_KEY,
         wrappedDek: WRAPPED_DEK,
-        kekSource: "recovery_key",
+        kekSource: "recovery_key" as const,
         verifierHash: await sha256Hex(verifier),
       })
     );
@@ -328,7 +337,7 @@ describe("vault root identity binding", () => {
       secretsRouter
         .createCaller(context(userId, otherSession))
         .getSecretBundle({
-          secretType: "fhe_keys",
+          secretType: "fhe_keys" as const,
         })
     ).resolves.toMatchObject({
       secret: { id: secretId },
@@ -341,7 +350,7 @@ describe("vault root identity binding", () => {
     const secretId = await enrollWithRecoveryKey(userId, sessionId, commitment);
     const secrets = secretsRouter.createCaller(context(userId, sessionId));
     const { secret } = await secrets.getSecretBundle({
-      secretType: "fhe_keys",
+      secretType: "fhe_keys" as const,
     });
     const keyId = secret?.fheRegistrationId;
     if (!keyId) {
@@ -406,7 +415,7 @@ describe("vault root identity binding", () => {
     });
 
     const { secret } = await secrets.getSecretBundle({
-      secretType: "fhe_keys",
+      secretType: "fhe_keys" as const,
     });
     const registrationId = secret?.fheRegistrationId;
     if (!registrationId) {

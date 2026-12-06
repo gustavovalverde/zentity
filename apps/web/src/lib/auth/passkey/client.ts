@@ -163,9 +163,13 @@ export async function registerPasskeyWithPrf(params: {
       };
     }
     const { clientExtensionResults, ...response } = assertion;
-    const prfOutput = extractPrfOutputFromClientResults({
-      clientExtensionResults,
-    });
+    const prfOutput =
+      extractPrfOutputFromClientResults({ clientExtensionResults }) ??
+      (await evaluatePrf({
+        credentialIdToSalt: { [assertion.id]: params.prfSalt },
+      })
+        .then(({ prfOutputs }) => prfOutputs.get(assertion.id))
+        .catch(() => undefined));
     if (!prfOutput) {
       return {
         ok: false,

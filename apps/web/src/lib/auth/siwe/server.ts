@@ -40,8 +40,10 @@ const STATEMENTS: Record<SiwePurpose, string> = {
 const CHALLENGE_TTL_MS = 5 * 60 * 1000;
 
 interface IssuedChallenge {
+  address: Address;
   message: string;
   purpose: SiwePurpose;
+  userId?: string | undefined;
 }
 
 type SiweRedemption =
@@ -68,7 +70,9 @@ function appOrigin(): { domain: string; scheme: string; uri: string } {
   };
 }
 
-function parseIssuedChallenge(value: string): IssuedChallenge | null {
+function parseIssuedChallenge(
+  value: string
+): Pick<IssuedChallenge, "message" | "purpose"> | null {
   try {
     const parsed = JSON.parse(value) as Partial<IssuedChallenge>;
     if (typeof parsed.message === "string" && parsed.purpose) {
@@ -107,14 +111,16 @@ export async function issueSiweChallenge(
     chainId: number;
     purpose: SiwePurpose;
     requestId?: string;
+    userId?: string | undefined;
   }
 ): Promise<string> {
   const { domain, scheme, uri } = appOrigin();
   const nonce = generateRandomString(32, "a-z", "A-Z", "0-9");
   const issuedAt = new Date();
   const expirationTime = new Date(issuedAt.getTime() + CHALLENGE_TTL_MS);
+  const address = getAddress(params.address);
   const message = createSiweMessage({
-    address: getAddress(params.address),
+    address,
     chainId: params.chainId,
     domain,
     expirationTime,
@@ -130,8 +136,10 @@ export async function issueSiweChallenge(
   await internalAdapter.createVerificationValue({
     identifier: nonceIdentifier(nonce),
     value: JSON.stringify({
+      address,
       message,
       purpose: params.purpose,
+      userId: params.userId,
     } satisfies IssuedChallenge),
     expiresAt: expirationTime,
   });
@@ -417,7 +425,7 @@ export const siweAuth = (options: { emailDomainName: string }) => {
           }
           const message = await issueSiweChallenge(
             ctx.context.internalAdapter,
-            { ...ctx.body, purpose: "confirm" }
+            { ...ctx.body, purpose: "confirm", userId: user.id }
           );
           return ctx.json({ message });
         }

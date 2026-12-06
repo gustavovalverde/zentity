@@ -57,6 +57,7 @@ import {
   accounts,
   authenticationContexts,
   passkeys,
+  sessions,
   users,
   verifications,
 } from "@/lib/db/schema/auth";
@@ -980,29 +981,78 @@ export async function persistPasskeyRegistration<T>(
     ? await pendingEnrollment.get()
     : null;
   if (
-    !enrollment?.recovery ||
+    !enrollment ||
     enrollment.credentialId !== data.credentialID ||
     enrollment.userId !== data.userId
   ) {
     return create();
   }
-  const { authorization, wrapper } = enrollment.recovery;
   return runSecretBlobTransaction(async (tx) => {
+    const now = new Date();
+    const session = await tx
+      .select({ id: sessions.id })
+      .from(sessions)
+      .where(
+        and(
+          eq(sessions.id, enrollment.sessionId),
+          eq(sessions.userId, enrollment.userId),
+          gt(sessions.expiresAt, now)
+        )
+      )
+      .get();
     const state = await readRecoveryFactorState(enrollment, tx);
-    const current = state?.recoveryKeyProof?.unspent;
+    const decision =
+      state && decideRecoveryFactorChange(state, "passkey_enrollment");
     if (
-      !(
-        current &&
-        state &&
-        decideRecoveryFactorChange(state, "passkey_enrollment").allowed
-      ) ||
-      current.rootId !== authorization.rootId ||
-      current.wrapperVersion !== authorization.wrapperVersion ||
-      current.verifierHash !== authorization.verifierHash ||
-      wrapper.proof.expectedVersion !== authorization.wrapperVersion
+      !(session && decision?.allowed) ||
+      ENROLLMENT_METHODS[decision.reason] !== enrollment.method
     ) {
       throw reverificationRequired();
     }
+
+    const identifier = passkeyEnrollmentIdentifier(enrollment.sessionId);
+    const consumesRecovery = RECOVERY_REASONS.includes(enrollment.method);
+    const enrollmentId = consumesRecovery ? identifier : crypto.randomUUID();
+    const expiresAt = new Date(now.getTime() + ACCOUNT_RECOVERY_WINDOW_MS);
+    const enrollmentRecord = {
+      value: JSON.stringify({
+        method: enrollment.method,
+        userId: enrollment.userId,
+      }),
+      createdAt: now,
+      updatedAt: now,
+      expiresAt,
+    };
+    const claim = await tx
+      .insert(verifications)
+      .values({ id: enrollmentId, identifier, ...enrollmentRecord })
+      .onConflictDoUpdate({
+        target: verifications.id,
+        set: enrollmentRecord,
+        setWhere: sql`${verifications.expiresAt} <= ${now.getTime()}`,
+      })
+      .run();
+    if (claim.rowsAffected !== 1) {
+      throw reverificationRequired();
+    }
+
+    const current =
+      decision.reason === "account_recovery"
+        ? state?.recoveryKeyProof?.unspent
+        : undefined;
+    const recovery = enrollment.recovery;
+    if (
+      Boolean(current) !== Boolean(recovery) ||
+      (current &&
+        recovery &&
+        (current.rootId !== recovery.authorization.rootId ||
+          current.wrapperVersion !== recovery.authorization.wrapperVersion ||
+          current.verifierHash !== recovery.authorization.verifierHash ||
+          recovery.wrapper.proof.expectedVersion !== current.wrapperVersion))
+    ) {
+      throw reverificationRequired();
+    }
+
     const passkey = await create(tx);
     const owned = await tx
       .update(passkeys)
@@ -1018,6 +1068,21 @@ export async function persistPasskeyRegistration<T>(
     if (!owned) {
       throw new Error("The new passkey was not stored.");
     }
+    await tx
+      .update(verifications)
+      .set({
+        value: JSON.stringify({
+          method: enrollment.method,
+          passkeyId: owned.id,
+          userId: enrollment.userId,
+        }),
+      })
+      .where(eq(verifications.id, enrollmentId))
+      .run();
+    if (!recovery) {
+      return passkey;
+    }
+    const { authorization, wrapper } = recovery;
     try {
       await changeVaultWrapper(
         tx,
@@ -1065,7 +1130,6 @@ export async function persistPasskeyRegistration<T>(
     if (!spent) {
       throw reverificationRequired();
     }
-    const now = new Date();
     const record = await tx
       .update(verifications)
       .set({
@@ -1092,72 +1156,16 @@ export async function persistPasskeyRegistration<T>(
     if (!record) {
       throw reverificationRequired();
     }
-    await tx
-      .insert(verifications)
-      .values({
-        id: crypto.randomUUID(),
-        identifier: passkeyEnrollmentIdentifier(enrollment.sessionId),
-        value: JSON.stringify({
-          method: enrollment.method,
-          passkeyId: owned.id,
-          userId: enrollment.userId,
-        }),
-        createdAt: now,
-        updatedAt: now,
-        expiresAt: new Date(now.getTime() + ACCOUNT_RECOVERY_WINDOW_MS),
-      })
-      .run();
     return passkey;
   });
 }
 
-/**
- * Records how the passkey was allowed, marks the session's recovery as used
- * (`passkey-enrollment:<sessionId>`), spends the recovery key that allowed
- * it, and tells the user. The marker also lets the session take the passkey
- * back, as the client does when the passkey cannot open the vault.
- */
 async function afterPasskeyRegistration(ctx: HookCtx) {
   const enrollment = await pendingEnrollment.get();
   const returned = (ctx.context as { returned?: unknown }).returned;
   if (!enrollment || isAPIError(returned)) {
     return;
   }
-  if (enrollment.recovery) {
-    await notifyRecoveryFactorChange({
-      notice: "passkey_added",
-      enrollmentMethod: enrollment.method,
-      userId: enrollment.userId,
-    });
-    return;
-  }
-  const passkey = await db
-    .select({ id: passkeys.id })
-    .from(passkeys)
-    .where(
-      and(
-        eq(passkeys.credentialID, enrollment.credentialId),
-        eq(passkeys.userId, enrollment.userId)
-      )
-    )
-    .get();
-  if (!passkey) {
-    return;
-  }
-  await db
-    .update(passkeys)
-    .set({ enrollmentMethod: enrollment.method })
-    .where(eq(passkeys.id, passkey.id))
-    .run();
-  await ctx.context.internalAdapter.createVerificationValue({
-    identifier: passkeyEnrollmentIdentifier(enrollment.sessionId),
-    value: JSON.stringify({
-      method: enrollment.method,
-      passkeyId: passkey.id,
-      userId: enrollment.userId,
-    }),
-    expiresAt: new Date(Date.now() + ACCOUNT_RECOVERY_WINDOW_MS),
-  });
   await notifyRecoveryFactorChange({
     notice: "passkey_added",
     enrollmentMethod: enrollment.method,

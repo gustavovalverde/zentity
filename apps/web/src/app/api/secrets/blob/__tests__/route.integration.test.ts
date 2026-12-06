@@ -100,7 +100,11 @@ function upload(userId: string, secretId: string, secretType = "fhe_keys") {
   );
 }
 
-async function newUpload(userId: string, secretType = "fhe_keys") {
+async function newUpload(
+  userId: string,
+  secretType = "fhe_keys",
+  bundleFingerprint = "a".repeat(64)
+) {
   const secretId = crypto.randomUUID();
   const response = await upload(userId, secretId, secretType);
   if (response.status !== 201) {
@@ -114,7 +118,8 @@ async function newUpload(userId: string, secretType = "fhe_keys") {
     secretId,
     secretType: "fhe_keys" as const,
     credentialBindingCommitment: secretType === "fhe_keys" ? "0x01" : undefined,
-    bundleFingerprint: secretType === "fhe_keys" ? "a".repeat(64) : undefined,
+    bundleFingerprint:
+      secretType === "fhe_keys" ? bundleFingerprint : undefined,
     credentialId: "opaque",
     kekSource: "opaque" as const,
     wrappedDek: JSON.stringify({ alg: "A256GCM", iv: "aa", ciphertext: "bb" }),
@@ -136,21 +141,26 @@ async function newUpload(userId: string, secretType = "fhe_keys") {
       .onConflictDoNothing()
       .run();
   }
+  const publicKey =
+    secretType === "fhe_keys"
+      ? await vaultSigningPublicKey(FIXTURE_SIGNING_SEED)
+      : undefined;
   return {
     ...input,
-    vaultSigningPublicKey:
-      secretType === "fhe_keys"
-        ? await vaultSigningPublicKey(FIXTURE_SIGNING_SEED)
-        : undefined,
+    vaultSigningPublicKey: publicKey,
     proof:
       secretType === "fhe_keys"
-        ? await signWrapperChange(FIXTURE_SIGNING_SEED, input, {
-            expectedVersion: 0,
-            credentialVersion: crypto
-              .createHash("sha256")
-              .update(record)
-              .digest("hex"),
-          })
+        ? await signWrapperChange(
+            FIXTURE_SIGNING_SEED,
+            { ...input, userId, vaultSigningPublicKey: publicKey },
+            {
+              expectedVersion: 0,
+              credentialVersion: crypto
+                .createHash("sha256")
+                .update(record)
+                .digest("hex"),
+            }
+          )
         : undefined,
   };
 }
@@ -171,7 +181,7 @@ async function prepareProfile(
     ...input,
     proof: await signWrapperChange(
       FIXTURE_SIGNING_SEED,
-      { ...input, rootId },
+      { ...input, rootId, userId },
       {
         expectedVersion,
         credentialVersion: rootId,
@@ -495,14 +505,15 @@ describe("secret blob uploads", () => {
 
   it("retires an in-flight FHE registration after the vault resets", async () => {
     const owner = await caller(userId);
-    const root = await newUpload(userId);
-    await owner.storeSecret({
-      ...root,
-      bundleFingerprint: await computeFheBundleFingerprint({
+    const root = await newUpload(
+      userId,
+      "fhe_keys",
+      await computeFheBundleFingerprint({
         publicKey: CIPHERTEXT,
         serverKey: CIPHERTEXT,
-      }),
-    });
+      })
+    );
+    await owner.storeSecret(root);
 
     const started = Promise.withResolvers<string>();
     const finish = Promise.withResolvers<void>();

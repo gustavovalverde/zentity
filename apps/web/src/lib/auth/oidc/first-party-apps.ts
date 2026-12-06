@@ -21,8 +21,11 @@ import { getAccountAssurance } from "@/lib/assurance/posture";
 import { createAuthenticationContext } from "@/lib/auth/auth-context";
 import { findSatisfiedAcr } from "@/lib/auth/oidc/step-up";
 import {
+  opaqueCredentialVersion,
+  finishOpaqueLogin as verifyOpaqueLogin,
+} from "@/lib/auth/opaque/login";
+import {
   createDummyRegistrationRecord,
-  decryptServerLoginState,
   encryptServerLoginState,
   LOGIN_REQUEST_LENGTH,
   validateBase64Length,
@@ -120,6 +123,9 @@ async function startOpaqueLogin(
       serverLoginState: await encryptServerLoginState({
         serverLoginState,
         userId: registrationRecord ? userId : null,
+        credentialVersion: registrationRecord
+          ? opaqueCredentialVersion(registrationRecord)
+          : null,
         secret: getOpaqueStateKey(),
       }),
     };
@@ -140,17 +146,12 @@ async function finishOpaqueLogin(
 ): Promise<FirstPartyMethodRespondResult> {
   await ready;
   try {
-    const decrypted = await decryptServerLoginState({
-      encryptedState,
+    const { userId } = await verifyOpaqueLogin({
+      encryptedServerState: encryptedState,
+      loginResult: finishLoginRequest,
       secret: getOpaqueStateKey(),
     });
-    const { sessionKey } = server.finishLogin({
-      finishLoginRequest,
-      serverLoginState: decrypted.serverLoginState,
-    });
-    return sessionKey && decrypted.userId
-      ? { type: "authenticated", userId: decrypted.userId }
-      : failed;
+    return { type: "authenticated", userId };
   } catch {
     return failed;
   }
@@ -243,6 +244,7 @@ async function siweChallenge(
     chainId,
     purpose: "first-party-app",
     requestId,
+    userId: userId ?? undefined,
   });
   return {
     type: "challenge",

@@ -1,6 +1,7 @@
 import type { CibaNotification } from "@better-auth/ciba";
 import type { AuthContext, GenericEndpointContext } from "@better-auth/core";
 import type { LoginMethod } from "@zentity/sdk/protocol";
+import type { runSecretBlobTransaction } from "@/lib/privacy/secrets/uploads.server";
 
 import { CIBA_GRANT_TYPE, ciba } from "@better-auth/ciba";
 import { cimd } from "@better-auth/cimd";
@@ -198,6 +199,7 @@ import {
   getAuthIssuer,
   joinAuthIssuerPath,
 } from "@/lib/auth/oidc/well-known";
+import { persistOpaqueLoginSession } from "@/lib/auth/opaque/login";
 import { opaque } from "@/lib/auth/opaque/server";
 import { getTrustedOrigins, PASSKEY_RP_ID } from "@/lib/auth/origin";
 import {
@@ -216,10 +218,7 @@ import {
 } from "@/lib/auth/synthetic-email";
 import { parseStoredStringArray } from "@/lib/db/adapter-compat";
 import { db } from "@/lib/db/connection";
-import {
-  denyPendingCibaRequestsForUser,
-  findCibaApproval,
-} from "@/lib/db/queries/ciba";
+import { findCibaApproval } from "@/lib/db/queries/ciba";
 import { getActiveHumanityCredentials } from "@/lib/db/queries/humanity";
 import {
   accounts,
@@ -2070,16 +2069,78 @@ export const auth = betterAuth({
   database: (options: BetterAuthOptions) => {
     const adapter = drizzleAdapter(db, authDatabaseOptions)(options);
     const create = adapter.create;
-    adapter.create = (input) =>
-      input.model === "passkey"
-        ? persistPasskeyRegistration(
-            input.data as { credentialID?: unknown; userId?: unknown },
-            (tx) =>
-              tx
-                ? drizzleAdapter(tx, authDatabaseOptions)(options).create(input)
-                : create(input)
-          )
-        : create(input);
+    adapter.create = <T extends Record<string, unknown>, R = T>(
+      input: Parameters<typeof create<T, R>>[0]
+    ): Promise<R> => {
+      const data = input.data as { credentialID?: unknown; userId?: unknown };
+      if (input.model === "passkey" || input.model === "session") {
+        const save = (
+          tx?: Parameters<Parameters<typeof runSecretBlobTransaction>[0]>[0]
+        ) =>
+          tx
+            ? drizzleAdapter(
+                tx,
+                authDatabaseOptions
+              )(options).create<T, R>(input)
+            : create<T, R>(input);
+        return input.model === "passkey"
+          ? persistPasskeyRegistration(data, save)
+          : persistOpaqueLoginSession(data.userId, save);
+      }
+      return create<T, R>(input);
+    };
+    const sessionRevocationScope = (
+      input: Parameters<typeof adapter.deleteMany>[0]
+    ) => {
+      const [condition] = input.where;
+      if (input.model !== "session" || input.where.length !== 1 || !condition) {
+        return null;
+      }
+      const { field, operator, value } = condition;
+      if (
+        typeof value === "string" &&
+        (operator === undefined || operator === "eq")
+      ) {
+        if (field === "userId") {
+          return { userId: value };
+        }
+        if (field === "token") {
+          return { tokens: [value] };
+        }
+      }
+      if (
+        field === "token" &&
+        operator === "in" &&
+        Array.isArray(value) &&
+        value.every((token) => typeof token === "string")
+      ) {
+        return { tokens: value };
+      }
+      return null;
+    };
+    const deleteMany = adapter.deleteMany;
+    adapter.deleteMany = async (input) => {
+      const scope = sessionRevocationScope(input);
+      if (!scope) {
+        return deleteMany(input);
+      }
+      const { revokeSessions } = await import("@/lib/db/queries/auth");
+      return revokeSessions(scope);
+    };
+    const deleteOne = adapter.delete;
+    adapter.delete = async (input) => {
+      const scope = sessionRevocationScope(input);
+      if (
+        !scope ||
+        tryGetCurrentAuthEndpointContext()?.path ===
+          "/oauth2/authorize-challenge"
+      ) {
+        await deleteOne(input);
+        return;
+      }
+      const { revokeSessions } = await import("@/lib/db/queries/auth");
+      await revokeSessions(scope);
+    };
     return adapter;
   },
   secret: env.BETTER_AUTH_SECRET,
@@ -2244,13 +2305,6 @@ export const auth = betterAuth({
             }
             return;
           }
-          await denyPendingCibaRequestsForUser(session.userId).catch(
-            (error: unknown) =>
-              logError(error, {
-                userId: session.userId,
-                operation: "ciba-logout-rejection",
-              })
-          );
         },
       },
     },

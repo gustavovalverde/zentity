@@ -302,7 +302,9 @@ const livenessStatusProcedure = protectedProcedure
     };
   });
 
-const fheStatusProcedure = rateLimitedProcedure(fheLimiter);
+const fheStatusProcedure = rateLimitedProcedure(fheLimiter, {
+  browserSession: true,
+});
 
 /**
  * Dashboard identity finalization procedure.

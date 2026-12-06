@@ -12,7 +12,7 @@ import {
   sensitiveSessionMiddleware,
 } from "better-auth/api";
 import { setSessionCookie } from "better-auth/cookies";
-import { and, desc, eq, gt, like, ne } from "drizzle-orm";
+import { and, desc, eq, gt, like } from "drizzle-orm";
 import { z } from "zod";
 
 import { replaceSessionAuthenticationContext } from "@/lib/auth/auth-context";
@@ -22,6 +22,7 @@ import {
 } from "@/lib/auth/recovery-factors";
 import { isServiceAccountEmail } from "@/lib/auth/service-account";
 import { db } from "@/lib/db/connection";
+import { revokeSessions } from "@/lib/db/queries/auth";
 import {
   getEncryptedSecretByUserAndType,
   getSecretWrappersBySecretId,
@@ -37,7 +38,13 @@ import { runSecretBlobTransaction } from "@/lib/privacy/secrets/uploads.server";
 import { wrapperProofSchema } from "@/lib/privacy/secrets/wrapper-proof";
 import { changeVaultWrapper } from "@/lib/privacy/secrets/wrappers.server";
 
-import { finishOpaqueLogin, OpaqueLoginError, startOpaqueLogin } from "./login";
+import {
+  finishOpaqueLogin,
+  OpaqueLoginError,
+  opaqueCredentialVersion,
+  requireCurrentOpaqueRegistration,
+  startOpaqueLogin,
+} from "./login";
 import {
   decryptServerLoginState,
   encryptServerLoginState,
@@ -152,7 +159,7 @@ export const opaque = (options: OpaquePluginOptions) => {
             )
           )
           .get();
-        let passwordSetMethod =
+        const passwordSetMethod =
           (await options.authorizePasswordChange?.(
             {
               hasPassword: Boolean(existing),
@@ -207,9 +214,6 @@ export const opaque = (options: OpaquePluginOptions) => {
                 "Confirm your sign-in before resetting the password that protects this vault.",
             });
           }
-          if (decision.reason === "passkey_reverified") {
-            passwordSetMethod = decision.reason;
-          }
         }
         if (params.resetVerification) {
           const consumed = await tx
@@ -242,15 +246,10 @@ export const opaque = (options: OpaquePluginOptions) => {
               )
             )
             .run();
-          await tx
-            .delete(sessions)
-            .where(
-              and(
-                eq(sessions.userId, params.userId),
-                params.sessionId ? ne(sessions.id, params.sessionId) : undefined
-              )
-            )
-            .run();
+          await revokeSessions(
+            { userId: params.userId, exceptSessionId: params.sessionId },
+            tx
+          );
         }
         const credentialWrite = async () => {
           const now = new Date();
@@ -559,17 +558,19 @@ export const opaque = (options: OpaquePluginOptions) => {
             startLoginRequest: ctx.body.loginRequest,
           });
 
+          const credentialVersion = opaqueCredentialVersion(
+            opaqueAccount.registrationRecord
+          );
           const encryptedServerState = await encryptServerLoginState({
             serverLoginState,
             userId,
+            credentialVersion,
             secret: ctx.context.secret,
           });
 
           return {
             challenge: loginResponse,
-            credentialVersion: createHash("sha256")
-              .update(opaqueAccount.registrationRecord)
-              .digest("hex"),
+            credentialVersion,
             state: encryptedServerState,
           };
         }
@@ -585,12 +586,16 @@ export const opaque = (options: OpaquePluginOptions) => {
           use: [sensitiveSessionMiddleware],
         },
         async (ctx) => {
-          const { serverLoginState, userId } = await decryptServerLoginState({
-            encryptedState: ctx.body.encryptedServerState,
-            secret: ctx.context.secret,
-          });
+          const { serverLoginState, userId, credentialVersion } =
+            await decryptServerLoginState({
+              encryptedState: ctx.body.encryptedServerState,
+              secret: ctx.context.secret,
+            });
 
-          if (!userId || userId !== ctx.context.session?.user?.id) {
+          if (
+            !(credentialVersion && userId) ||
+            userId !== ctx.context.session?.user?.id
+          ) {
             throw new APIError("UNAUTHORIZED", {
               message: "Unauthorized",
             });
@@ -609,11 +614,20 @@ export const opaque = (options: OpaquePluginOptions) => {
 
           const sessionId = ctx.context.session?.session?.id;
           if (sessionId) {
-            await replaceSessionAuthenticationContext({
-              userId,
-              loginMethod: "opaque",
-              sourceKind: "better_auth",
-              sessionId,
+            await runSecretBlobTransaction(async (tx) => {
+              await requireCurrentOpaqueRegistration(tx, {
+                userId,
+                credentialVersion,
+              });
+              await replaceSessionAuthenticationContext(
+                {
+                  userId,
+                  loginMethod: "opaque",
+                  sourceKind: "better_auth",
+                  sessionId,
+                },
+                tx
+              );
             });
           }
 

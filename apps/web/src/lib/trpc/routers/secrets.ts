@@ -54,12 +54,14 @@ import {
 } from "@/lib/privacy/secrets/uploads.server";
 import { getVaultAccess } from "@/lib/privacy/secrets/vault-access";
 import {
+  secretWriteColumns,
   vaultSigningPublicKeySchema,
   wrapperProofSchema,
 } from "@/lib/privacy/secrets/wrapper-proof";
 import { changeVaultWrapper } from "@/lib/privacy/secrets/wrappers.server";
 
 import {
+  browserSessionProcedure,
   protectedProcedure,
   requirePasskeyRemoval,
   requireRecoveryFactorChange,
@@ -71,7 +73,7 @@ import {
 } from "./credential-bindings";
 
 const metadataSchema = z
-  .record(z.string(), z.unknown())
+  .record(z.string(), z.json())
   .refine(
     (metadata) =>
       !(
@@ -217,7 +219,7 @@ export const secretsRouter = router({
 
   access: protectedProcedure.query(({ ctx }) => getVaultAccess(ctx.userId)),
 
-  storeSecret: protectedProcedure
+  storeSecret: browserSessionProcedure
     .input(
       z.object({
         secretId: z.string().min(1),
@@ -340,13 +342,20 @@ export const secretsRouter = router({
           });
         }
 
-        const recoveryAuth =
-          writesRecoveryKey && ctx.authenticatedWith === "session_cookie"
-            ? await getAuthenticationStateBySessionId(
-                ctx.session.session.id,
-                tx
-              )
-            : null;
+        const write = {
+          ...input,
+          userId: ctx.userId,
+          blobRef: expectedBlobRef,
+          blobHash,
+          vaultSigningPublicKey: isRoot
+            ? input.vaultSigningPublicKey
+            : undefined,
+          metadata,
+          verifierHash: input.verifierHash?.toLowerCase(),
+        };
+        const recoveryAuth = writesRecoveryKey
+          ? await getAuthenticationStateBySessionId(ctx.session.session.id, tx)
+          : null;
         if (writesRecoveryKey) {
           requireFreshCredentialBindingConfirmation(
             recoveryAuth ? recoveryAuth.authenticatedAt * 1000 : null,
@@ -358,19 +367,12 @@ export const secretsRouter = router({
         await changeVaultWrapper(
           tx,
           ctx.userId,
-          {
-            add: {
-              ...input,
-              userId: ctx.userId,
-              verifierHash: input.verifierHash?.toLowerCase(),
-            },
-          },
+          { add: write },
           (factor) => requireRecoveryFactorChange(ctx, factor, tx),
           {
             proof: input.proof,
             store: {
               root,
-              blobHash,
               secretType: input.secretType,
               persist: async () => {
                 if (existing && existing.id !== input.secretId) {
@@ -383,35 +385,19 @@ export const secretsRouter = router({
                   await tx.delete(encryptedSecrets).where(filter).run();
                 }
 
+                const record = secretWriteColumns(write);
                 await tx
                   .insert(encryptedSecrets)
                   .values({
-                    id: input.secretId,
-                    userId: ctx.userId,
-                    secretType: input.secretType,
-                    blobRef: expectedBlobRef,
-                    blobHash,
-                    blobSize: input.blobSize,
-                    fheBundleFingerprint:
-                      input.bundleFingerprint?.toLowerCase() ?? null,
+                    ...record,
                     fheRegistrationId: isRoot ? crypto.randomUUID() : null,
-                    bindingCommitment: commitment ?? null,
-                    vaultSigningPublicKey: isRoot
-                      ? input.vaultSigningPublicKey
-                      : null,
-                    metadata,
                   })
                   .onConflictDoUpdate({
                     target: [
                       encryptedSecrets.userId,
                       encryptedSecrets.secretType,
                     ],
-                    set: {
-                      blobRef: expectedBlobRef,
-                      blobHash,
-                      blobSize: input.blobSize,
-                      metadata,
-                    },
+                    set: record,
                   })
                   .run();
               },
@@ -460,7 +446,7 @@ export const secretsRouter = router({
       return { secret: clientSecret(secret), wrapper: clientWrapper(wrapper) };
     }),
 
-  addWrapper: protectedProcedure
+  addWrapper: browserSessionProcedure
     .input(
       z.object({
         secretId: z.string().min(1),
@@ -512,7 +498,7 @@ export const secretsRouter = router({
       return { wrapper: clientWrapper(wrapper), wrapperVersion };
     }),
 
-  removeCredential: protectedProcedure
+  removeCredential: browserSessionProcedure
     .input(
       z.object({
         credentialId: z.string().min(1),
@@ -521,15 +507,6 @@ export const secretsRouter = router({
       })
     )
     .mutation(async ({ ctx, input }) => {
-      if (
-        input.deleteCredential &&
-        ctx.authenticatedWith !== "session_cookie"
-      ) {
-        throw new TRPCError({
-          code: "FORBIDDEN",
-          message: "Sign in to remove this credential.",
-        });
-      }
       if (
         input.deleteCredential &&
         input.credentialId === OPAQUE_CREDENTIAL_ID
@@ -628,7 +605,7 @@ export const secretsRouter = router({
       return { success: true, wrapperVersion };
     }),
 
-  resetVault: protectedProcedure
+  resetVault: browserSessionProcedure
     .input(
       z.union([
         z.object({
@@ -641,13 +618,10 @@ export const secretsRouter = router({
     .mutation(async ({ ctx, input }) => {
       const { blobIds, hadSecrets } = await runSecretBlobTransaction(
         async (tx) => {
-          const authState =
-            (await getAuthenticationStateBySessionId(
-              ctx.session.session.id,
-              tx
-            )) ??
-            ctx.authContext ??
-            null;
+          const authState = await getAuthenticationStateBySessionId(
+            ctx.session.session.id,
+            tx
+          );
           if (
             !authState ||
             Date.now() - authState.authenticatedAt * 1000 >

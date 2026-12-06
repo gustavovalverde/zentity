@@ -428,6 +428,7 @@ export async function preparePasswordVaultWrapper(
     await deriveVaultSigningSeed(key, secretId),
     {
       secretId,
+      userId,
       credentialId: OPAQUE_CREDENTIAL_ID,
       kekSource: "opaque",
       wrappedDek,
@@ -711,36 +712,28 @@ export async function storeSecretWithCredential(params: {
     payload: envelope.encryptedBlob,
   });
 
+  const write = {
+    secretId,
+    vaultRootId,
+    secretType: params.secretType,
+    ...blobMetadata,
+    ...wrapper,
+    credentialBindingCommitment,
+    vaultSigningPublicKey: rootPublicKey,
+    bundleFingerprint: params.bundleFingerprint,
+    metadata: {
+      ...params.metadata,
+      [ENVELOPE_FORMAT_METADATA_KEY]: params.envelopeFormat,
+    },
+  };
   const proof = await signWrapperChange(
     seed,
-    {
-      secretId,
-      rootId: vaultRootId,
-      secretType: params.secretType,
-      blobHash: blobMetadata.blobHash,
-      ...wrapper,
-    },
+    { ...write, userId, rootId: vaultRootId },
     { expectedVersion, credentialVersion }
   );
 
   await withPasskeyConfirmation(() =>
-    trpc.secrets.storeSecret.mutate({
-      secretId,
-      vaultRootId,
-      secretType: params.secretType,
-      blobRef: blobMetadata.blobRef,
-      blobHash: blobMetadata.blobHash,
-      blobSize: blobMetadata.blobSize,
-      ...wrapper,
-      credentialBindingCommitment,
-      vaultSigningPublicKey: rootPublicKey,
-      proof,
-      bundleFingerprint: params.bundleFingerprint,
-      metadata: {
-        ...params.metadata,
-        [ENVELOPE_FORMAT_METADATA_KEY]: params.envelopeFormat,
-      },
-    })
+    trpc.secrets.storeSecret.mutate({ ...write, proof })
   );
 
   return { secretId, envelopeFormat: params.envelopeFormat };
@@ -831,7 +824,7 @@ export async function prepareVaultCredential(
   const expectedVersion = vaultKey.wrapperVersion ?? 0;
   const proof = await signWrapperChange(
     await deriveVaultSigningSeed(vaultKey.key, vaultKey.secretId),
-    input,
+    { ...input, userId: vaultKey.userId },
     {
       expectedVersion,
       credentialVersion: credentialVersionForMaterial(material),
@@ -874,6 +867,7 @@ export async function removeVaultCredential(
     await deriveVaultSigningSeed(vaultKey.key, vaultKey.secretId),
     {
       secretId: vaultKey.secretId,
+      userId: vaultKey.userId,
       credentialId,
       deleteCredential,
     },

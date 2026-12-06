@@ -30,6 +30,7 @@ import {
   verifyWrapperChange,
   type WrapperChange,
   type WrapperProof,
+  wrapperWriteColumns,
 } from "./wrapper-proof";
 
 const WRAPPER_RECOVERY_FACTOR = {
@@ -140,6 +141,7 @@ async function requireWrapperProof(
       message: "This operation could not confirm your vault key.",
     });
   }
+  return proof;
 }
 
 async function reserveWrapperChange(tx: DbExecutor, root: RootState) {
@@ -177,7 +179,6 @@ export async function changeVaultWrapper(
     deleteCredential?: boolean | undefined;
     store?: {
       root: RootState;
-      blobHash: string;
       secretType: string;
       persist: () => Promise<void>;
     };
@@ -219,9 +220,7 @@ export async function changeVaultWrapper(
   const factor =
     WRAPPER_RECOVERY_FACTOR[source as keyof typeof WRAPPER_RECOVERY_FACTOR];
   if (factor) {
-    if (!creatingRoot || factor === "recovery_key") {
-      await authorize(factor, credentialId);
-    }
+    await authorize(factor, credentialId);
   } else if (
     !(store && source === "vault" && credentialId === VAULT_KEY_CREDENTIAL_ID)
   ) {
@@ -231,17 +230,16 @@ export async function changeVaultWrapper(
     });
   }
 
-  await requireWrapperProof(
+  const verified = await requireWrapperProof(
     tx,
     userId,
     root,
     {
       ...("add" in change ? change.add : undefined),
       secretId,
+      userId,
       rootId: root.id,
       credentialId,
-      blobHash: store?.blobHash,
-      secretType: store?.secretType,
       replacementCredentialVersion: options.replacementCredentialVersion,
       deleteCredential: options.deleteCredential,
     },
@@ -256,11 +254,15 @@ export async function changeVaultWrapper(
     await options.credentialWrite?.();
     wrapper = await upsertSecretWrapper(
       {
-        ...change.add,
-        userId,
-        credentialVersion:
-          options.replacementCredentialVersion ??
-          options.proof?.credentialVersion,
+        ...wrapperWriteColumns(
+          {
+            ...change.add,
+            userId,
+            replacementCredentialVersion: options.replacementCredentialVersion,
+          },
+          verified
+        ),
+        kekSource: change.add.kekSource ?? "prf",
         ...(await getWrapperCredentialReference(tx, userId, credentialId)),
       },
       tx
