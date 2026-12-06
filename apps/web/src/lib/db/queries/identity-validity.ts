@@ -11,7 +11,7 @@ import type {
   ValidityTransitionSource,
 } from "../schema/identity";
 
-import { and, asc, desc, eq, inArray, lte } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, lte, ne } from "drizzle-orm";
 
 import { type DbExecutor, db } from "../connection";
 import {
@@ -361,7 +361,12 @@ export async function markIdentityValidityDeliveryDelivered(
       lastError: null,
       updatedAt: deliveredAt,
     })
-    .where(eq(identityValidityDeliveries.id, deliveryId))
+    .where(
+      and(
+        eq(identityValidityDeliveries.id, deliveryId),
+        ne(identityValidityDeliveries.status, "delivered")
+      )
+    )
     .run();
 }
 
@@ -383,6 +388,11 @@ export async function markIdentityValidityDeliveryRetrying(args: {
       lastError: args.error,
       updatedAt: args.lastAttemptedAt,
     })
-    .where(eq(identityValidityDeliveries.id, args.deliveryId))
+    .where(
+      and(
+        eq(identityValidityDeliveries.id, args.deliveryId),
+        ne(identityValidityDeliveries.status, "delivered")
+      )
+    )
     .run();
 }

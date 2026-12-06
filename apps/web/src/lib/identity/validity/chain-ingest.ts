@@ -360,9 +360,6 @@ async function applyRegistryRevocation(
       if (!attestation) {
         return "held";
       }
-      if (attestation.status === "revoked") {
-        return "duplicate";
-      }
       const snapshot = await getIdentityValiditySnapshot(
         attestation.userId,
         tx
@@ -372,14 +369,17 @@ async function applyRegistryRevocation(
         attestation,
         tx
       );
-      if (
-        !verificationId &&
-        snapshot &&
-        snapshot.validityStatus !== "revoked"
-      ) {
+      if (!verificationId) {
+        if (attestation.status === "revoked") {
+          return "duplicate";
+        }
         await holdRegistryIssuance(attestation.id, "legacy_ambiguous", tx);
         return "held";
       }
+
+      const alreadyRevoked = !snapshot || snapshot.validityStatus === "revoked";
+      const historical =
+        alreadyRevoked || snapshot.effectiveVerificationId !== verificationId;
 
       const updated = await tx
         .update(blockchainAttestations)
@@ -399,19 +399,14 @@ async function applyRegistryRevocation(
         )
         .run();
 
-      if (!updated.rowsAffected) {
+      if (
+        !(
+          updated.rowsAffected ||
+          (historical && attestation.status === "revoked")
+        )
+      ) {
         return "duplicate";
       }
-      if (
-        !snapshot ||
-        snapshot.validityStatus === "revoked" ||
-        !verificationId
-      ) {
-        return "already_revoked";
-      }
-
-      const historical = snapshot.effectiveVerificationId !== verificationId;
-
       await tx
         .update(identityVerifications)
         .set({
@@ -424,7 +419,8 @@ async function applyRegistryRevocation(
         .where(
           and(
             eq(identityVerifications.id, verificationId),
-            eq(identityVerifications.userId, attestation.userId)
+            eq(identityVerifications.userId, attestation.userId),
+            ne(identityVerifications.status, "revoked")
           )
         )
         .run();
@@ -452,6 +448,7 @@ async function applyRegistryRevocation(
         occurredAt: revocation.occurredAt,
         reason: "blockchain_attestation_revoked",
         revokedRegistryIssuanceId: attestation.id,
+        registryOnly: historical,
         ...(!historical && {
           bundleSnapshot: {
             effectiveVerificationId: null,
@@ -466,6 +463,9 @@ async function applyRegistryRevocation(
       });
       if (!recorded) {
         tx.rollback();
+      }
+      if (alreadyRevoked) {
+        return "already_revoked";
       }
       return historical ? "historical" : "transition";
     });

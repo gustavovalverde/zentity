@@ -325,13 +325,14 @@ async function buildValidityChangeDeliveryTargets(
 export async function scheduleValidityDeliveries(
   eventId: string,
   executor?: DbExecutor,
-  revokedRegistryIssuanceId?: string
+  options: { registryOnly?: boolean; revokedRegistryIssuanceId?: string } = {}
 ): Promise<IdentityValidityDelivery[]> {
   if (!executor) {
     return await db.transaction((tx) =>
-      scheduleValidityDeliveries(eventId, tx, revokedRegistryIssuanceId)
+      scheduleValidityDeliveries(eventId, tx, options)
     );
   }
+  const { registryOnly, revokedRegistryIssuanceId } = options;
   const event = await getIdentityValidityEventById(eventId, executor);
   if (!event) {
     throw new Error(
@@ -353,7 +354,10 @@ export async function scheduleValidityDeliveries(
           Boolean(getBaseSepoliaMirrorConfig())
         );
       } else {
-        if (event.source !== "chain" || event.validityStatus === "revoked") {
+        if (
+          !registryOnly &&
+          (event.source !== "chain" || event.validityStatus === "revoked")
+        ) {
           targets = await buildRevocationDeliveryTargets(
             event.userId,
             executor
@@ -465,7 +469,12 @@ async function deliverBlockchainAttestationRevocation(
       attestation.registryAddress ||
     !canCreateProvider(attestation.networkId)
   ) {
-    await holdRegistryIssuance(attestation.id, "registry_unavailable");
+    await holdRegistryIssuance(
+      attestation.id,
+      "registry_unavailable",
+      db,
+      "revocation_pending"
+    );
     return "reconciliation";
   }
 
@@ -505,7 +514,12 @@ async function deliverBlockchainAttestationRevocation(
           })
         : null;
     if (!pinned) {
-      await holdRegistryIssuance(attestation.id, "legacy_unmatched");
+      await holdRegistryIssuance(
+        attestation.id,
+        "legacy_unmatched",
+        db,
+        "revocation_pending"
+      );
       return "reconciliation";
     }
     issuance = pinned;
@@ -530,7 +544,12 @@ async function deliverBlockchainAttestationRevocation(
     (event.source === "chain" || !issuance.issuedVerificationId) &&
     (!verificationId || verificationId !== event.verificationId)
   ) {
-    await holdRegistryIssuance(issuance.id, "legacy_ambiguous");
+    await holdRegistryIssuance(
+      issuance.id,
+      "legacy_ambiguous",
+      db,
+      "revocation_pending"
+    );
     return "reconciliation";
   }
 

@@ -44,6 +44,7 @@ import {
   getBlockchainAttestationById,
   getBlockchainAttestationByUserAndNetwork,
   getCurrentBlockchainAttestations,
+  getOperatorConfirmedReceipt,
   getRegistryIssuance,
   getSubmittedBlockchainAttestation,
   hasPendingWalletRevocation,
@@ -120,31 +121,43 @@ async function refreshSubmittedAttestation(attestation: BlockchainAttestation) {
     }
 
     if (txStatus.confirmed) {
-      const validation = await provider.validateAttestationTransaction({
-        txHash: attestation.txHash,
-        userAddress: attestation.walletAddress,
-      });
-      if (validation.verdict === "pending_lookup") {
-        return { status: "submitted", pending: true };
-      }
-      if (validation.verdict === "invalid") {
-        await holdUnmatchedAttestationReceipt(
-          attestation.id,
-          attestation.txHash
-        );
-        return {
-          status: "revocation_pending",
-          blockNumber: txStatus.blockNumber,
-        };
+      const resolution = await getOperatorConfirmedReceipt(
+        attestation.id,
+        attestation.txHash
+      );
+      const validation =
+        resolution ??
+        (await provider.validateAttestationTransaction({
+          txHash: attestation.txHash,
+          userAddress: attestation.walletAddress,
+        }));
+      if ("verdict" in validation) {
+        if (validation.verdict === "pending_lookup") {
+          return { status: "submitted", pending: true };
+        }
+        if (validation.verdict === "invalid") {
+          await holdUnmatchedAttestationReceipt(
+            attestation.id,
+            attestation.txHash
+          );
+          return {
+            status: "revocation_pending",
+            blockNumber: txStatus.blockNumber,
+          };
+        }
       }
       const chainStatus = await provider.getAttestationStatus(
         attestation.walletAddress
       );
       if (
         chainStatus.isAttested &&
+        validation.commitment &&
         validation.commitment === chainStatus.proofSetHash &&
-        (attestation.permitDeadline === null ||
-          validation.deadline === attestation.permitDeadline)
+        (resolution
+          ? resolution.chainAttestationId === String(chainStatus.attestationId)
+          : "deadline" in validation &&
+            (attestation.permitDeadline === null ||
+              validation.deadline === attestation.permitDeadline))
       ) {
         const confirmed = await recordChainAttestationConfirmed({
           attestation,
@@ -152,7 +165,7 @@ async function refreshSubmittedAttestation(attestation: BlockchainAttestation) {
           chainAttestationId: String(chainStatus.attestationId),
           blockNumber: txStatus.blockNumber ?? null,
           txHash: attestation.txHash,
-          consent: validation.consent,
+          consent: "consent" in validation ? validation.consent : null,
         });
         if (confirmed.status === "held") {
           return {

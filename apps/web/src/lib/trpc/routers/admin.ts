@@ -1,12 +1,16 @@
 import "server-only";
 
+import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 
 import {
   cleanupExpiredKeys,
   rotateSigningKey,
 } from "@/lib/auth/oidc/jwt-signer";
-import { listRegistryReconciliationHolds } from "@/lib/db/queries/attestation";
+import {
+  listRegistryReconciliationHolds,
+  resolveAttestationReconciliation,
+} from "@/lib/db/queries/attestation";
 import { listIdentityValiditySourceCursors } from "@/lib/db/queries/identity-validity";
 import {
   ingestChainValidityEvents,
@@ -18,6 +22,19 @@ import { markDueIdentitiesStale } from "@/lib/identity/validity/freshness";
 import { adminProcedure, router } from "../server";
 
 const algSchema = z.enum(["RS256", "EdDSA"]);
+const hashSchema = z
+  .string()
+  .regex(/^0x[0-9a-f]{64}$/i)
+  .transform((value) => value.toLowerCase());
+const registryEntrySchema = z.object({
+  chainAttestationId: z.string().regex(/^[1-9][0-9]{0,77}$/),
+  commitment: hashSchema,
+});
+const reconciliationEvidence = {
+  issuanceId: z.string().min(1),
+  verificationId: z.string().min(1),
+  evidenceReference: z.string().trim().min(1).max(200),
+};
 
 export const adminRouter = router({
   rotateSigningKey: adminProcedure
@@ -51,6 +68,51 @@ export const adminRouter = router({
             entries: await listHeldChainRevocations(input.afterId),
           }
     ),
+
+  resolveAttestationReconciliation: adminProcedure
+    .input(
+      z.discriminatedUnion("kind", [
+        z.object({
+          ...reconciliationEvidence,
+          kind: z.literal("verification_binding"),
+          registryEntry: registryEntrySchema.optional(),
+        }),
+        z.object({
+          ...reconciliationEvidence,
+          kind: z.literal("receipt"),
+          registryEntry: registryEntrySchema,
+          txHash: hashSchema,
+        }),
+      ])
+    )
+    .mutation(async ({ ctx, input }) => {
+      const result = await resolveAttestationReconciliation({
+        ...input,
+        actorId: ctx.userId,
+      });
+      if (result.result === "not_found") {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Issuance not found.",
+        });
+      }
+      if (result.result === "verification_not_found") {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "The verification must belong to the issuance's account.",
+        });
+      }
+      if (result.result === "conflict") {
+        throw new TRPCError({
+          code: "CONFLICT",
+          message: "The resolution conflicts with the issuance or its hold.",
+        });
+      }
+      return {
+        status: result.status,
+        notApplicableDeliveries: result.notApplicableDeliveries,
+      };
+    }),
 
   retryPendingRevocations: adminProcedure.mutation(() =>
     deliverPendingValidityDeliveries({

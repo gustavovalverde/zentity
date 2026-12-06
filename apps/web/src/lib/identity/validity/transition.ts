@@ -50,6 +50,7 @@ interface ValidityTransitionArgs {
   executor?: DbExecutor;
   occurredAt?: string;
   reason?: string | null;
+  registryOnly?: boolean;
   revokedRegistryIssuanceId?: string;
   source: ValidityTransitionSource;
   sourceBlockNumber?: number | null;
@@ -85,7 +86,7 @@ async function writeValidityTransition(
   );
   const nextSnapshot = args.bundleSnapshot ?? currentSnapshot;
 
-  if (!nextSnapshot) {
+  if (!(nextSnapshot || args.registryOnly)) {
     throw new Error(
       `Cannot apply validity transition without a bundle snapshot for user ${args.userId}`
     );
@@ -101,7 +102,7 @@ async function writeValidityTransition(
       sourceNetwork: args.sourceNetwork,
       triggeredBy: args.triggeredBy,
       userId: args.userId,
-      validityStatus: nextSnapshot.validityStatus,
+      validityStatus: nextSnapshot?.validityStatus ?? "pending",
       verificationId: args.verificationId,
       createdAt: args.occurredAt,
     },
@@ -152,11 +153,12 @@ export async function recordValidityTransition(
   if (!event) {
     return null;
   }
-  const deliveries = await scheduleValidityDeliveries(
-    event.id,
-    args.executor,
-    args.revokedRegistryIssuanceId
-  );
+  const deliveries = await scheduleValidityDeliveries(event.id, args.executor, {
+    ...(args.revokedRegistryIssuanceId && {
+      revokedRegistryIssuanceId: args.revokedRegistryIssuanceId,
+    }),
+    ...(args.registryOnly && { registryOnly: true }),
+  });
 
   // Drain the queued deliveries in the background. Anything that fails is
   // marked retrying with attempt-count semantics; the scheduler picks it up

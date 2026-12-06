@@ -192,10 +192,8 @@ beforeEach(async () => {
   mockGetBlock.mockResolvedValue({ hash: zeroHash });
 });
 
-async function scanRevocation() {
-  mockGetLogs
-    .mockResolvedValueOnce([])
-    .mockResolvedValueOnce([log(REVOCATION_TX, 1)]);
+async function scanRevocation(tx: `0x${string}` = REVOCATION_TX) {
+  mockGetLogs.mockResolvedValueOnce([]).mockResolvedValueOnce([log(tx, 1)]);
   return await ingestChainValidityEvents({
     networkId: mockNetwork.id,
     fromBlock: 10,
@@ -226,9 +224,15 @@ describe("ingestChainValidityEvents", () => {
     );
   });
 
-  it.each([false, true])(
-    "queues only historical issuance deliveries after re-verification (replay: %s)",
-    async (replay) => {
+  it.each([
+    { replay: false, currentRevoked: false },
+    { replay: true, currentRevoked: false },
+    { replay: false, currentRevoked: true },
+    { replay: true, currentRevoked: true },
+    { replay: false, currentRevoked: true, sourceAlreadyRevoked: true },
+  ])(
+    "queues only historical issuance deliveries (%j)",
+    async ({ replay, currentRevoked, sourceAlreadyRevoked }) => {
       mockMirrorConfig.mockReturnValue({ enabled: true });
       const userId = await createTestUser();
       const oldVerification = await seedIdentity(userId);
@@ -254,8 +258,24 @@ describe("ingestChainValidityEvents", () => {
         SECOND_COMMITMENT,
         "32"
       );
+      if (currentRevoked) {
+        mockReadContract.mockImplementationOnce(async () => 32n);
+        mockReadContract.mockImplementationOnce(async () => SECOND_COMMITMENT);
+        await expect(scanRevocation(ATTESTATION_TX)).resolves.toMatchObject({
+          transitionsCreated: 1,
+        });
+      }
+      if (sourceAlreadyRevoked) {
+        await db
+          .update(blockchainAttestations)
+          .set({ status: "revoked" })
+          .where(eq(blockchainAttestations.id, source.id))
+          .run();
+      }
       const snapshot = await db.select().from(identityBundles).get();
-      expect(snapshot?.effectiveVerificationId).toBe(currentVerification);
+      expect(snapshot?.effectiveVerificationId).toBe(
+        currentRevoked ? null : currentVerification
+      );
 
       if (replay) {
         await db
@@ -302,9 +322,16 @@ describe("ingestChainValidityEvents", () => {
       await expect(db.select().from(identityBundles).get()).resolves.toEqual(
         snapshot
       );
+      const event = await db
+        .select()
+        .from(identityValidityEvents)
+        .where(eq(identityValidityEvents.sourceEventId, REVOCATION_EVENT_ID))
+        .get();
+      expect(event?.verificationId).toBe(oldVerification);
       const deliveries = await db
         .select()
         .from(identityValidityDeliveries)
+        .where(eq(identityValidityDeliveries.eventId, event?.id ?? ""))
         .all();
       expect(
         deliveries.map(({ target, targetKey }) => [target, targetKey])

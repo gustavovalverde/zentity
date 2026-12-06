@@ -714,6 +714,34 @@ export const blockchainAttestations = sqliteTable(
   ]
 );
 
+export const attestationReconciliationResolutions = sqliteTable(
+  "attestation_reconciliation_resolutions",
+  {
+    issuanceId: text("issuance_id")
+      .notNull()
+      .references(() => blockchainAttestations.id, { onDelete: "cascade" }),
+    kind: text("kind", { enum: ["verification_binding", "receipt"] }).notNull(),
+    actorId: text("actor_id").notNull(),
+    evidenceReference: text("evidence_reference").notNull(),
+    verificationId: text("verification_id").notNull(),
+    txHash: text("tx_hash"),
+    commitment: text("commitment"),
+    chainAttestationId: text("chain_attestation_id"),
+    notApplicableDeliveryIds: text("not_applicable_delivery_ids", {
+      mode: "json",
+    })
+      .$type<string[]>()
+      .notNull(),
+    resolvedAt: text("resolved_at").notNull().default(isoTimestampNow),
+  },
+  (table) => [
+    uniqueIndex("idx_attestation_resolution_issuance_kind").on(
+      table.issuanceId,
+      table.kind
+    ),
+  ]
+);
+
 export const heldChainRevocations = sqliteTable("held_chain_revocations", {
   id: text("id").primaryKey(),
   networkId: text("network_id").notNull(),
