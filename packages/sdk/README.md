@@ -159,7 +159,7 @@ Each client keeps its own nonces, for the 100 origins that sent one most recentl
 
 ## Verifying Tokens and DPoP Proofs
 
-`createOpenIdTokenVerifier` verifies a signed token against the issuer's discovery document and JWKS. It checks the signature and issuer. Pass the audience you expect.
+`createOpenIdTokenVerifier` verifies a signed token against the issuer's discovery document and JWKS. It checks the signature and issuer. The result includes the public `key` that verified the signature. Pass the audience you expect.
 
 ```ts
 import { createOpenIdTokenVerifier } from "@zentity/sdk/rp";

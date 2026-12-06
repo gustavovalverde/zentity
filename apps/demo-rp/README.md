@@ -178,6 +178,7 @@ For the OAuth token transition release, push at the step the header of `apps/web
 | `VERIFIER_CERT_PATH` | .data/certs/ | Path to x509 dev certificates |
 | `VERIFIER_LEAF_PEM` | — | Base64 leaf certificate PEM (production) |
 | `VERIFIER_CA_PEM` | — | Base64 CA certificate PEM (production) |
+| `CRON_SECRET` | — | Bearer secret of at least 32 characters for the VeriPass expiry job. Set it in the demo-rp Vercel project. |
 | `VERIFIER_LEAF_KEY_PEM` | — | Base64 leaf private key PEM (production) |
 | `ZENTITY_JWKS_URL` | — | Override JWKS endpoint for VP token verification |
 | `BASE_SEPOLIA_RPC_URL` | <https://sepolia.base.org> | Base Sepolia RPC for x402 mirror reads |
@@ -188,7 +189,7 @@ For the OAuth token transition release, push at the step the header of `apps/web
 ## Architecture
 
 - **Next.js 16** with App Router
-- **Better Auth** with the `genericOAuth` plugin for scenario sign-in and step-up
+- **Better Auth** with the `genericOAuth` plugin for scenario sign-in and step-up. When an ID token includes `at_hash` alongside an access token, the callback checks the binding with the algorithm and public key that verified the ID token. An unsupported combination or mismatched digest rejects the sign-in. [OpenID Connect Token Hash Algorithms, draft 00](https://openid.net/specs/openid-connect-token-hash-algorithms-1_0-00.html#section-2).
 - **DPoP sign-in**: `genericOAuth` signs the code exchange and refresh with one key derived from `OAUTH_DPOP_KEY_SEED` and sends `dpop_jkt` on the authorization request. Userinfo, the agent bootstrap token exchange, validity pulls, and Proof-of-Human requests present the tokens with the same key. Sign-in does not use PAR: Zentity's PAR endpoint requires a `resource` indicator, which would change the access token audience
 - **shadcn/ui** for components
 - **SQLite** (via better-sqlite3) for session storage
@@ -251,7 +252,7 @@ The `/veripass` page implements a digital credential wallet with an OID4VP verif
 
 1. User selects a verifier scenario
 2. A DCQL query is built from the scenario's required claims
-3. A VP session is created with a JAR JWT signed using x5c chain (`client_id` is `x509_hash:<leaf certificate thumbprint>`). The session row stores the signed request, and the wallet can fetch it once from `/api/oid4vp/request` before the session expires.
+3. A VP session is created with a JAR JWT signed using x5c chain (`client_id` is `x509_hash:<leaf certificate thumbprint>`). The session row stores the signed request, and the wallet can fetch it once from `/api/oid4vp/request` before the session expires. VeriPass clears the stored response decryption key when verification succeeds or fails. Requests after the five-minute deadline are rejected. A once-per-minute Vercel cron clears keys for abandoned sessions, including when no wallet returns. The minute schedule requires Vercel Pro or Enterprise. Other hosts must schedule the same authenticated GET to `/api/cron/expire-vp-sessions`.
 4. The wallet selects disclosures matching the query and creates a VP token
 5. The verifier receives the `direct_post.jwt` response (JARM with ECDH-ES P-256 encryption)
 6. The SD-JWT presentation is verified (see below), with the session's `client_id` as the expected KB-JWT audience

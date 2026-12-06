@@ -195,7 +195,7 @@ describe("POST /api/oid4vp/response", () => {
 
   beforeEach(() => {
     mocks.getVpSessionByState.mockReset();
-    mocks.updateVpSession.mockReset();
+    mocks.updateVpSession.mockReset().mockResolvedValue(true);
     vi.stubGlobal("fetch", vi.fn(statusListResponse));
   });
 

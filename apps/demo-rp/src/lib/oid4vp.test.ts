@@ -92,6 +92,48 @@ describe("VP session request objects", () => {
     await expect(consumeSignedRequest(sessionId)).resolves.toBeNull();
   });
 
+  it.each(["verified", "failed"] as const)(
+    "erases the private key when verification is %s",
+    async (status) => {
+      const { sessionId, row } = await createSession();
+      expect(row?.encryptionKey).toBeTruthy();
+      const { updateVpSession } = await import("./oid4vp");
+      await expect(updateVpSession(sessionId, { status })).resolves.toBe(true);
+      await expect(
+        updateVpSession(sessionId, { status: "failed" })
+      ).resolves.toBe(false);
+      expect(
+        await database.current?.select().from(vpSessions).get()
+      ).toMatchObject({ status, encryptionKey: "" });
+    }
+  );
+
+  it("sweeps abandoned sessions and keeps live decryption keys", async () => {
+    const abandoned = await createSession();
+    const live = await createSession();
+    await database.current
+      ?.update(vpSessions)
+      .set({ expiresAt: new Date(0) })
+      .where(eq(vpSessions.id, abandoned.sessionId));
+    const { eraseExpiredVpKeys } = await import("./oid4vp");
+    await eraseExpiredVpKeys();
+    const rows = await database.current?.select().from(vpSessions);
+    expect(rows).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: abandoned.sessionId,
+          status: "expired",
+          encryptionKey: "",
+        }),
+        expect.objectContaining({
+          id: live.sessionId,
+          status: "pending",
+          encryptionKey: live.row?.encryptionKey,
+        }),
+      ])
+    );
+  });
+
   it("does not serve the request object after the session expires", async () => {
     const { sessionId } = await createSession();
     await database.current
@@ -101,5 +143,8 @@ describe("VP session request objects", () => {
     const { consumeSignedRequest } = await import("./oid4vp");
 
     await expect(consumeSignedRequest(sessionId)).resolves.toBeNull();
+    expect(
+      await database.current?.select().from(vpSessions).get()
+    ).toMatchObject({ status: "expired", encryptionKey: "" });
   });
 });

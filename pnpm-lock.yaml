@@ -224,6 +224,9 @@ importers:
       '@libsql/client':
         specifier: ^0.18.0
         version: 0.18.0
+      '@noble/hashes':
+        specifier: 2.4.0
+        version: 2.4.0
       '@sd-jwt/core':
         specifier: ^0.25.0
         version: 0.25.0

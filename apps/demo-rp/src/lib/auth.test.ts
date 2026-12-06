@@ -16,7 +16,6 @@ import { user } from "./db/schema";
 const authMocks = vi.hoisted(() => ({
   betterAuth: vi.fn((config) => config),
   createOpenIdTokenVerifier: vi.fn(),
-  decodeProtectedHeader: vi.fn(),
   dpopClient: { keyPair: {} },
   dpopKeyPair: { privateKey: {}, publicKey: {} },
   drizzleAdapter: vi.fn(() => ({ adapter: true })),
@@ -47,10 +46,6 @@ vi.mock("better-auth/plugins", () => ({
 vi.mock("@zentity/sdk/rp", () => ({
   createOpenIdTokenVerifier: authMocks.createOpenIdTokenVerifier,
   fetchUserInfo: authMocks.fetchUserInfo,
-}));
-
-vi.mock("jose", () => ({
-  decodeProtectedHeader: authMocks.decodeProtectedHeader,
 }));
 
 vi.mock("@/lib/db/connection", () => ({
@@ -174,8 +169,9 @@ describe("getAuth provider userinfo", () => {
         at_hash: "wrong-hash",
         sub: "pairwise-sub",
       },
+      protectedHeader: { alg: "EdDSA" },
+      key: { algorithm: { name: "Ed25519" } },
     });
-    authMocks.decodeProtectedHeader.mockReturnValue({ alg: "RS256" });
     vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
       new Response(
         JSON.stringify({
