@@ -19,10 +19,7 @@ import {
   connectWalletIfNeeded,
   revokeWalletConnection,
 } from "../helpers/connect-wallet";
-import {
-  approveAttestationPrompts,
-  confirmTransactionIfPrompted,
-} from "../helpers/wallet-popup";
+import { confirmTransactionIfPrompted } from "../helpers/wallet-popup";
 
 const WELCOME_HEADING_PATTERN = /welcome/i;
 const SIGNATURE_PATTERN = /^0x[0-9a-f]{130}$/;
@@ -113,7 +110,7 @@ test.describe("MetaMask wallet (Hardhat)", () => {
     expect(await transactionHash).toMatch(TRANSACTION_HASH_PATTERN);
   });
 
-  test("submits an attestation in a SIWE session through MetaMask", async ({
+  test("attests and revokes an identity in a MetaMask SIWE session", async ({
     context,
     page,
     wallet,
@@ -177,12 +174,44 @@ test.describe("MetaMask wallet (Hardhat)", () => {
       .or(page.getByRole("button", { name: UPDATE_ATTESTATION_BUTTON }));
     await expect(submitButton).toBeVisible({ timeout: 60_000 });
     await submitButton.click();
-    await approveAttestationPrompts(wallet);
+    await wallet.sign();
+    expect(await confirmTransactionIfPrompted(wallet, context, 30_000)).toBe(
+      true
+    );
 
     await expect(
       page
         .getByText(ATTESTED_ON_TEXT, { exact: false })
         .or(page.getByText(TRANSACTION_PENDING_TEXT, { exact: false }))
     ).toBeVisible({ timeout: 120_000 });
+
+    const registryStatus = () =>
+      page.request.get(appUrl("/api/trpc/compliantToken.isAttested"), {
+        params: {
+          input: JSON.stringify({
+            networkId: "hardhat",
+            address: signer.address,
+          }),
+        },
+      });
+    const active = await registryStatus();
+    expect(active.ok()).toBe(true);
+    expect(await active.json()).toMatchObject({
+      result: { data: { status: "attested" } },
+    });
+
+    const revoked = await page.request.post(
+      appUrl("/api/trpc/identity.selfRevoke"),
+      {
+        data: { reason: "Hardhat revocation test" },
+        headers: { Origin: origin },
+      }
+    );
+    expect(revoked.ok()).toBe(true);
+    const inactive = await registryStatus();
+    expect(inactive.ok()).toBe(true);
+    expect(await inactive.json()).toMatchObject({
+      result: { data: { status: "not_attested" } },
+    });
   });
 });

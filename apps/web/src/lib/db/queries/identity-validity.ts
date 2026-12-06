@@ -269,30 +269,30 @@ export async function createIdentityValidityDeliveries(
   >,
   executor: DbExecutor = db
 ): Promise<void> {
-  if (deliveries.length === 0) {
-    return;
+  const batchSize = 100;
+  for (let index = 0; index < deliveries.length; index += batchSize) {
+    const batch = deliveries.slice(index, index + batchSize);
+    await executor
+      .insert(identityValidityDeliveries)
+      .values(
+        batch.map((delivery) => ({
+          eventId: delivery.eventId,
+          userId: delivery.userId,
+          target: delivery.target,
+          targetKey: delivery.targetKey,
+          status: delivery.status ?? "pending",
+          availableAt: delivery.availableAt,
+        }))
+      )
+      .onConflictDoNothing({
+        target: [
+          identityValidityDeliveries.eventId,
+          identityValidityDeliveries.target,
+          identityValidityDeliveries.targetKey,
+        ],
+      })
+      .run();
   }
-
-  await executor
-    .insert(identityValidityDeliveries)
-    .values(
-      deliveries.map((delivery) => ({
-        eventId: delivery.eventId,
-        userId: delivery.userId,
-        target: delivery.target,
-        targetKey: delivery.targetKey,
-        status: delivery.status ?? "pending",
-        availableAt: delivery.availableAt,
-      }))
-    )
-    .onConflictDoNothing({
-      target: [
-        identityValidityDeliveries.eventId,
-        identityValidityDeliveries.target,
-        identityValidityDeliveries.targetKey,
-      ],
-    })
-    .run();
 }
 
 export async function listIdentityValidityDeliveriesForEvent(

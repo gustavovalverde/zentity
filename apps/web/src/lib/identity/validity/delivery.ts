@@ -6,7 +6,7 @@ import type {
   ValidityDeliveryTarget,
 } from "@/lib/db/schema/identity";
 
-import { and, desc, eq, ne } from "drizzle-orm";
+import { and, desc, eq, ne, or, sql } from "drizzle-orm";
 
 import {
   writeMirrorCompliance,
@@ -18,7 +18,10 @@ import {
 } from "@/lib/blockchain/attestation/providers";
 import { getBaseSepoliaMirrorConfig } from "@/lib/blockchain/networks";
 import { type DbExecutor, db } from "@/lib/db/connection";
-import { getBlockchainAttestationById } from "@/lib/db/queries/attestation";
+import {
+  adoptLegacyRegistryIssuance,
+  getBlockchainAttestationById,
+} from "@/lib/db/queries/attestation";
 import {
   denyPendingCibaRequest,
   listPendingCibaRequestIdsByUserId,
@@ -90,8 +93,10 @@ function registryRevocationTargets(
 
 async function buildRevocationDeliveryTargets(
   userId: string,
+  occurredAt: string,
   executor: DbExecutor = db
 ): Promise<DeliveryTargetDescriptor[]> {
+  const nowSeconds = Math.floor(Date.parse(occurredAt) / 1000);
   const mirrorEnabled = Boolean(getBaseSepoliaMirrorConfig());
   const [
     issuedCredentials,
@@ -117,7 +122,11 @@ async function buildRevocationDeliveryTargets(
       .where(
         and(
           eq(blockchainAttestations.userId, userId),
-          ne(blockchainAttestations.status, "revoked")
+          ne(blockchainAttestations.status, "revoked"),
+          or(
+            eq(blockchainAttestations.status, "confirmed"),
+            sql`coalesce(${blockchainAttestations.permitDeadline}, unixepoch(${blockchainAttestations.updatedAt}) + 3600) >= ${nowSeconds}`
+          )
         )
       )
       .all(),
@@ -230,7 +239,11 @@ export async function scheduleValidityDeliveries(
           Boolean(getBaseSepoliaMirrorConfig())
         );
       } else {
-        targets = await buildRevocationDeliveryTargets(event.userId, executor);
+        targets = await buildRevocationDeliveryTargets(
+          event.userId,
+          event.createdAt,
+          executor
+        );
       }
       break;
     case "verified":
@@ -261,7 +274,12 @@ export async function scheduleValidityDeliveries(
     if (target.target === "blockchain_attestation_revocation") {
       await executor
         .update(blockchainAttestations)
-        .set({ status: "revocation_pending" })
+        .set({
+          status: "revocation_pending",
+          confirmedAt: sql`CASE WHEN ${blockchainAttestations.status} = 'confirmed'
+            THEN coalesce(${blockchainAttestations.confirmedAt}, ${blockchainAttestations.updatedAt})
+            ELSE ${blockchainAttestations.confirmedAt} END`,
+        })
         .where(
           and(
             eq(blockchainAttestations.id, target.targetKey),
@@ -325,17 +343,28 @@ async function deliverBlockchainAttestationRevocation(
 
   const provider = createProvider(attestation.networkId);
   const active = await provider.getAttestationStatus(attestation.walletAddress);
+  const registry = {
+    commitment: active.proofSetHash,
+    chainAttestationId: String(active.attestationId),
+  };
+  const issuance =
+    active.isAttested &&
+    attestation.confirmedAt &&
+    !attestation.issuedCommitment
+      ? await adoptLegacyRegistryIssuance(attestation, registry)
+      : attestation;
+
   if (
     active.isAttested &&
-    attestation.issuedCommitment === active.proofSetHash &&
-    (!attestation.chainAttestationId ||
-      attestation.chainAttestationId === String(active.attestationId))
+    issuance?.issuedCommitment === registry.commitment &&
+    (!issuance.chainAttestationId ||
+      issuance.chainAttestationId === registry.chainAttestationId)
   ) {
-    const result = await provider.revokeAttestation(attestation.walletAddress);
-    if (result.status === "failed") {
-      throw new Error(result.error ?? "Registry revocation failed");
-    }
-  } else {
+    await provider.revokeAttestation(
+      attestation.walletAddress,
+      active.attestationId
+    );
+  } else if (!(attestation.confirmedAt || attestation.chainAttestationId)) {
     const nonceStillValid =
       attestation.permitNonce === null ||
       active.nonce <= BigInt(attestation.permitNonce);
@@ -344,11 +373,6 @@ async function deliverBlockchainAttestationRevocation(
       Math.floor(Date.parse(attestation.updatedAt) / 1000) + 3600;
     if (nonceStillValid && active.blockTimestamp <= BigInt(deadline)) {
       return "awaiting_permit";
-    }
-    if (active.isAttested && !attestation.issuedCommitment) {
-      throw new Error(
-        "Cannot attribute the active registry attestation to a legacy issuance"
-      );
     }
   }
 

@@ -31,7 +31,7 @@
     "@tanstack/react-query": "^5.107.2",
     "@x402/core": "^2.31.0",
     "@x402/evm": "^2.31.0",
-    "@zentity/contracts": "file:../web/vendor/zentity-contracts-79579c0.tgz",
+    "@zentity/contracts": "file:../web/vendor/zentity-contracts-a6a2eef.tgz",
     "@zentity/sdk": "workspace:*",
     "better-auth": "1.8.0-beta.12",
     "class-variance-authority": "^0.7.1",

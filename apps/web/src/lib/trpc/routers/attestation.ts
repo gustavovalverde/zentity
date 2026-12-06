@@ -41,8 +41,9 @@ import { db } from "@/lib/db/connection";
 import {
   getBlockchainAttestationById,
   getBlockchainAttestationByUserAndNetwork,
-  getBlockchainAttestationsByUserId,
+  getCurrentBlockchainAttestations,
   getRegistryIssuance,
+  getSubmittedBlockchainAttestation,
   hasPendingWalletRevocation,
   recordAttestationIssuance,
   updateBlockchainAttestationFailed,
@@ -93,15 +94,10 @@ export const attestationRouter = router({
     }),
   networks: protectedProcedure.query(async ({ ctx }) => {
     const networks = getEnabledNetworks();
-    const attestations =
-      (await getBlockchainAttestationsByUserId(ctx.userId)) ?? [];
-
-    const attestationMap = new Map<string, (typeof attestations)[number]>();
-    for (const attestation of attestations) {
-      if (!attestationMap.has(attestation.networkId)) {
-        attestationMap.set(attestation.networkId, attestation);
-      }
-    }
+    const attestations = await getCurrentBlockchainAttestations(ctx.userId);
+    const attestationMap = new Map(
+      attestations.map((attestation) => [attestation.networkId, attestation])
+    );
 
     return {
       networks: networks.map((network) => {
@@ -219,11 +215,6 @@ export const attestationRouter = router({
 
       const provider = createProvider(input.networkId);
 
-      const existing = await getBlockchainAttestationByUserAndNetwork(
-        ctx.userId,
-        input.networkId
-      );
-
       // Check on-chain status
       const chainStatus = await provider.getAttestationStatus(
         input.walletAddress
@@ -270,9 +261,11 @@ export const attestationRouter = router({
 
       // Block if there's a pending submission
       if (
-        existing?.status === "submitted" &&
-        existing.walletAddress.toLowerCase() ===
-          input.walletAddress.toLowerCase()
+        await getSubmittedBlockchainAttestation(
+          ctx.userId,
+          input.networkId,
+          input.walletAddress
+        )
       ) {
         throw new TRPCError({
           code: "CONFLICT",
@@ -497,10 +490,15 @@ export const attestationRouter = router({
   refresh: protectedProcedure
     .input(z.object({ networkId: z.string() }))
     .mutation(async ({ ctx, input }) => {
-      const attestation = await getBlockchainAttestationByUserAndNetwork(
-        ctx.userId,
-        input.networkId
-      );
+      const attestation =
+        (await getSubmittedBlockchainAttestation(
+          ctx.userId,
+          input.networkId
+        )) ??
+        (await getBlockchainAttestationByUserAndNetwork(
+          ctx.userId,
+          input.networkId
+        ));
 
       if (!attestation) {
         throw new TRPCError({

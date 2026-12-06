@@ -8,7 +8,9 @@ import {
   deleteBlockchainAttestationsByUserId,
   getAttestationEvidenceByUserAndVerification,
   getBlockchainAttestationByUserAndNetwork,
-  getBlockchainAttestationsByUserId,
+  getCurrentBlockchainAttestations,
+  getSubmittedBlockchainAttestation,
+  hasConfirmedBlockchainAttestation,
   recordAttestationIssuance,
   updateBlockchainAttestationConfirmed,
   updateBlockchainAttestationFailed,
@@ -74,16 +76,50 @@ describe("attestation queries", () => {
       blockNumber: 123,
     });
     await expect(
-      getBlockchainAttestationsByUserId(userId)
-    ).resolves.toMatchObject([
-      { id: replacement.id },
-      { id: attestation.id, status: "failed", walletAddress: "0xabc" },
-    ]);
+      getCurrentBlockchainAttestations(userId)
+    ).resolves.toMatchObject([{ id: replacement.id }]);
 
     await deleteBlockchainAttestationsByUserId(userId);
     await expect(
-      getBlockchainAttestationsByUserId(userId)
+      getCurrentBlockchainAttestations(userId)
     ).resolves.toHaveLength(0);
+  });
+
+  it("selects the confirmed issuance over newer permits for the same nonce", async () => {
+    const userId = await createTestUser();
+    const sepolia = {
+      userId,
+      walletAddress: "0xabc",
+      networkId: "sepolia",
+      chainId: 11_155_111,
+      permitNonce: "3",
+    };
+    const [confirmed, submitted] = await db
+      .insert(blockchainAttestations)
+      .values([
+        { ...sepolia, status: "confirmed", chainAttestationId: "19" },
+        { ...sepolia, status: "submitted", txHash: "0xtx" },
+        { ...sepolia, status: "pending" },
+        { ...sepolia, status: "failed" },
+        { ...sepolia, networkId: "hardhat", chainId: 31_337 },
+      ])
+      .returning();
+
+    await expect(
+      getBlockchainAttestationByUserAndNetwork(userId, "sepolia")
+    ).resolves.toMatchObject({ id: confirmed?.id });
+    await expect(
+      getSubmittedBlockchainAttestation(userId, "sepolia")
+    ).resolves.toMatchObject({ id: submitted?.id });
+    await expect(hasConfirmedBlockchainAttestation(userId)).resolves.toBe(true);
+    const current = await getCurrentBlockchainAttestations(userId);
+    expect(current).toHaveLength(2);
+    expect(current).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ networkId: "sepolia", id: confirmed?.id }),
+        expect.objectContaining({ networkId: "hardhat", status: "pending" }),
+      ])
+    );
   });
 
   it("preserves evidence on consent-only and partial policy updates", async () => {

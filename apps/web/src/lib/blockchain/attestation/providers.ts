@@ -23,7 +23,10 @@ import {
   identityRegistryAbi,
 } from "@zentity/contracts";
 import {
+  BaseError,
   type ContractFunctionArgs,
+  ContractFunctionRevertedError,
+  ContractFunctionZeroDataError,
   createWalletClient,
   decodeFunctionData,
   http,
@@ -71,23 +74,6 @@ interface PermitInput {
 export interface PermitResult {
   encryptedAttributes: EncryptedIdentityAttributes;
   permit: AttestPermitData;
-}
-
-export type AttestationErrorCode =
-  | "ALREADY_ATTESTED"
-  | "CONTRACT"
-  | "ENCRYPTION"
-  | "INSUFFICIENT_FUNDS"
-  | "NETWORK"
-  | "NOT_ATTESTED"
-  | "ONLY_REGISTRAR"
-  | "UNKNOWN";
-
-export interface AttestationResult {
-  error?: string;
-  errorCode?: AttestationErrorCode;
-  status: "submitted" | "failed";
-  txHash?: string;
 }
 
 export interface AttestationStatus {
@@ -160,7 +146,10 @@ export interface IAttestationProvider {
   getWalletClient(): ReturnType<AttestationProvider["getWalletClient"]>;
   readonly networkId: string;
   readonly networkName: string;
-  revokeAttestation(userAddress: string): Promise<AttestationResult>;
+  revokeAttestation(
+    userAddress: string,
+    expectedAttestationId: bigint
+  ): Promise<void>;
   signPermit(params: PermitInput): Promise<PermitResult>;
   validateAttestationTransaction(params: {
     txHash: string;
@@ -442,15 +431,49 @@ export class AttestationProvider implements IAttestationProvider {
     };
   }
 
-  /** Registrar-initiated revocation via revokeIdentityFor */
-  async revokeAttestation(userAddress: string): Promise<AttestationResult> {
+  async revokeAttestation(
+    userAddress: string,
+    expectedAttestationId: bigint
+  ): Promise<void> {
     const client = this.getWalletClient();
-    const txHash = await client.writeContract({
+    const wallet = userAddress as `0x${string}`;
+    const registry = {
       address: this.getContractAddress(),
       abi: identityRegistryAbi,
-      functionName: "revokeIdentityFor",
-      args: [userAddress as `0x${string}`],
-    });
+    } as const;
+
+    let supportsGuardedRevocation = true;
+    try {
+      // ID zero always returns false on a registry with guarded revocation.
+      await client.simulateContract({
+        ...registry,
+        functionName: "revokeIdentityForAttestation",
+        args: [wallet, 0n],
+      });
+    } catch (error) {
+      const selectorMissing =
+        error instanceof BaseError &&
+        error.walk(
+          (cause) =>
+            cause instanceof ContractFunctionZeroDataError ||
+            (cause instanceof ContractFunctionRevertedError &&
+              cause.raw === "0x")
+        );
+      if (!selectorMissing) {
+        throw error;
+      }
+      supportsGuardedRevocation = false;
+    }
+
+    const txHash = await client.writeContract(
+      supportsGuardedRevocation
+        ? {
+            ...registry,
+            functionName: "revokeIdentityForAttestation",
+            args: [wallet, expectedAttestationId],
+          }
+        : { ...registry, functionName: "revokeIdentityFor", args: [wallet] }
+    );
     const receipt = await client.waitForTransactionReceipt({
       hash: txHash,
       timeout: 60_000,
@@ -458,7 +481,6 @@ export class AttestationProvider implements IAttestationProvider {
     if (receipt.status !== "success") {
       throw new Error("Registry revocation reverted");
     }
-    return { status: "submitted", txHash };
   }
 }
 

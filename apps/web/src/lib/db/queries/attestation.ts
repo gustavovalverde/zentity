@@ -3,7 +3,7 @@ import type {
   BlockchainAttestation,
 } from "../schema/identity";
 
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, exists, inArray, isNull, sql } from "drizzle-orm";
 import { getAddress } from "viem";
 
 import {
@@ -207,6 +207,19 @@ export async function getCurrentMirrorComplianceLevel(
   return COMPLIANCE_ONCHAIN_TIERS.none;
 }
 
+const attestationOrder = [
+  sql`CASE ${blockchainAttestations.status}
+    WHEN 'confirmed' THEN 0
+    WHEN 'submitted' THEN 1
+    ELSE 2 END`,
+  sql`CASE WHEN ${blockchainAttestations.status} = 'confirmed'
+    THEN length(${blockchainAttestations.chainAttestationId}) END DESC`,
+  sql`CASE WHEN ${blockchainAttestations.status} = 'confirmed'
+    THEN ${blockchainAttestations.chainAttestationId} END DESC`,
+  desc(blockchainAttestations.createdAt),
+  sql`${blockchainAttestations}.rowid DESC`,
+];
+
 export async function getBlockchainAttestationByUserAndNetwork(
   userId: string,
   networkId: string
@@ -220,28 +233,87 @@ export async function getBlockchainAttestationByUserAndNetwork(
         eq(blockchainAttestations.networkId, networkId)
       )
     )
-    .orderBy(
-      desc(blockchainAttestations.createdAt),
-      sql`${blockchainAttestations}.rowid DESC`
-    )
+    .orderBy(...attestationOrder)
     .limit(1)
     .get();
 
   return row ?? null;
 }
 
-export async function getBlockchainAttestationsByUserId(
+export async function getCurrentBlockchainAttestations(
   userId: string
 ): Promise<BlockchainAttestation[]> {
+  const candidates = db
+    .select({
+      id: blockchainAttestations.id,
+      rank: sql`row_number() over (
+        partition by ${blockchainAttestations.networkId}
+        order by ${sql.join(attestationOrder, sql`, `)}
+      )`.as("issuance_rank"),
+    })
+    .from(blockchainAttestations)
+    .where(eq(blockchainAttestations.userId, userId))
+    .as("candidates");
+
   return await db
     .select()
     .from(blockchainAttestations)
-    .where(eq(blockchainAttestations.userId, userId))
+    .where(
+      inArray(
+        blockchainAttestations.id,
+        db
+          .select({ id: candidates.id })
+          .from(candidates)
+          .where(eq(candidates.rank, 1))
+      )
+    )
+    .orderBy(desc(blockchainAttestations.createdAt))
+    .all();
+}
+
+export async function hasConfirmedBlockchainAttestation(
+  userId: string
+): Promise<boolean> {
+  const confirmed = db
+    .select({ id: blockchainAttestations.id })
+    .from(blockchainAttestations)
+    .where(
+      and(
+        eq(blockchainAttestations.userId, userId),
+        eq(blockchainAttestations.status, "confirmed")
+      )
+    );
+  const row = await db.get<{ found: number }>(
+    sql`select ${exists(confirmed)} as found`
+  );
+  return row?.found === 1;
+}
+
+export async function getSubmittedBlockchainAttestation(
+  userId: string,
+  networkId: string,
+  walletAddress?: string
+): Promise<BlockchainAttestation | null> {
+  const row = await db
+    .select()
+    .from(blockchainAttestations)
+    .where(
+      and(
+        eq(blockchainAttestations.userId, userId),
+        eq(blockchainAttestations.networkId, networkId),
+        eq(blockchainAttestations.status, "submitted"),
+        walletAddress
+          ? sql`lower(${blockchainAttestations.walletAddress}) = ${walletAddress.toLowerCase()}`
+          : undefined
+      )
+    )
     .orderBy(
-      desc(blockchainAttestations.createdAt),
+      desc(blockchainAttestations.submittedAt),
       sql`${blockchainAttestations}.rowid DESC`
     )
-    .all();
+    .limit(1)
+    .get();
+  return row ?? null;
 }
 
 export async function getRegistryIssuance(
@@ -266,6 +338,42 @@ export async function getRegistryIssuance(
     )
     .get();
   return row ?? null;
+}
+
+export function adoptLegacyRegistryIssuance(
+  attestation: BlockchainAttestation,
+  registry: { commitment: string; chainAttestationId: string }
+): Promise<BlockchainAttestation | null> {
+  return db.transaction(async (tx) => {
+    const claimed = await getRegistryIssuance(
+      {
+        ...registry,
+        networkId: attestation.networkId,
+        walletAddress: attestation.walletAddress,
+      },
+      tx
+    );
+    if (claimed) {
+      return claimed.id === attestation.id ? claimed : null;
+    }
+
+    const adopted = await tx
+      .update(blockchainAttestations)
+      .set({
+        issuedCommitment: registry.commitment,
+        chainAttestationId: registry.chainAttestationId,
+      })
+      .where(
+        and(
+          eq(blockchainAttestations.id, attestation.id),
+          eq(blockchainAttestations.status, "revocation_pending"),
+          isNull(blockchainAttestations.issuedCommitment)
+        )
+      )
+      .returning()
+      .get();
+    return adopted ?? null;
+  });
 }
 
 export async function hasPendingWalletRevocation(

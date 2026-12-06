@@ -34,6 +34,8 @@ pnpm install --frozen-lockfile
 
 ## Confidential-chain contracts
 
-The web app and demo relying party install `zentity-contracts-79579c0.tgz` from this directory. The archive is from commit `79579c0` of `feat/attest-permit-without-cleartext` in the Zentity contracts repository. Its SHA-256 is `de28100a36385440ee3f484a7db3c0ac7cc2e4ad23b06bca38376b70b70ae7f7`.
+The web app and demo relying party install `zentity-contracts-a6a2eef.tgz` from this directory. The archive is from commit `a6a2eef93433a39ca4b92e5bdb66c0f35ccc4f9f` of `feat/guarded-revoke` in the Zentity contracts repository. Its SHA-256 is `16564e17f0467b4ea5e7e6f158a12124dc1008cf5cd31f4c3d1b76b60fdf1c2e`.
 
 This is the `@zentity/contracts` 0.10.0 candidate. Its package metadata still reports 0.9.0. When 0.10.0 is published, update both applications and the lockfile to use the published package. The confidential-chain deployment must use the version 3 registry and matching compliance contracts.
+
+Registries with `revokeIdentityForAttestation` check the issuance ID when a revocation transaction executes. Zentity uses `revokeIdentityFor` on earlier registries such as `79579c0`. On those deployments, a replacement mined between the worker’s registry read and the revocation transaction can still be revoked.

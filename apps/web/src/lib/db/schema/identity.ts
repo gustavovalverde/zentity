@@ -660,7 +660,7 @@ export const blockchainAttestations = sqliteTable(
     retryCount: integer("retry_count").notNull().default(0),
   },
   (table) => [
-    index("idx_attestations_user_id").on(table.userId),
+    index("idx_attestations_user_status").on(table.userId, table.status),
     index("idx_attestations_network").on(table.networkId),
     index("idx_attestations_status").on(table.status),
     index("idx_attestations_user_network_created").on(

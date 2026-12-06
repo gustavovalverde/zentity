@@ -11,7 +11,7 @@ import { and, eq } from "drizzle-orm";
 import { cache } from "react";
 
 import { db } from "@/lib/db/connection";
-import { getBlockchainAttestationsByUserId } from "@/lib/db/queries/attestation";
+import { hasConfirmedBlockchainAttestation } from "@/lib/db/queries/attestation";
 import { getActiveHumanityCredentials } from "@/lib/db/queries/humanity";
 import {
   getAccountIdentity,
@@ -160,11 +160,6 @@ async function getProofSummaries(
   }));
 }
 
-async function hasConfirmedAttestation(userId: string): Promise<boolean> {
-  const attestations = await getBlockchainAttestationsByUserId(userId);
-  return attestations.some((a) => a.status === "confirmed");
-}
-
 interface OcrClaimData {
   claimHashes?: {
     age?: string | null;
@@ -305,7 +300,7 @@ export const getVerificationReadModel = cache(
         getAccountIdentity(userId),
         getEncryptedAttributeTypesByUserId(userId),
         hasProfileSecret(userId),
-        hasConfirmedAttestation(userId),
+        hasConfirmedBlockchainAttestation(userId),
         getActiveHumanityCredentials(userId),
       ]);
 
