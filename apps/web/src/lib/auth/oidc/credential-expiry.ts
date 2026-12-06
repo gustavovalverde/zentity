@@ -85,6 +85,19 @@ export function getCredentialExpiryCap(): number | undefined {
   return getBoundEvidence()?.expiryCap;
 }
 
+export async function readCredentialDatabaseClock(): Promise<number> {
+  const { now } = await db.get<{ now: string }>(
+    sql`select ${isoTimestampNow} as now`
+  );
+  const time = Date.parse(now);
+  if (!Number.isFinite(time)) {
+    throw new APIError("INTERNAL_SERVER_ERROR", {
+      message: "Invalid database time for credential issuance",
+    });
+  }
+  return time;
+}
+
 export async function checkCredentialResponse(
   returned: unknown,
   adapter: DBAdapter
@@ -100,14 +113,10 @@ export async function checkCredentialResponse(
       const { iat, exp } = decodeJwt(jwt ?? "");
       if (
         iat !== undefined &&
-        exp === Math.min(iat + defaultLifetimeSeconds, evidence.expiryCap)
+        exp === Math.min(iat + defaultLifetimeSeconds, evidence.expiryCap) &&
+        exp * 1000 > (await readCredentialDatabaseClock())
       ) {
-        const { now } = await db.get<{ now: string }>(
-          sql`select ${isoTimestampNow} as now`
-        );
-        if (exp * 1000 > Date.parse(now)) {
-          return;
-        }
+        return;
       }
     }
     throw credentialEvidenceChanged();

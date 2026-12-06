@@ -100,6 +100,7 @@ import { clientMetadataExtension } from "@/lib/auth/oidc/client-metadata";
 import {
   checkCredentialResponse,
   getCredentialExpiryCap,
+  readCredentialDatabaseClock,
   recordCredentialExpiryCap,
 } from "@/lib/auth/oidc/credential-expiry";
 import {
@@ -2811,6 +2812,7 @@ export const auth = betterAuth({
         ? { resolveCredentialHeaders: createX5cHeaders(x5cChain) }
         : {}),
       statusList: { ttlSeconds: 300 },
+      credentialClock: readCredentialDatabaseClock,
       ...oidc4vciEvidenceOptions,
       ...(oidc4vciDeferredIssuance
         ? { deferredIssuance: oidc4vciDeferredIssuance }

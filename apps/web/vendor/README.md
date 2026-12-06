@@ -15,6 +15,8 @@ This directory holds packages that are not published to a public registry. Each 
 
 CIBA comes from the published `@better-auth/ciba` package. OpenID Connect for Identity Assurance (`verified_claims`) is implemented in Zentity itself as an OAuth provider claims extension, so it has no tarball.
 
+The [OIDC4VCI patch](patches/@better-auth__oidc4vci.patch) supplies the database clock to the vendored signer and caps the signed expiry at the evidence deadline. The signer uses one clock sample for `iat` and the default `exp`. The deferred endpoint consumes the transaction before signing, so using database time prevents an app clock that runs ahead from wasting a valid transaction. Remove the patch when the plugin provides both the `credentialClock` and `resolveCredentialExpiry` options.
+
 To rebuild the FPA tarball, use a clean Better Auth checkout at the recorded beta.11 commit and run `apps/web/scripts/rebuild-first-party-apps-vendor.sh [path-to-better-auth-beta11]`. This applies the tracked patch, installs the package's workspace dependencies, builds it, and writes only the FPA archive to `apps/web/vendor/`. The legacy `rebuild-vendor.sh` builds all four archives from the older fork branch. Use the following procedure for the three beta.10 archives.
 
 1. Check out the fork branch and run `pnpm install`.

@@ -72,7 +72,7 @@ overrides:
   'uuid@<11.1.1': 11.1.1
 
 patchedDependencies:
-  # Apply the evidence cap with the vendored signer's iat sample. Remove when replacing this tarball with F-vci.
+  # Use the database clock and evidence expiry cap in the vendored signer.
   '@better-auth/oidc4vci': apps/web/vendor/patches/@better-auth__oidc4vci.patch
   '@mapbox/node-pre-gyp@1.0.9': apps/web/patches/@mapbox__node-pre-gyp@1.0.9.patch
   '@tensorflow/tfjs-node@4.22.0': apps/web/patches/@tensorflow__tfjs-node@4.22.0.patch

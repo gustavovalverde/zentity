@@ -533,12 +533,17 @@ describe("OIDC4VCI wallet subjects", () => {
     async (evidence) => {
       vi.useFakeTimers({ toFake: ["Date"] });
       try {
+        const databaseClock = vi.spyOn(db, "get").mockResolvedValue({
+          now: new Date().toISOString(),
+        });
         const { expiresAt: documentExpiry } = await seedChipEvidence(
           new Date(Date.now() + 365 * MS_PER_DAY).toISOString()
         );
         const expiresAt =
           evidence === "humanity"
-            ? new Date(Date.parse(documentExpiry) - 5000).toISOString()
+            ? new Date(
+                Date.parse(documentExpiry) - 2 * MS_PER_DAY
+              ).toISOString()
             : documentExpiry;
         if (evidence === "humanity") {
           await seedHumanity(expiresAt);
@@ -546,6 +551,7 @@ describe("OIDC4VCI wallet subjects", () => {
         const wallet = await builtInWallet();
         const first = await issueToWallet(wallet);
         vi.setSystemTime(Date.now() + 60_000);
+        databaseClock.mockResolvedValue({ now: new Date().toISOString() });
         const second = await issueToWallet(wallet);
         const dayBoundary = new Date(expiresAt).setUTCHours(0, 0, 0, 0);
         expect(first.credentialClaims.exp).toBe(dayBoundary / 1000);
@@ -576,7 +582,6 @@ describe("OIDC4VCI wallet subjects", () => {
 
   it.each([false, true])(
     "keeps capped expiry at UTC midnight across a signing clock boundary (deferred=%s)",
-    { skip: supportsIssuanceContext },
     async (deferred) => {
       const { expiresAt } = await seedChipEvidence();
       const configurationId = deferred
@@ -600,17 +605,11 @@ describe("OIDC4VCI wallet subjects", () => {
       }
 
       const lastMillisecond = Math.floor(Date.now() / 1000) * 1000 + 999;
-      let advanced = false;
-      vi.spyOn(Date, "now").mockImplementation(() => {
-        if (advanced) {
-          return lastMillisecond + 1;
-        }
-        const stack = new Error("Locate the signer's clock read").stack;
-        if (stack?.includes("at signCredential ")) {
-          advanced = true;
-        }
-        return lastMillisecond;
-      });
+      vi.spyOn(db, "get")
+        .mockResolvedValueOnce({ now: new Date(lastMillisecond).toISOString() })
+        .mockResolvedValue({
+          now: new Date(lastMillisecond + 1).toISOString(),
+        });
 
       const response = transaction
         ? await pollDeferredCredential(
@@ -619,7 +618,6 @@ describe("OIDC4VCI wallet subjects", () => {
             transaction.transaction_id
           )
         : await requestCredential(accessToken, keyPair, configurationId);
-      expect(advanced).toBe(true);
       expect(response.status).toBe(200);
       const { credentials } = (await response.json()) as {
         credentials: { credential: string }[];
@@ -635,6 +633,64 @@ describe("OIDC4VCI wallet subjects", () => {
       ).toMatchObject([{ status: 0 }]);
     }
   );
+
+  it("collects a deferred credential when the app signing clock leads the database", async () => {
+    const cap = new Date().setUTCHours(48, 0, 0, 0);
+    await seedChipEvidence(new Date(cap + MS_PER_DAY / 2).toISOString());
+    const keyPair = await createTestDpopKeyPair();
+    const accessToken = await walletToken(
+      await builtInWallet(),
+      keyPair,
+      undefined,
+      DEFERRED_CONFIGURATION_ID
+    );
+    const pending = await requestCredential(
+      accessToken,
+      keyPair,
+      DEFERRED_CONFIGURATION_ID
+    );
+    expect(pending.status).toBe(202);
+    const { transaction_id: transactionId } = (await pending.json()) as {
+      transaction_id: string;
+    };
+
+    const appNow = Date.now;
+    const appClock = vi.spyOn(Date, "now").mockImplementation(() => {
+      const stack = new Error("Locate the signer's clock read").stack;
+      return stack?.includes("at signCredential ") ||
+        stack?.includes("at readCredentialClock ")
+        ? cap + 60_000
+        : appNow();
+    });
+
+    const response = await pollDeferredCredential(
+      accessToken,
+      keyPair,
+      transactionId
+    );
+    appClock.mockRestore();
+    expect(response.status).toBe(200);
+    const { credentials } = (await response.json()) as {
+      credentials: { credential: string }[];
+    };
+    const { iat, exp } = decodeJwt(
+      credentials[0]?.credential.split("~")[0] ?? ""
+    );
+    expect(exp).toBe(cap / 1000);
+    expect(iat).toBeLessThan(cap / 1000);
+    const retry = await pollDeferredCredential(
+      accessToken,
+      keyPair,
+      transactionId
+    );
+    expect(retry.status).toBe(400);
+    expect(await retry.json()).toMatchObject({
+      error: "invalid_transaction_id",
+    });
+    expect(
+      await db.select().from(oidc4vciIssuedCredentials).all()
+    ).toMatchObject([{ status: 0 }]);
+  });
 
   it("refuses issuance in the final partial UTC day of the evidence", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
@@ -652,7 +708,9 @@ describe("OIDC4VCI wallet subjects", () => {
       ).mockImplementationOnce(async (input) => {
         const bound = await bind(input);
         expect(bound).toBe(true);
-        vi.setSystemTime(startOfFinalDay);
+        vi.spyOn(db, "get").mockResolvedValueOnce({
+          now: new Date(startOfFinalDay).toISOString(),
+        });
         return bound;
       });
       const response = await requestCredential(accessToken, keyPair);
@@ -733,7 +791,9 @@ describe("OIDC4VCI wallet subjects", () => {
           ).mockImplementationOnce(async (input) => {
             const bound = await bind(input);
             expect(bound).toBe(true);
-            vi.setSystemTime(deadline);
+            vi.spyOn(db, "get").mockResolvedValueOnce({
+              now: deadline.toISOString(),
+            });
             return bound;
           });
         } else {
@@ -748,7 +808,7 @@ describe("OIDC4VCI wallet subjects", () => {
               ) {
                 signed = true;
                 vi.spyOn(db, "get").mockResolvedValueOnce({
-                  now: deadline.toISOString(),
+                  now: new Date(deadline.getTime() + 1).toISOString(),
                 });
               }
               return signature;
@@ -826,7 +886,7 @@ describe("OIDC4VCI wallet subjects", () => {
               ).toISOString(),
             });
           } else {
-            vi.setSystemTime(new Date(expiresAt));
+            vi.spyOn(db, "get").mockResolvedValue({ now: expiresAt });
           }
           return model;
         });
