@@ -6,6 +6,8 @@ import { eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { db } from "@/lib/db/connection";
+import { deleteExpiredAnonymousUsers } from "@/lib/db/queries/auth";
+import { users } from "@/lib/db/schema/auth";
 import {
   encryptedSecrets,
   pendingSecretUploads,
@@ -186,6 +188,42 @@ describe("secret blob uploads", () => {
     await expect(other.storeSecret(recent)).resolves.toMatchObject({
       secret: { id: recent.secretId },
     });
+  });
+
+  it("clears pending uploads only for the vault owner on reset", async () => {
+    const owner = await caller(userId);
+    await owner.storeSecret(await newUpload(userId));
+    const pending = await newUpload(userId);
+    const other = await newUpload(await createTestUser());
+
+    await owner.resetVault();
+
+    const remaining = await db.select().from(pendingSecretUploads).all();
+    expect(remaining.map(({ secretId }) => secretId)).toEqual([other.secretId]);
+    await expect(secretBlobExists(pending.blobRef)).resolves.toBe(false);
+    await expect(secretBlobExists(other.blobRef)).resolves.toBe(true);
+    await expect(owner.storeSecret(pending)).rejects.toMatchObject({
+      code: "BAD_REQUEST",
+    });
+  });
+
+  it("removes uploaded ciphertext when an incomplete sign-up expires", async () => {
+    const owner = await caller(userId);
+    const root = await newUpload(userId);
+    await owner.storeSecret(root);
+    const pending = await newUpload(userId);
+    await db
+      .update(users)
+      .set({ isAnonymous: true, createdAt: new Date(0) })
+      .where(eq(users.id, userId));
+
+    await expect(deleteExpiredAnonymousUsers(60_000)).resolves.toBe(1);
+
+    await expect(db.select().from(pendingSecretUploads).all()).resolves.toEqual(
+      []
+    );
+    await expect(secretBlobExists(root.blobRef)).resolves.toBe(false);
+    await expect(secretBlobExists(pending.blobRef)).resolves.toBe(false);
   });
 
   it("rejects a claim or conflict cleanup for another user's upload", async () => {

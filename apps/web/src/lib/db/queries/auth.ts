@@ -1,12 +1,17 @@
-import { and, desc, eq, isNotNull, lt, ne, or } from "drizzle-orm";
+import { and, desc, eq, isNotNull, lt, ne, or, type SQL } from "drizzle-orm";
 import { cache } from "react";
 import { getAddress, isAddress } from "viem";
 
 import { deletePairwiseSubjectsForUser } from "@/lib/auth/oidc/pairwise-subject-index";
 import { WALLET_EMAIL_DOMAIN } from "@/lib/auth/synthetic-email";
+import {
+  deleteRetiredSecretBlob,
+  runSecretBlobTransaction,
+} from "@/lib/privacy/secrets/uploads.server";
 
 import { db } from "../connection";
 import { accounts, users, walletAddresses } from "../schema/auth";
+import { deleteVaultSecrets } from "./privacy";
 
 /**
  * Updates a user's email, derives a display name from the local part,
@@ -151,20 +156,32 @@ export const userHasPassword = cache(async function userHasPassword(
   return Boolean(row.password && row.password.length > 0);
 });
 
+async function deleteUsersWithVaults(where: SQL | undefined): Promise<number> {
+  if (!where) {
+    throw new Error("User deletion requires a filter.");
+  }
+  const { blobIds, deleted } = await runSecretBlobTransaction(async (tx) => {
+    const userIds = tx.select({ id: users.id }).from(users).where(where);
+    const { blobIds } = await deleteVaultSecrets(userIds, tx);
+    const result = await tx.delete(users).where(where).run();
+    return { blobIds, deleted: result.rowsAffected ?? 0 };
+  });
+  for (const id of blobIds) {
+    await deleteRetiredSecretBlob(id);
+  }
+  return deleted;
+}
+
 /**
  * Reaps anonymous users older than `maxAgeMs`. Cascades sessions, accounts,
  * passkeys, wallet addresses, etc. via FK `ON DELETE CASCADE`. Used by the
  * scheduled cleanup cron to keep orphaned sign-up state bounded.
  */
-export async function deleteExpiredAnonymousUsers(
-  maxAgeMs: number
-): Promise<number> {
+export function deleteExpiredAnonymousUsers(maxAgeMs: number): Promise<number> {
   const cutoff = new Date(Date.now() - maxAgeMs);
-  const result = await db
-    .delete(users)
-    .where(and(eq(users.isAnonymous, true), lt(users.createdAt, cutoff)))
-    .run();
-  return result.rowsAffected ?? 0;
+  return deleteUsersWithVaults(
+    and(eq(users.isAnonymous, true), lt(users.createdAt, cutoff))
+  );
 }
 
 /**
@@ -200,16 +217,13 @@ export async function deleteStaleAnonymousUserByEmail(
   email: string,
   excludeUserId: string
 ): Promise<void> {
-  await db
-    .delete(users)
-    .where(
-      and(
-        eq(users.email, email),
-        eq(users.isAnonymous, true),
-        ne(users.id, excludeUserId)
-      )
+  await deleteUsersWithVaults(
+    and(
+      eq(users.email, email),
+      eq(users.isAnonymous, true),
+      ne(users.id, excludeUserId)
     )
-    .run();
+  );
 }
 
 /**
@@ -236,7 +250,7 @@ export async function deleteIncompleteSignup(userId: string): Promise<void> {
   //    - identityBundles, identityVerifications, identityVerificationJobs (identity)
   //    - attestationEvidence, attestationState (attestation)
   await deletePairwiseSubjectsForUser(userId);
-  await db.delete(users).where(eq(users.id, userId)).run();
+  await deleteUsersWithVaults(eq(users.id, userId));
 }
 
 /**

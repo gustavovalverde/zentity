@@ -277,7 +277,7 @@ export const secretsRouter = router({
       const metadata = input.metadata ?? null;
       const blobHash = input.blobHash.toLowerCase();
 
-      const replacedSecretIds = await runSecretBlobTransaction(async (tx) => {
+      const retiredBlobIds = await runSecretBlobTransaction(async (tx) => {
         const existing = await tx
           .select({
             id: encryptedSecrets.id,
@@ -320,11 +320,12 @@ export const secretsRouter = router({
           });
         }
 
-        let replaced: string[] = [];
+        let retired: string[] = [];
         if (existing && existing.id !== input.secretId) {
           if (isRoot) {
             // A new vault key orphans every secret wrapped under the old one.
-            replaced = await deleteVaultSecrets(ctx.userId, tx);
+            const retiredVault = await deleteVaultSecrets([ctx.userId], tx);
+            retired = retiredVault.blobIds;
           } else {
             await tx
               .delete(secretWrappers)
@@ -334,7 +335,7 @@ export const secretsRouter = router({
               .delete(encryptedSecrets)
               .where(eq(encryptedSecrets.id, existing.id))
               .run();
-            replaced = [existing.id];
+            retired = [existing.id];
           }
         }
 
@@ -384,16 +385,16 @@ export const secretsRouter = router({
           })
           .run();
 
-        return replaced;
+        return retired;
       });
 
-      if (!replacedSecretIds) {
+      if (!retiredBlobIds) {
         throw new TRPCError({
           code: "CONFLICT",
           message: "Your vault changed. Continue with the current vault.",
         });
       }
-      for (const id of replacedSecretIds) {
+      for (const id of retiredBlobIds) {
         await deleteRetiredSecretBlob(id);
       }
       if (replaceVaultRootId) {
@@ -596,14 +597,16 @@ export const secretsRouter = router({
     }
     await requireRecoveryFactorChange(ctx, "vault_reset");
 
-    const deletedSecretIds = await runSecretBlobTransaction((tx) =>
-      deleteVaultSecrets(ctx.userId, tx)
+    const { blobIds, hadSecrets } = await runSecretBlobTransaction(
+      async (tx) => {
+        await clearIdentityBundleFheKey(ctx.userId, tx);
+        return deleteVaultSecrets([ctx.userId], tx);
+      }
     );
-    await clearIdentityBundleFheKey(ctx.userId);
-    for (const id of deletedSecretIds) {
+    for (const id of blobIds) {
       await deleteRetiredSecretBlob(id);
     }
-    if (deletedSecretIds.length > 0) {
+    if (hadSecrets) {
       await notifyRecoveryFactorChange({
         notice: "vault_reset",
         userId: ctx.userId,

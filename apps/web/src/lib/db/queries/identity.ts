@@ -25,6 +25,10 @@ import {
   computeSecretBlobRef,
   secretBlobExists,
 } from "@/lib/privacy/secrets/storage.server";
+import {
+  deleteRetiredSecretBlob,
+  runSecretBlobTransaction,
+} from "@/lib/privacy/secrets/uploads.server";
 import { ProofType } from "@/lib/privacy/zk/proof-types";
 
 import { type DbExecutor, db } from "../connection";
@@ -50,6 +54,7 @@ import {
   signedClaims,
   zkChallenges,
 } from "../schema/privacy";
+import { deleteVaultSecrets } from "./privacy";
 
 export function isChipVerified(v: IdentityVerification | null): boolean {
   return v?.method === "nfc_chip" && v.status === "verified";
@@ -220,7 +225,7 @@ export async function resolveDedupKeyForUser(args: {
 }
 
 export async function deleteIdentityData(userId: string): Promise<void> {
-  await db.transaction(async (tx) => {
+  const { blobIds } = await runSecretBlobTransaction(async (tx) => {
     await tx
       .delete(pushSubscriptions)
       .where(eq(pushSubscriptions.userId, userId))
@@ -242,14 +247,7 @@ export async function deleteIdentityData(userId: string): Promise<void> {
       .delete(encryptedAttributes)
       .where(eq(encryptedAttributes.userId, userId))
       .run();
-    await tx
-      .delete(secretWrappers)
-      .where(eq(secretWrappers.userId, userId))
-      .run();
-    await tx
-      .delete(encryptedSecrets)
-      .where(eq(encryptedSecrets.userId, userId))
-      .run();
+    const retiredVault = await deleteVaultSecrets([userId], tx);
     await tx
       .delete(proofArtifacts)
       .where(eq(proofArtifacts.userId, userId))
@@ -279,7 +277,11 @@ export async function deleteIdentityData(userId: string): Promise<void> {
       .delete(identityBundles)
       .where(eq(identityBundles.userId, userId))
       .run();
+    return retiredVault;
   });
+  for (const id of blobIds) {
+    await deleteRetiredSecretBlob(id);
+  }
 }
 
 export const getIdentityBundleByUserId = cache(
@@ -643,8 +645,11 @@ export async function updateIdentityVerificationJobStatus(args: {
     .run();
 }
 
-export async function clearIdentityBundleFheKey(userId: string): Promise<void> {
-  await db
+export async function clearIdentityBundleFheKey(
+  userId: string,
+  executor: DbExecutor = db
+): Promise<void> {
+  await executor
     .update(identityBundles)
     .set({
       fheKeyId: null,

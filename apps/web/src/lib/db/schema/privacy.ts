@@ -224,7 +224,7 @@ export const pendingSecretUploads = sqliteTable(
   "pending_secret_uploads",
   {
     secretId: text("secret_id").primaryKey(),
-    // Account deletion leaves the upload for the sweeper to remove from disk.
+    // Let the sweeper find reservations left behind after user deletion.
     userId: text("user_id").notNull(),
     uploadId: text("upload_id").notNull(),
     uploadedAt: integer("uploaded_at").notNull(),

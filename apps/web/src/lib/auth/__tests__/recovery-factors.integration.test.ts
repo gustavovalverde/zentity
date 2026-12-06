@@ -29,8 +29,15 @@ import {
   verifications,
   walletAddresses,
 } from "@/lib/db/schema/auth";
-import { encryptedSecrets, secretWrappers } from "@/lib/db/schema/privacy";
-import { computeSecretBlobRef } from "@/lib/privacy/secrets/storage.server";
+import {
+  encryptedSecrets,
+  pendingSecretUploads,
+  secretWrappers,
+} from "@/lib/db/schema/privacy";
+import {
+  computeSecretBlobRef,
+  secretBlobExists,
+} from "@/lib/privacy/secrets/storage.server";
 import { receiveSecretBlob } from "@/lib/privacy/secrets/uploads.server";
 import { accountRouter } from "@/lib/trpc/routers/account";
 import { secretsRouter } from "@/lib/trpc/routers/secrets";
@@ -664,10 +671,14 @@ describe("recovery factor changes on a passkey account", () => {
 
       await caller.addWrapper({ secretId: rootId, ...RECOVERY_KEY_WRAPPER });
       await caller.removeCredential({ credentialId: "recovery_key" });
+      const abandoned = await uploadNewRoot(userId);
+      const replacement = await uploadNewRoot(userId);
       await caller.storeSecret({
-        ...(await uploadNewRoot(userId)),
+        ...replacement,
         replaceVaultRootId: rootId,
       });
+      await expect(secretBlobExists(abandoned.blobRef)).resolves.toBe(false);
+      await expect(secretBlobExists(replacement.blobRef)).resolves.toBe(true);
       await caller.resetVault();
 
       expect(await vaultRootId(userId)).toBeUndefined();
@@ -772,12 +783,20 @@ describe("recovery factor changes on a passkey account", () => {
 
     it("allows the account to be deleted", async () => {
       await createVault(userId);
+      const pending = await uploadNewRoot(userId);
 
       await expect(
         account(userId, session).deleteAccount({ confirmEmail: email })
       ).resolves.toEqual({ success: true });
       expect(await userExists(userId)).toBe(false);
       expect(await vaultRootId(userId)).toBeUndefined();
+      const reservation = await db
+        .select()
+        .from(pendingSecretUploads)
+        .where(eq(pendingSecretUploads.secretId, pending.secretId))
+        .get();
+      expect(reservation).toBeUndefined();
+      await expect(secretBlobExists(pending.blobRef)).resolves.toBe(false);
     });
 
     it("does not lend the sign-in to an OAuth access token", async () => {
@@ -1033,6 +1052,23 @@ describe("recovery factor changes on an account without a passkey", () => {
     expect(await userExists(userId)).toBe(true);
     expect(await vaultRootId(userId)).toBe(rootId);
     expect(await wrapperIds(rootId)).toHaveLength(2);
+  });
+
+  it("removes vault uploads when an administrator deletes the owner", async () => {
+    const userId = await createTestUser();
+    const adminId = await createTestUser();
+    await db.update(users).set({ role: "admin" }).where(eq(users.id, adminId));
+    const admin = await sessionSignedInWith(adminId, "opaque");
+    const pending = await uploadNewRoot(userId);
+
+    const response = await post("/admin/remove-user", { userId }, admin.cookie);
+
+    expect(response.status).toBe(200);
+    expect(await userExists(userId)).toBe(false);
+    await expect(db.select().from(pendingSecretUploads).all()).resolves.toEqual(
+      []
+    );
+    await expect(secretBlobExists(pending.blobRef)).resolves.toBe(false);
   });
 
   it("still sends a verification link to a session-less request", async () => {

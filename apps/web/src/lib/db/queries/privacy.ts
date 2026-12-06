@@ -12,7 +12,16 @@ import type {
 import crypto from "node:crypto";
 
 import { constantTimeEqual } from "better-auth/crypto";
-import { and, desc, eq, isNotNull, isNull, or } from "drizzle-orm";
+import {
+  and,
+  desc,
+  eq,
+  inArray,
+  isNotNull,
+  isNull,
+  or,
+  type SQLWrapper,
+} from "drizzle-orm";
 
 import { getCiphertextHmacKey } from "@/lib/privacy/primitives/derived-keys";
 import { encodeAad } from "@/lib/privacy/primitives/symmetric";
@@ -28,6 +37,7 @@ import {
   credentialBindingCommitments,
   encryptedAttributes,
   encryptedSecrets,
+  pendingSecretUploads,
   proofArtifacts,
   proofSessions,
   secretWrappers,
@@ -221,27 +231,34 @@ export async function detachVaultCredential(
 }
 
 /**
- * Delete every vault secret of a user with its wrappers and binding
- * commitments. Returns the deleted secret ids so their blobs can be removed.
+ * Delete each owner's vault and invalidate pending uploads in the same transaction.
+ * The caller can remove the retired blobs once its transaction commits.
  */
 export function deleteVaultSecrets(
-  userId: string,
+  userIds: readonly string[] | SQLWrapper,
   executor: Pick<typeof db, "transaction"> = db
-): Promise<string[]> {
+): Promise<{ blobIds: string[]; hadSecrets: boolean }> {
   return executor.transaction(async (tx) => {
     await tx
       .delete(credentialBindingCommitments)
-      .where(eq(credentialBindingCommitments.userId, userId))
+      .where(inArray(credentialBindingCommitments.userId, userIds))
       .run();
     await tx
       .delete(secretWrappers)
-      .where(eq(secretWrappers.userId, userId))
+      .where(inArray(secretWrappers.userId, userIds))
       .run();
-    const rows = await tx
+    const secrets = await tx
       .delete(encryptedSecrets)
-      .where(eq(encryptedSecrets.userId, userId))
+      .where(inArray(encryptedSecrets.userId, userIds))
       .returning({ id: encryptedSecrets.id });
-    return rows.map((row) => row.id);
+    const uploads = await tx
+      .delete(pendingSecretUploads)
+      .where(inArray(pendingSecretUploads.userId, userIds))
+      .returning({ id: pendingSecretUploads.secretId });
+    return {
+      blobIds: [...secrets, ...uploads].map(({ id }) => id),
+      hadSecrets: secrets.length > 0,
+    };
   });
 }
 

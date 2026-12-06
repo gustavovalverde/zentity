@@ -268,8 +268,8 @@ describe("crypto queries", () => {
 
     await expect(
       db.transaction(async (tx) => {
-        const deleted = await deleteVaultSecrets(userId, tx);
-        expect(deleted).toEqual(["secret-1"]);
+        const deleted = await deleteVaultSecrets([userId], tx);
+        expect(deleted).toEqual({ blobIds: ["secret-1"], hadSecrets: true });
         tx.rollback();
       })
     ).rejects.toThrow();
@@ -277,7 +277,10 @@ describe("crypto queries", () => {
       await getEncryptedSecretByUserAndType(userId, "VAULT")
     ).not.toBeNull();
 
-    await expect(deleteVaultSecrets(userId)).resolves.toEqual(["secret-1"]);
+    await expect(deleteVaultSecrets([userId])).resolves.toEqual({
+      blobIds: ["secret-1"],
+      hadSecrets: true,
+    });
     expect(await getEncryptedSecretByUserAndType(userId, "VAULT")).toBeNull();
   });
 });

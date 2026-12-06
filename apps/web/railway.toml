@@ -38,6 +38,8 @@
 #   NEXT_PUBLIC_COOP=same-origin
 #   BB_CRS_PATH=/var/lib/zentity/bb-crs
 #   SECRET_BLOB_DIR=/var/lib/zentity/web/secret-blobs
+#     - Every web instance must use the same persistent storage for this directory.
+#       Vault reads and upload cleanup need access to the same files.
 #
 # ── Optional ─────────────────────────────────────────────────────────────
 #   TRUSTED_ORIGINS=<comma-separated>      # additional CORS origins
