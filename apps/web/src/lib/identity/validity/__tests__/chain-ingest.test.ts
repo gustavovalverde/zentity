@@ -71,6 +71,7 @@ import {
 import { walletAddresses } from "@/lib/db/schema/auth";
 import {
   blockchainAttestations,
+  heldChainRevocations,
   identityBundles,
   identityValidityEvents,
 } from "@/lib/db/schema/identity";
@@ -82,6 +83,7 @@ import { recordChainAttestationConfirmed } from "../transition";
 const WALLET_ADDRESS = "0x0000000000000000000000000000000000000003";
 const REVOCATION_TX =
   "0x00000000000000000000000000000000000000000000000000000000000000aa";
+const REVOCATION_EVENT_ID = `${mockNetwork.chainId}:${mockNetwork.contracts.identityRegistry}:${REVOCATION_TX}:1`;
 const ISSUED_COMMITMENT = `0x${"a".repeat(64)}`;
 const ATTESTATION_TX =
   "0x00000000000000000000000000000000000000000000000000000000000000bb";
@@ -118,6 +120,7 @@ async function seedIssuance(
       walletAddress: WALLET_ADDRESS,
       networkId: mockNetwork.id,
       chainId: 11_155_111,
+      registryAddress: mockNetwork.contracts.identityRegistry,
       issuedVerificationId: verificationId,
       issuedCommitment: commitment,
       ...(chainAttestationId
@@ -240,7 +243,7 @@ describe("ingestChainValidityEvents", () => {
       db
         .select()
         .from(identityValidityEvents)
-        .where(eq(identityValidityEvents.sourceEventId, `${REVOCATION_TX}:1`))
+        .where(eq(identityValidityEvents.sourceEventId, REVOCATION_EVENT_ID))
         .get()
     ).resolves.toMatchObject({ userId: oldUserId });
   });
@@ -318,6 +321,224 @@ describe("ingestChainValidityEvents", () => {
     }
   });
 
+  it("adopts a unique legacy issuance before applying its registry revocation", async () => {
+    const userId = await createTestUser();
+    await seedIdentity(userId);
+    const [legacy] = await db
+      .insert(blockchainAttestations)
+      .values({
+        userId,
+        walletAddress: WALLET_ADDRESS,
+        networkId: mockNetwork.id,
+        chainId: mockNetwork.chainId,
+        registryAddress: mockNetwork.contracts.identityRegistry,
+        status: "confirmed",
+      })
+      .returning();
+    if (!legacy) {
+      throw new Error("Missing legacy test issuance");
+    }
+    mockGetLogs
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([log(REVOCATION_TX, 1)]);
+
+    await expect(
+      ingestChainValidityEvents({ networkId: mockNetwork.id, fromBlock: 10 })
+    ).resolves.toMatchObject({
+      transitionsCreated: 1,
+      skippedUnknownSubject: 0,
+    });
+    await expect(
+      db
+        .select()
+        .from(blockchainAttestations)
+        .where(eq(blockchainAttestations.id, legacy.id))
+        .get()
+    ).resolves.toMatchObject({
+      status: "revoked",
+      issuedCommitment: ISSUED_COMMITMENT,
+      chainAttestationId: "30",
+    });
+    await expect(
+      db
+        .select()
+        .from(identityBundles)
+        .where(eq(identityBundles.userId, userId))
+        .get()
+    ).resolves.toMatchObject({ validityStatus: "revoked" });
+  });
+
+  it("retains a revocation when the legacy issuance has no identifiable registry entry", async () => {
+    const userId = await createTestUser();
+    await seedIdentity(userId);
+    await db
+      .insert(blockchainAttestations)
+      .values({
+        userId,
+        walletAddress: WALLET_ADDRESS,
+        networkId: mockNetwork.id,
+        chainId: mockNetwork.chainId,
+        registryAddress: mockNetwork.contracts.identityRegistry,
+        status: "confirmed",
+      })
+      .run();
+    mockReadContract.mockResolvedValue(0n);
+    mockGetLogs
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([log(REVOCATION_TX, 1)]);
+
+    await expect(
+      ingestChainValidityEvents({ networkId: mockNetwork.id, fromBlock: 10 })
+    ).resolves.toMatchObject({
+      heldRevocations: 1,
+      skippedUnknownSubject: 0,
+      cursorAdvancedTo: 10,
+    });
+    await expect(
+      db.select().from(heldChainRevocations).get()
+    ).resolves.toMatchObject({
+      id: REVOCATION_EVENT_ID,
+      chainAttestationId: null,
+      commitment: null,
+    });
+    await expect(
+      db.select().from(blockchainAttestations).get()
+    ).resolves.toMatchObject({
+      reconciliationReason: "legacy_unmatched",
+      issuedCommitment: null,
+      revokedAt: null,
+    });
+    await expect(
+      ingestChainValidityEvents({ networkId: mockNetwork.id })
+    ).resolves.toMatchObject({ transitionsCreated: 0, eventsSeen: 0 });
+    await expect(
+      db.select().from(heldChainRevocations).get()
+    ).resolves.toMatchObject({ id: REVOCATION_EVENT_ID });
+  });
+
+  it("holds an ambiguous revocation past the cursor and replays its verified resolution", async () => {
+    const userId = await createTestUser();
+    const anotherUserId = await createTestUser();
+    const verificationId = await seedIdentity(userId);
+    await seedIdentity(anotherUserId);
+    const [legacy] = await db
+      .insert(blockchainAttestations)
+      .values(
+        [userId, anotherUserId].map((ownerId) => ({
+          userId: ownerId,
+          walletAddress: WALLET_ADDRESS,
+          networkId: mockNetwork.id,
+          chainId: mockNetwork.chainId,
+          registryAddress: mockNetwork.contracts.identityRegistry,
+          status: "confirmed" as const,
+        }))
+      )
+      .returning();
+    if (!legacy) {
+      throw new Error("Missing legacy test issuance");
+    }
+    mockGetLogs
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([log(REVOCATION_TX, 1)]);
+
+    await expect(
+      ingestChainValidityEvents({ networkId: mockNetwork.id, fromBlock: 10 })
+    ).resolves.toMatchObject({
+      heldRevocations: 1,
+      skippedUnknownSubject: 0,
+      cursorAdvancedTo: 10,
+    });
+    await expect(
+      db.select().from(heldChainRevocations).get()
+    ).resolves.toMatchObject({
+      chainAttestationId: "30",
+      commitment: ISSUED_COMMITMENT,
+    });
+    await expect(
+      db.select().from(blockchainAttestations).all()
+    ).resolves.toEqual(
+      new Array(2).fill(
+        expect.objectContaining({
+          status: "confirmed",
+          issuedCommitment: null,
+          reconciliationReason: "legacy_ambiguous",
+        })
+      )
+    );
+
+    await db
+      .update(blockchainAttestations)
+      .set({
+        chainAttestationId: "30",
+        issuedCommitment: ISSUED_COMMITMENT,
+        issuedVerificationId: verificationId,
+      })
+      .where(eq(blockchainAttestations.id, legacy.id))
+      .run();
+    await expect(
+      ingestChainValidityEvents({ networkId: mockNetwork.id })
+    ).resolves.toMatchObject({ transitionsCreated: 1, eventsSeen: 0 });
+    await expect(db.select().from(heldChainRevocations).all()).resolves.toEqual(
+      []
+    );
+    await expect(
+      db
+        .select()
+        .from(identityBundles)
+        .where(eq(identityBundles.userId, userId))
+        .get()
+    ).resolves.toMatchObject({ validityStatus: "revoked" });
+    await expect(
+      db
+        .select()
+        .from(identityBundles)
+        .where(eq(identityBundles.userId, anotherUserId))
+        .get()
+    ).resolves.toMatchObject({ validityStatus: "verified" });
+  });
+
+  it("starts a separate cursor for a replacement registry and leaves old issuances untouched", async () => {
+    const userId = await createTestUser();
+    const issuance = await seedIssuance(
+      userId,
+      await seedIdentity(userId),
+      ISSUED_COMMITMENT,
+      "30"
+    );
+    mockGetLogs.mockResolvedValueOnce([]).mockResolvedValueOnce([]);
+    await ingestChainValidityEvents({
+      networkId: mockNetwork.id,
+      fromBlock: 10,
+    });
+    const issuingRegistry = mockNetwork.contracts.identityRegistry;
+    mockNetwork.contracts.identityRegistry =
+      "0x0000000000000000000000000000000000000009";
+    try {
+      mockGetLogs
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([log(REVOCATION_TX, 1)]);
+      await expect(
+        ingestChainValidityEvents({ networkId: mockNetwork.id })
+      ).resolves.toMatchObject({
+        eventsSeen: 1,
+        skippedUnknownSubject: 1,
+        transitionsCreated: 0,
+      });
+      await expect(
+        db
+          .select()
+          .from(blockchainAttestations)
+          .where(eq(blockchainAttestations.id, issuance.id))
+          .get()
+      ).resolves.toMatchObject({
+        status: "confirmed",
+        registryAddress: issuingRegistry,
+      });
+    } finally {
+      mockNetwork.contracts.identityRegistry = issuingRegistry;
+    }
+  });
+
   it("treats a replayed revocation as a duplicate", async () => {
     const userId = await createTestUser();
     const issuance = await seedIssuance(
@@ -335,7 +556,7 @@ describe("ingestChainValidityEvents", () => {
         validityStatus: "revoked",
         source: "chain",
         sourceNetwork: mockNetwork.id,
-        sourceEventId: `${REVOCATION_TX}:1`,
+        sourceEventId: REVOCATION_EVENT_ID,
       })
       .run();
     mockGetLogs

@@ -3,7 +3,19 @@ import type {
   BlockchainAttestation,
 } from "../schema/identity";
 
-import { and, desc, eq, exists, inArray, isNull, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  exists,
+  gt,
+  inArray,
+  isNotNull,
+  isNull,
+  or,
+  sql,
+} from "drizzle-orm";
 import { getAddress } from "viem";
 
 import {
@@ -11,13 +23,17 @@ import {
   type ComplianceChecks,
   EMPTY_CHECKS,
 } from "@/lib/identity/verification/compliance";
+import { logger } from "@/lib/logging/logger";
 
 import { type DbExecutor, db } from "../connection";
 import { isoTimestampNow, walletAddresses } from "../schema/auth";
 import {
+  attestationDisplayOrder,
   attestationEvidence,
   blockchainAttestations,
   identityBundles,
+  identityValidityDeliveries,
+  identityValidityEvents,
   identityVerifications,
 } from "../schema/identity";
 import { verificationChecks } from "../schema/privacy";
@@ -208,16 +224,12 @@ export async function getCurrentMirrorComplianceLevel(
 }
 
 const attestationOrder = [
-  sql`CASE ${blockchainAttestations.status}
-    WHEN 'confirmed' THEN 0
-    WHEN 'submitted' THEN 1
-    ELSE 2 END`,
-  sql`CASE WHEN ${blockchainAttestations.status} = 'confirmed'
-    THEN length(${blockchainAttestations.chainAttestationId}) END DESC`,
-  sql`CASE WHEN ${blockchainAttestations.status} = 'confirmed'
-    THEN ${blockchainAttestations.chainAttestationId} END DESC`,
+  ...attestationDisplayOrder(
+    blockchainAttestations.status,
+    blockchainAttestations.chainAttestationId
+  ),
   desc(blockchainAttestations.createdAt),
-  sql`${blockchainAttestations}.rowid DESC`,
+  desc(blockchainAttestations.id),
 ];
 
 export async function getBlockchainAttestationByUserAndNetwork(
@@ -241,33 +253,47 @@ export async function getBlockchainAttestationByUserAndNetwork(
 }
 
 export async function getCurrentBlockchainAttestations(
-  userId: string
+  userId: string,
+  networkIds?: string[]
 ): Promise<BlockchainAttestation[]> {
-  const candidates = db
-    .select({
-      id: blockchainAttestations.id,
-      rank: sql`row_number() over (
-        partition by ${blockchainAttestations.networkId}
-        order by ${sql.join(attestationOrder, sql`, `)}
-      )`.as("issuance_rank"),
-    })
-    .from(blockchainAttestations)
-    .where(eq(blockchainAttestations.userId, userId))
-    .as("candidates");
+  const ids =
+    networkIds ??
+    (
+      await db
+        .selectDistinct({ id: blockchainAttestations.networkId })
+        .from(blockchainAttestations)
+        .where(eq(blockchainAttestations.userId, userId))
+        .all()
+    ).map(({ id }) => id);
 
+  const rows = await Promise.all(
+    ids.map((networkId) =>
+      getBlockchainAttestationByUserAndNetwork(userId, networkId)
+    )
+  );
+  return rows
+    .filter((row) => row !== null)
+    .sort((left, right) => right.createdAt.localeCompare(left.createdAt));
+}
+
+export async function listSubmittedBlockchainAttestations(
+  userId: string,
+  networkId: string,
+  afterId?: string
+): Promise<BlockchainAttestation[]> {
   return await db
     .select()
     .from(blockchainAttestations)
     .where(
-      inArray(
-        blockchainAttestations.id,
-        db
-          .select({ id: candidates.id })
-          .from(candidates)
-          .where(eq(candidates.rank, 1))
+      and(
+        eq(blockchainAttestations.userId, userId),
+        eq(blockchainAttestations.networkId, networkId),
+        eq(blockchainAttestations.status, "submitted"),
+        afterId ? gt(blockchainAttestations.id, afterId) : undefined
       )
     )
-    .orderBy(desc(blockchainAttestations.createdAt))
+    .orderBy(asc(blockchainAttestations.id))
+    .limit(25)
     .all();
 }
 
@@ -280,7 +306,8 @@ export async function hasConfirmedBlockchainAttestation(
     .where(
       and(
         eq(blockchainAttestations.userId, userId),
-        eq(blockchainAttestations.status, "confirmed")
+        eq(blockchainAttestations.status, "confirmed"),
+        isNull(blockchainAttestations.reconciliationReason)
       )
     );
   const row = await db.get<{ found: number }>(
@@ -292,7 +319,8 @@ export async function hasConfirmedBlockchainAttestation(
 export async function getSubmittedBlockchainAttestation(
   userId: string,
   networkId: string,
-  walletAddress?: string
+  walletAddress?: string,
+  registryAddress?: string
 ): Promise<BlockchainAttestation | null> {
   const row = await db
     .select()
@@ -302,6 +330,12 @@ export async function getSubmittedBlockchainAttestation(
         eq(blockchainAttestations.userId, userId),
         eq(blockchainAttestations.networkId, networkId),
         eq(blockchainAttestations.status, "submitted"),
+        registryAddress
+          ? eq(
+              blockchainAttestations.registryAddress,
+              registryAddress.toLowerCase()
+            )
+          : undefined,
         walletAddress
           ? sql`lower(${blockchainAttestations.walletAddress}) = ${walletAddress.toLowerCase()}`
           : undefined
@@ -316,13 +350,35 @@ export async function getSubmittedBlockchainAttestation(
   return row ?? null;
 }
 
+interface RegistryWallet {
+  chainId: number;
+  networkId: string;
+  registryAddress: string;
+  walletAddress: string;
+}
+
+interface RegistryIssuance extends RegistryWallet {
+  chainAttestationId: string;
+  commitment: string;
+}
+
+function registryWalletFilter(input: RegistryWallet, includeUnpinned = false) {
+  const registry = eq(
+    blockchainAttestations.registryAddress,
+    input.registryAddress.toLowerCase()
+  );
+  return and(
+    eq(blockchainAttestations.networkId, input.networkId),
+    eq(blockchainAttestations.chainId, input.chainId),
+    includeUnpinned
+      ? or(registry, isNull(blockchainAttestations.registryAddress))
+      : registry,
+    sql`lower(${blockchainAttestations.walletAddress}) = ${input.walletAddress.toLowerCase()}`
+  );
+}
+
 export async function getRegistryIssuance(
-  input: {
-    networkId: string;
-    walletAddress: string;
-    commitment: string;
-    chainAttestationId: string;
-  },
+  input: RegistryIssuance,
   executor: DbExecutor = db
 ): Promise<BlockchainAttestation | null> {
   const row = await executor
@@ -330,65 +386,230 @@ export async function getRegistryIssuance(
     .from(blockchainAttestations)
     .where(
       and(
-        eq(blockchainAttestations.networkId, input.networkId),
-        sql`lower(${blockchainAttestations.walletAddress}) = ${input.walletAddress.toLowerCase()}`,
+        registryWalletFilter(input),
         eq(blockchainAttestations.issuedCommitment, input.commitment),
-        sql`(${blockchainAttestations.chainAttestationId} IS NULL OR ${blockchainAttestations.chainAttestationId} = ${input.chainAttestationId})`
+        or(
+          isNull(blockchainAttestations.chainAttestationId),
+          eq(
+            blockchainAttestations.chainAttestationId,
+            input.chainAttestationId
+          )
+        )
       )
     )
     .get();
   return row ?? null;
 }
 
-export function adoptLegacyRegistryIssuance(
-  attestation: BlockchainAttestation,
-  registry: { commitment: string; chainAttestationId: string }
-): Promise<BlockchainAttestation | null> {
-  return db.transaction(async (tx) => {
-    const claimed = await getRegistryIssuance(
-      {
-        ...registry,
-        networkId: attestation.networkId,
-        walletAddress: attestation.walletAddress,
-      },
-      tx
+type ReconciliationReason = NonNullable<
+  BlockchainAttestation["reconciliationReason"]
+>;
+
+export async function holdRegistryIssuance(
+  id: string,
+  reason: ReconciliationReason,
+  executor: DbExecutor = db
+): Promise<void> {
+  const changed = await executor
+    .update(blockchainAttestations)
+    .set({
+      reconciliationReason: reason,
+      updatedAt: blockchainAttestations.updatedAt,
+    })
+    .where(
+      and(
+        eq(blockchainAttestations.id, id),
+        or(
+          isNull(blockchainAttestations.reconciliationReason),
+          // Ambiguity stays on hold until an operator verifies the issuance.
+          and(
+            eq(
+              blockchainAttestations.reconciliationReason,
+              "registry_unavailable"
+            ),
+            sql`${reason} != 'registry_unavailable'`
+          )
+        ),
+        sql`${blockchainAttestations.status} is not 'revoked'`
+      )
+    )
+    .run();
+  if (changed.rowsAffected) {
+    logger.warn(
+      { issuanceId: id, reason },
+      "Attestation reconciliation required"
     );
-    if (claimed) {
-      return claimed.id === attestation.id ? claimed : null;
+  }
+}
+
+export function reconcileRegistryIssuance(
+  input: RegistryWallet,
+  observation: Pick<
+    RegistryIssuance,
+    "chainAttestationId" | "commitment"
+  > | null,
+  expectedId?: string
+): Promise<
+  | { status: "matched"; attestation: BlockchainAttestation }
+  | { status: "held" | "unknown" }
+> {
+  return db.transaction(async (tx) => {
+    const claimed = observation
+      ? await getRegistryIssuance({ ...input, ...observation }, tx)
+      : null;
+    if (claimed && (!expectedId || claimed.id === expectedId)) {
+      return { status: "matched", attestation: claimed };
+    }
+
+    const legacy = await tx
+      .select()
+      .from(blockchainAttestations)
+      .where(
+        and(
+          registryWalletFilter(input, true),
+          isNull(blockchainAttestations.issuedCommitment)
+        )
+      )
+      .limit(2)
+      .all();
+    const [candidate] = legacy;
+
+    if (!candidate) {
+      return { status: "unknown" };
+    }
+    if (
+      legacy.length > 1 ||
+      candidate.reconciliationReason === "legacy_ambiguous"
+    ) {
+      // Mark every candidate in one write so a later account deletion cannot
+      // turn an ambiguous issuance into an apparently unique one.
+      const changed = await tx
+        .update(blockchainAttestations)
+        .set({
+          reconciliationReason: "legacy_ambiguous",
+          updatedAt: blockchainAttestations.updatedAt,
+        })
+        .where(
+          and(
+            registryWalletFilter(input, true),
+            isNull(blockchainAttestations.issuedCommitment),
+            sql`${blockchainAttestations.reconciliationReason} is not 'legacy_ambiguous'`
+          )
+        )
+        .run();
+      if (changed.rowsAffected) {
+        logger.warn(
+          { networkId: input.networkId, count: changed.rowsAffected },
+          "Ambiguous legacy attestation"
+        );
+      }
+      return { status: "held" };
+    }
+    if (expectedId && candidate.id !== expectedId) {
+      return { status: "unknown" };
+    }
+    if (!candidate.registryAddress) {
+      await holdRegistryIssuance(candidate.id, "registry_unavailable", tx);
+      return { status: "held" };
+    }
+    if (
+      !observation ||
+      claimed ||
+      (candidate.chainAttestationId &&
+        candidate.chainAttestationId !== observation.chainAttestationId) ||
+      candidate.status === "revoked" ||
+      !(candidate.status === "confirmed" || candidate.confirmedAt)
+    ) {
+      await holdRegistryIssuance(candidate.id, "legacy_unmatched", tx);
+      return { status: "held" };
     }
 
     const adopted = await tx
       .update(blockchainAttestations)
       .set({
-        issuedCommitment: registry.commitment,
-        chainAttestationId: registry.chainAttestationId,
+        issuedCommitment: observation.commitment,
+        chainAttestationId: observation.chainAttestationId,
+        reconciliationReason: null,
+        updatedAt: blockchainAttestations.updatedAt,
       })
-      .where(
-        and(
-          eq(blockchainAttestations.id, attestation.id),
-          eq(blockchainAttestations.status, "revocation_pending"),
-          isNull(blockchainAttestations.issuedCommitment)
-        )
-      )
+      .where(eq(blockchainAttestations.id, candidate.id))
       .returning()
       .get();
-    return adopted ?? null;
+    return { status: "matched", attestation: adopted };
   });
 }
 
+export async function listRegistryReconciliationHolds(afterId?: string) {
+  return await db
+    .select({
+      id: blockchainAttestations.id,
+      networkId: blockchainAttestations.networkId,
+      chainId: blockchainAttestations.chainId,
+      registryAddress: blockchainAttestations.registryAddress,
+      walletAddress: blockchainAttestations.walletAddress,
+      reason: blockchainAttestations.reconciliationReason,
+    })
+    .from(blockchainAttestations)
+    .where(
+      and(
+        isNotNull(blockchainAttestations.reconciliationReason),
+        afterId ? gt(blockchainAttestations.id, afterId) : undefined
+      )
+    )
+    .orderBy(asc(blockchainAttestations.id))
+    .limit(100)
+    .all();
+}
+
 export async function hasPendingWalletRevocation(
-  networkId: string,
-  address: string,
+  input: RegistryWallet,
   executor: DbExecutor = db
 ): Promise<boolean> {
+  const fanout = executor
+    .select({ id: identityValidityDeliveries.id })
+    .from(identityValidityDeliveries)
+    .innerJoin(
+      identityValidityEvents,
+      eq(identityValidityEvents.id, identityValidityDeliveries.eventId)
+    )
+    .where(
+      and(
+        eq(identityValidityDeliveries.userId, blockchainAttestations.userId),
+        eq(
+          identityValidityDeliveries.target,
+          "blockchain_attestation_revocation_fanout"
+        ),
+        inArray(identityValidityDeliveries.status, ["pending", "retrying"]),
+        sql`${blockchainAttestations.createdAt} <= ${identityValidityEvents.createdAt}`,
+        or(
+          eq(blockchainAttestations.status, "confirmed"),
+          sql`coalesce(${blockchainAttestations.permitDeadline}, unixepoch(${blockchainAttestations.updatedAt}) + 3600) >= unixepoch(${identityValidityEvents.createdAt})`
+        )
+      )
+    );
+
   const row = await executor
     .select({ id: blockchainAttestations.id })
     .from(blockchainAttestations)
     .where(
       and(
-        eq(blockchainAttestations.networkId, networkId),
-        sql`lower(${blockchainAttestations.walletAddress}) = ${address.toLowerCase()}`,
-        eq(blockchainAttestations.status, "revocation_pending")
+        eq(blockchainAttestations.networkId, input.networkId),
+        eq(blockchainAttestations.chainId, input.chainId),
+        or(
+          eq(
+            blockchainAttestations.registryAddress,
+            input.registryAddress.toLowerCase()
+          ),
+          isNull(blockchainAttestations.registryAddress)
+        ),
+        sql`lower(${blockchainAttestations.walletAddress}) = ${input.walletAddress.toLowerCase()}`,
+        or(
+          eq(blockchainAttestations.status, "revocation_pending"),
+          and(
+            sql`${blockchainAttestations.status} is not 'revoked'`,
+            exists(fanout)
+          )
+        )
       )
     )
     .get();
@@ -401,6 +622,7 @@ export function recordAttestationIssuance(input: {
   networkId: string;
   walletAddress: string;
   chainId: number;
+  registryAddress: string;
   verificationId: string;
   commitment: string;
   nonce: bigint;
@@ -426,10 +648,7 @@ export function recordAttestationIssuance(input: {
         )
       )
       .get();
-    if (
-      !valid ||
-      (await hasPendingWalletRevocation(input.networkId, wallet, tx))
-    ) {
+    if (!valid || (await hasPendingWalletRevocation(input, tx))) {
       return false;
     }
     await tx
@@ -440,6 +659,7 @@ export function recordAttestationIssuance(input: {
         networkId: input.networkId,
         walletAddress: wallet,
         chainId: input.chainId,
+        registryAddress: input.registryAddress.toLowerCase(),
         issuedVerificationId: input.verificationId,
         issuedCommitment: input.commitment,
         permitNonce: input.nonce.toString(),

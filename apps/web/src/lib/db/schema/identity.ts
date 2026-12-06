@@ -1,4 +1,4 @@
-import { sql } from "drizzle-orm";
+import { type SQLWrapper, sql } from "drizzle-orm";
 import {
   foreignKey,
   index,
@@ -58,6 +58,7 @@ export const validityDeliveryTargetEnum = [
   "oidc4vci_credential_status",
   "ciba_request_cancellation",
   "blockchain_attestation_revocation",
+  "blockchain_attestation_revocation_fanout",
   "mirror_compliance_write",
   "mirror_revocation_write",
   "rp_validity_notice",
@@ -273,6 +274,7 @@ export const identityValidityEvents = sqliteTable(
     sourceEventId: text("source_event_id"),
     sourceNetwork: text("source_network"),
     sourceBlockNumber: integer("source_block_number"),
+    registryRevocationCursor: text("registry_revocation_cursor"),
     triggeredBy: text("triggered_by"),
     reason: text("reason"),
     createdAt: text("created_at").notNull().default(isoTimestampNow),
@@ -619,6 +621,17 @@ export type AttestationStatus =
   | "revoked"
   | "revocation_pending";
 
+export function attestationDisplayOrder(
+  status: SQLWrapper,
+  chainAttestationId: SQLWrapper
+) {
+  return [
+    sql`case ${status} when 'confirmed' then 0 when 'submitted' then 1 else 2 end`,
+    sql`case when ${status} = 'confirmed' then length(${chainAttestationId}) end desc`,
+    sql`case when ${status} = 'confirmed' then ${chainAttestationId} end desc`,
+  ];
+}
+
 export const blockchainAttestations = sqliteTable(
   "blockchain_attestations",
   {
@@ -631,6 +644,10 @@ export const blockchainAttestations = sqliteTable(
     walletAddress: text("wallet_address").notNull(),
     networkId: text("network_id").notNull(),
     chainId: integer("chain_id").notNull(),
+    registryAddress: text("registry_address"),
+    reconciliationReason: text("reconciliation_reason", {
+      enum: ["registry_unavailable", "legacy_unmatched", "legacy_ambiguous"],
+    }),
     status: text("status", {
       enum: [
         "pending",
@@ -661,19 +678,48 @@ export const blockchainAttestations = sqliteTable(
   },
   (table) => [
     index("idx_attestations_user_status").on(table.userId, table.status),
-    index("idx_attestations_network").on(table.networkId),
-    index("idx_attestations_status").on(table.status),
-    index("idx_attestations_user_network_created").on(
+    index("idx_attestations_user_issuance").on(table.userId, table.id),
+    index("idx_attestations_user_network_status_issuance").on(
       table.userId,
       table.networkId,
-      table.createdAt
+      table.status,
+      table.id
     ),
-    index("idx_attestations_network_commitment").on(
+    index("idx_attestations_network").on(table.networkId),
+    index("idx_attestations_status").on(table.status),
+    index("idx_attestations_display_order").on(
+      table.userId,
       table.networkId,
-      table.issuedCommitment
+      ...attestationDisplayOrder(table.status, table.chainAttestationId),
+      sql`${table.createdAt} desc`,
+      sql`${table.id} desc`
+    ),
+    index("idx_attestations_registry_wallet").on(
+      table.networkId,
+      table.chainId,
+      table.registryAddress,
+      sql`lower(${table.walletAddress})`,
+      table.issuedCommitment,
+      table.chainAttestationId
+    ),
+    index("idx_attestations_reconciliation").on(
+      table.reconciliationReason,
+      table.id
     ),
   ]
 );
+
+export const heldChainRevocations = sqliteTable("held_chain_revocations", {
+  id: text("id").primaryKey(),
+  networkId: text("network_id").notNull(),
+  chainId: integer("chain_id").notNull(),
+  registryAddress: text("registry_address").notNull(),
+  walletAddress: text("wallet_address").notNull(),
+  chainAttestationId: text("chain_attestation_id"),
+  commitment: text("commitment"),
+  blockNumber: integer("block_number"),
+  occurredAt: text("occurred_at").notNull(),
+});
 
 export type AttestationEvidenceRecord = typeof attestationEvidence.$inferSelect;
 export type NewAttestationEvidence = typeof attestationEvidence.$inferInsert;

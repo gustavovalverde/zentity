@@ -224,6 +224,7 @@ describe("attestation queries", () => {
         walletAddress,
         chainId: 11_155_111,
         verificationId,
+        registryAddress: "0x0000000000000000000000000000000000000001",
         commitment: "issued",
         nonce: 0n,
         deadline: 1_800_000_000,

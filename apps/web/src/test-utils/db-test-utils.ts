@@ -24,6 +24,7 @@ import {
 import {
   attestationEvidence,
   blockchainAttestations,
+  heldChainRevocations,
   humanityChallenges,
   humanityCredentials,
   identityBundles,
@@ -77,6 +78,7 @@ export async function resetDatabase(): Promise<void> {
   await db.transaction(async (tx) => {
     await tx.delete(attestationEvidence).run();
     await tx.delete(blockchainAttestations).run();
+    await tx.delete(heldChainRevocations).run();
     await tx.delete(humanityChallenges).run();
     await tx.delete(humanityCredentials).run();
     await tx.delete(signedClaims).run();

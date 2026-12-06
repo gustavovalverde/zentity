@@ -106,6 +106,10 @@ export async function writeMirrorCompliance(
     return { status: "skipped", reason: "attestation_not_found" };
   }
 
+  if (attestation.reconciliationReason) {
+    return { status: "skipped", reason: "attestation_reconciliation_required" };
+  }
+
   if (attestation.status !== "confirmed") {
     return { status: "skipped", reason: `attestation_${attestation.status}` };
   }

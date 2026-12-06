@@ -8,6 +8,8 @@
  */
 import "server-only";
 
+import type { BlockchainAttestation } from "@/lib/db/schema/identity";
+
 import { TRPCError } from "@trpc/server";
 import z from "zod";
 
@@ -45,6 +47,7 @@ import {
   getRegistryIssuance,
   getSubmittedBlockchainAttestation,
   hasPendingWalletRevocation,
+  listSubmittedBlockchainAttestations,
   recordAttestationIssuance,
   updateBlockchainAttestationFailed,
   updateBlockchainAttestationSubmitted,
@@ -76,6 +79,96 @@ function expiredEvidence(
   });
 }
 
+function matchesIssuingRegistry(
+  attestation: BlockchainAttestation,
+  network: ReturnType<typeof getNetworkById>
+) {
+  return (
+    network?.enabled &&
+    network.chainId === attestation.chainId &&
+    attestation.registryAddress ===
+      network.contracts.identityRegistry.toLowerCase()
+  );
+}
+
+async function refreshSubmittedAttestation(attestation: BlockchainAttestation) {
+  if (!attestation.txHash) {
+    return { status: "submitted", pending: true } as const;
+  }
+  try {
+    const network = getNetworkById(attestation.networkId);
+    if (!matchesIssuingRegistry(attestation, network)) {
+      return { status: "submitted", pending: true } as const;
+    }
+    const provider = createProvider(attestation.networkId);
+    const txStatus = await provider.checkTransaction(attestation.txHash);
+
+    const submittedAt = Date.parse(
+      attestation.submittedAt ?? attestation.updatedAt
+    );
+    const expired =
+      !(txStatus.confirmed || txStatus.failed) &&
+      Date.now() >= submittedAt + SUBMISSION_WINDOW_MS;
+    let errorMessage = txStatus.failed
+      ? (txStatus.error ?? "Transaction reverted")
+      : undefined;
+    if (expired) {
+      errorMessage =
+        "The transaction was not mined within 15 minutes. You can try again.";
+    }
+
+    if (txStatus.confirmed) {
+      const chainStatus = await provider.getAttestationStatus(
+        attestation.walletAddress
+      );
+      const validation = await provider.validateAttestationTransaction({
+        txHash: attestation.txHash,
+        userAddress: attestation.walletAddress,
+      });
+      if (validation.verdict === "pending_lookup") {
+        return { status: "submitted", pending: true };
+      }
+      if (
+        chainStatus.isAttested &&
+        validation.verdict === "valid" &&
+        validation.commitment === chainStatus.proofSetHash &&
+        (attestation.permitDeadline === null ||
+          validation.deadline === attestation.permitDeadline)
+      ) {
+        const confirmed = await recordChainAttestationConfirmed({
+          attestation,
+          commitment: validation.commitment,
+          chainAttestationId: String(chainStatus.attestationId),
+          blockNumber: txStatus.blockNumber ?? null,
+          txHash: attestation.txHash,
+          consent: validation.consent,
+        });
+        if (confirmed.status !== "unmatched") {
+          return {
+            status: confirmed.status,
+            blockNumber: txStatus.blockNumber,
+          };
+        }
+      }
+      errorMessage =
+        "The successful transaction does not match this account's active issued attestation.";
+    }
+
+    if (errorMessage) {
+      await updateBlockchainAttestationFailed(
+        attestation.id,
+        attestation.txHash,
+        errorMessage
+      );
+      return { status: "failed", error: errorMessage };
+    }
+
+    return { status: "submitted", pending: true };
+  } catch {
+    return { status: "submitted", pending: true };
+  }
+}
+
 export const attestationRouter = router({
   walletStatus: protectedProcedure
     .input(z.object({ address: z.string().regex(/^0x[a-fA-F0-9]{40}$/) }))
@@ -94,13 +187,23 @@ export const attestationRouter = router({
     }),
   networks: protectedProcedure.query(async ({ ctx }) => {
     const networks = getEnabledNetworks();
-    const attestations = await getCurrentBlockchainAttestations(ctx.userId);
+    const [attestations, submitted] = await Promise.all([
+      getCurrentBlockchainAttestations(
+        ctx.userId,
+        networks.map(({ id }) => id)
+      ),
+      Promise.all(
+        networks.map(({ id }) =>
+          getSubmittedBlockchainAttestation(ctx.userId, id)
+        )
+      ),
+    ]);
     const attestationMap = new Map(
       attestations.map((attestation) => [attestation.networkId, attestation])
     );
 
     return {
-      networks: networks.map((network) => {
+      networks: networks.map((network, index) => {
         const attestation = attestationMap.get(network.id);
         const explorerUrl = attestation?.txHash
           ? getExplorerTxUrl(network.id, attestation.txHash)
@@ -114,11 +217,16 @@ export const attestationRouter = router({
           features: network.features,
           explorer: network.explorer,
           identityRegistry: network.contracts.identityRegistry || null,
+          hasSubmittedAttestations: Boolean(submitted[index]),
           complianceRules: network.contracts.complianceRules || null,
           attestation: attestation
             ? {
                 id: attestation.id,
-                status: attestation.status,
+                status:
+                  attestation.reconciliationReason &&
+                  attestation.status === "confirmed"
+                    ? ("revocation_pending" as const)
+                    : attestation.status,
                 txHash: attestation.txHash,
                 blockNumber: attestation.blockNumber,
                 confirmedAt: attestation.confirmedAt,
@@ -149,7 +257,9 @@ export const attestationRouter = router({
         : undefined;
 
       return {
-        attested: attestation.status === "confirmed",
+        attested:
+          attestation.status === "confirmed" &&
+          !attestation.reconciliationReason,
         attestation: { ...attestation, explorerUrl },
       };
     }),
@@ -222,6 +332,8 @@ export const attestationRouter = router({
       if (chainStatus.isAttested) {
         const issuance = await getRegistryIssuance({
           networkId: input.networkId,
+          chainId: network.chainId,
+          registryAddress: network.contracts.identityRegistry,
           walletAddress: input.walletAddress,
           commitment: chainStatus.proofSetHash,
           chainAttestationId: String(chainStatus.attestationId),
@@ -264,7 +376,8 @@ export const attestationRouter = router({
         await getSubmittedBlockchainAttestation(
           ctx.userId,
           input.networkId,
-          input.walletAddress
+          input.walletAddress,
+          network.contracts.identityRegistry
         )
       ) {
         throw new TRPCError({
@@ -288,7 +401,12 @@ export const attestationRouter = router({
       }
 
       if (
-        await hasPendingWalletRevocation(input.networkId, input.walletAddress)
+        await hasPendingWalletRevocation({
+          networkId: input.networkId,
+          chainId: network.chainId,
+          registryAddress: network.contracts.identityRegistry,
+          walletAddress: input.walletAddress,
+        })
       ) {
         throw new TRPCError({
           code: "CONFLICT",
@@ -344,6 +462,7 @@ export const attestationRouter = router({
           networkId: input.networkId,
           walletAddress: input.walletAddress,
           chainId: network.chainId,
+          registryAddress: network.contracts.identityRegistry,
           verificationId: model.verificationId,
           commitment: proofSetHash,
           nonce: chainStatus.nonce,
@@ -417,7 +536,10 @@ export const attestationRouter = router({
       ) {
         return submission;
       }
-      if (issuance.status !== "pending") {
+      if (
+        issuance.status !== "pending" ||
+        !matchesIssuingRegistry(issuance, getNetworkById(input.networkId))
+      ) {
         throw new TRPCError({
           code: "CONFLICT",
           message:
@@ -490,94 +612,39 @@ export const attestationRouter = router({
   refresh: protectedProcedure
     .input(z.object({ networkId: z.string() }))
     .mutation(async ({ ctx, input }) => {
-      const attestation =
-        (await getSubmittedBlockchainAttestation(
+      let lastId: string | undefined;
+      let singleResult:
+        | Awaited<ReturnType<typeof refreshSubmittedAttestation>>
+        | undefined;
+      let checked = 0;
+      while (true) {
+        const batch = await listSubmittedBlockchainAttestations(
           ctx.userId,
-          input.networkId
-        )) ??
-        (await getBlockchainAttestationByUserAndNetwork(
-          ctx.userId,
-          input.networkId
-        ));
-
+          input.networkId,
+          lastId
+        );
+        if (!batch.length) {
+          break;
+        }
+        for (const issuance of batch) {
+          singleResult = await refreshSubmittedAttestation(issuance);
+          checked += 1;
+          lastId = issuance.id;
+        }
+      }
+      if (checked === 1 && singleResult) {
+        return singleResult;
+      }
+      const attestation = await getBlockchainAttestationByUserAndNetwork(
+        ctx.userId,
+        input.networkId
+      );
       if (!attestation) {
         throw new TRPCError({
           code: "NOT_FOUND",
           message: "No attestation found for this network",
         });
       }
-
-      if (attestation.status !== "submitted" || !attestation.txHash) {
-        return { status: attestation.status };
-      }
-
-      try {
-        const provider = createProvider(input.networkId);
-        const txStatus = await provider.checkTransaction(attestation.txHash);
-
-        const submittedAt = Date.parse(
-          attestation.submittedAt ?? attestation.updatedAt
-        );
-        const expired =
-          !(txStatus.confirmed || txStatus.failed) &&
-          Date.now() >= submittedAt + SUBMISSION_WINDOW_MS;
-        let errorMessage = txStatus.failed
-          ? (txStatus.error ?? "Transaction reverted")
-          : undefined;
-        if (expired) {
-          errorMessage =
-            "The transaction was not mined within 15 minutes. You can try again.";
-        }
-
-        if (txStatus.confirmed) {
-          const chainStatus = await provider.getAttestationStatus(
-            attestation.walletAddress
-          );
-          const validation = await provider.validateAttestationTransaction({
-            txHash: attestation.txHash,
-            userAddress: attestation.walletAddress,
-          });
-          if (validation.verdict === "pending_lookup") {
-            return { status: "submitted", pending: true };
-          }
-          if (
-            chainStatus.isAttested &&
-            validation.verdict === "valid" &&
-            validation.commitment === chainStatus.proofSetHash &&
-            (attestation.permitDeadline === null ||
-              validation.deadline === attestation.permitDeadline)
-          ) {
-            const confirmed = await recordChainAttestationConfirmed({
-              attestation,
-              commitment: validation.commitment,
-              chainAttestationId: String(chainStatus.attestationId),
-              blockNumber: txStatus.blockNumber ?? null,
-              txHash: attestation.txHash,
-              consent: validation.consent,
-            });
-            if (confirmed.status !== "unmatched") {
-              return {
-                status: confirmed.status,
-                blockNumber: txStatus.blockNumber,
-              };
-            }
-          }
-          errorMessage =
-            "The successful transaction does not match this account's active issued attestation.";
-        }
-
-        if (errorMessage) {
-          await updateBlockchainAttestationFailed(
-            attestation.id,
-            attestation.txHash,
-            errorMessage
-          );
-          return { status: "failed", error: errorMessage };
-        }
-
-        return { status: "submitted", pending: true };
-      } catch {
-        return { status: "submitted", pending: true };
-      }
+      return { status: attestation.status };
     }),
 });

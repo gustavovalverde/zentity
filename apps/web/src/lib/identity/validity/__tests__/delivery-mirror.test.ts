@@ -8,6 +8,11 @@ const mockWriteMirrorRevocation = vi.fn();
 
 const mockRevokeAttestation = vi.fn();
 const mockRegistryStatus = vi.fn();
+const registryAddress = "0x0000000000000000000000000000000000000001";
+const mockNetwork = {
+  chainId: 11_155_111,
+  contracts: { identityRegistry: registryAddress },
+};
 vi.mock("@/lib/blockchain/attestation/providers", () => ({
   canCreateProvider: () => true,
   createProvider: () => ({
@@ -17,6 +22,7 @@ vi.mock("@/lib/blockchain/attestation/providers", () => ({
 }));
 
 vi.mock("@/lib/blockchain/networks", () => ({
+  getNetworkById: () => mockNetwork,
   getBaseSepoliaMirrorConfig: () => ({
     id: "base_sepolia",
     name: "Base Sepolia",
@@ -61,6 +67,7 @@ import { createTestUser, resetDatabase } from "@/test-utils/db-test-utils";
 describe("identity validity mirror deliveries", () => {
   beforeEach(async () => {
     vi.clearAllMocks();
+    mockNetwork.contracts.identityRegistry = registryAddress;
     await resetDatabase();
     mockRevokeAttestation.mockResolvedValue(undefined);
     mockWriteMirrorCompliance.mockResolvedValue({ status: "submitted" });
@@ -88,6 +95,7 @@ describe("identity validity mirror deliveries", () => {
         userId,
         status: "confirmed",
         chainId: 11_155_111,
+        registryAddress,
         walletAddress: "0x0000000000000000000000000000000000000003",
         networkId: "confidential_sepolia",
       })
@@ -259,6 +267,7 @@ describe("identity validity mirror deliveries", () => {
         userId,
         networkId: "confidential_sepolia",
         chainId: 11_155_111,
+        registryAddress,
         walletAddress: newWallet,
         status: "confirmed",
         issuedCommitment: "new",
@@ -397,6 +406,7 @@ describe("identity validity mirror deliveries", () => {
           userId: await createTestUser(),
           networkId: "confidential_sepolia",
           chainId: 11_155_111,
+          registryAddress,
           walletAddress,
           issuedCommitment: "active",
         });
@@ -415,7 +425,9 @@ describe("identity validity mirror deliveries", () => {
           eventId: result.eventId ?? "",
           targets: ["blockchain_attestation_revocation"],
         })
-      ).resolves.toMatchObject({ delivered: 1, retrying: 0 });
+      ).resolves.toMatchObject(
+        claimed ? { delivered: 0, retrying: 1 } : { delivered: 1, retrying: 0 }
+      );
 
       const legacy = await db
         .select()
@@ -423,7 +435,8 @@ describe("identity validity mirror deliveries", () => {
         .where(eq(blockchainAttestations.id, attestationId))
         .get();
       expect(legacy).toMatchObject({
-        status: "revoked",
+        status: claimed ? "revocation_pending" : "revoked",
+        reconciliationReason: claimed ? "legacy_unmatched" : null,
         issuedCommitment: claimed ? null : "active",
         chainAttestationId: claimed ? null : "34",
       });
@@ -438,6 +451,116 @@ describe("identity validity mirror deliveries", () => {
     }
   );
 
+  it("holds a confirmed issuance when its issuing registry is replaced", async () => {
+    const { userId, attestationId } = await seedConfirmedAttestation();
+    await db
+      .update(blockchainAttestations)
+      .set({
+        status: "confirmed",
+        issuedCommitment: "original",
+        chainAttestationId: "7",
+      })
+      .where(eq(blockchainAttestations.id, attestationId))
+      .run();
+    const { eventId } = await revokeIdentity(userId, "admin", "fraud", "admin");
+    mockNetwork.contracts.identityRegistry =
+      "0x0000000000000000000000000000000000000009";
+    await expect(
+      deliverPendingValidityDeliveries({
+        eventId: eventId ?? "",
+        targets: ["blockchain_attestation_revocation"],
+      })
+    ).resolves.toMatchObject({ retrying: 1, delivered: 0 });
+    expect(mockRegistryStatus).not.toHaveBeenCalled();
+    expect(mockRevokeAttestation).not.toHaveBeenCalled();
+    await expect(
+      db
+        .select()
+        .from(blockchainAttestations)
+        .where(eq(blockchainAttestations.id, attestationId))
+        .get()
+    ).resolves.toMatchObject({
+      status: "revocation_pending",
+      reconciliationReason: "registry_unavailable",
+      registryAddress,
+      revokedAt: null,
+    });
+  });
+
+  it("leaves all ambiguous legacy rows on hold and defers the mirror write", async () => {
+    const { userId, attestationId } = await seedConfirmedAttestation();
+    const { attestationId: sibling } = await seedConfirmedAttestation();
+    mockRegistryStatus.mockResolvedValue({
+      isAttested: true,
+      attestationId: 9n,
+      proofSetHash: "existing",
+    });
+    const { eventId } = await revokeIdentity(userId, "admin", "fraud", "admin");
+    await expect(
+      deliverPendingValidityDeliveries({ eventId: eventId ?? "" })
+    ).resolves.toMatchObject({ retrying: 2, delivered: 0 });
+    expect(mockRevokeAttestation).not.toHaveBeenCalled();
+    expect(mockWriteMirrorRevocation).not.toHaveBeenCalled();
+    await expect(
+      db.select().from(blockchainAttestations).all()
+    ).resolves.toEqual(
+      expect.arrayContaining(
+        [attestationId, sibling].map((id) =>
+          expect.objectContaining({
+            id,
+            reconciliationReason: "legacy_ambiguous",
+            issuedCommitment: null,
+          })
+        )
+      )
+    );
+  });
+
+  it("persists fanout progress and schedules each issuance once across batches", async () => {
+    const { userId } = await seedConfirmedAttestation();
+    for (let i = 0; i < 2; i += 1) {
+      await db
+        .insert(blockchainAttestations)
+        .values(
+          Array.from({ length: 60 }, () => ({
+            userId,
+            networkId: "confidential_sepolia",
+            chainId: 11_155_111,
+            registryAddress,
+            walletAddress: "0x0000000000000000000000000000000000000003",
+            status: "confirmed" as const,
+          }))
+        )
+        .run();
+    }
+    const { eventId } = await revokeIdentity(userId, "admin", "fraud", "admin");
+    const countScheduled = async () =>
+      (
+        await db
+          .select()
+          .from(identityValidityDeliveries)
+          .where(eq(identityValidityDeliveries.eventId, eventId ?? ""))
+          .all()
+      ).filter(({ target }) => target === "blockchain_attestation_revocation")
+        .length;
+    expect(await countScheduled()).toBe(50);
+    const options = {
+      eventId: eventId ?? "",
+      targets: ["blockchain_attestation_revocation_fanout" as const],
+    };
+    await expect(
+      deliverPendingValidityDeliveries(options)
+    ).resolves.toMatchObject({ retrying: 1 });
+    expect(await countScheduled()).toBe(100);
+    await expect(
+      deliverPendingValidityDeliveries(options)
+    ).resolves.toMatchObject({ delivered: 1 });
+    expect(await countScheduled()).toBe(121);
+    await expect(
+      deliverPendingValidityDeliveries(options)
+    ).resolves.toMatchObject({ attempted: 0 });
+  });
+
   it("queues confirmed and unexpired permits for revocation", async () => {
     const { userId, attestationId } = await seedConfirmedAttestation();
     const now = Math.floor(Date.now() / 1000);
@@ -445,6 +568,7 @@ describe("identity validity mirror deliveries", () => {
       userId,
       networkId: "confidential_sepolia",
       chainId: 11_155_111,
+      registryAddress,
       walletAddress: "0x0000000000000000000000000000000000000003",
       status: "failed" as const,
     };
@@ -481,9 +605,13 @@ describe("identity validity mirror deliveries", () => {
       "admin"
     );
 
+    mockRegistryStatus.mockResolvedValue({
+      isAttested: true,
+      attestationId: 1n,
+      proofSetHash: "legacy",
+    });
     await deliverPendingValidityDeliveries({
       eventId: result.eventId as string,
-      targets: ["mirror_revocation_write"],
     });
 
     expect(mockWriteMirrorRevocation).toHaveBeenCalledWith(attestationId);

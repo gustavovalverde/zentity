@@ -224,9 +224,8 @@ export function OnChainAttestation({
   // The refresh mutation checks the actual blockchain and updates the DB
   useEffect(() => {
     const pendingNetworkIds =
-      networks
-        ?.filter((n) => n.attestation?.status === "submitted")
-        .map((n) => n.id) ?? [];
+      networks?.filter((n) => n.hasSubmittedAttestations).map((n) => n.id) ??
+      [];
     if (pendingNetworkIds.length === 0) {
       return;
     }

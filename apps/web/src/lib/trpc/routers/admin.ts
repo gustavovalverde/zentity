@@ -6,8 +6,12 @@ import {
   cleanupExpiredKeys,
   rotateSigningKey,
 } from "@/lib/auth/oidc/jwt-signer";
+import { listRegistryReconciliationHolds } from "@/lib/db/queries/attestation";
 import { listIdentityValiditySourceCursors } from "@/lib/db/queries/identity-validity";
-import { ingestChainValidityEvents } from "@/lib/identity/validity/chain-ingest";
+import {
+  ingestChainValidityEvents,
+  listHeldChainRevocations,
+} from "@/lib/identity/validity/chain-ingest";
 import { deliverPendingValidityDeliveries } from "@/lib/identity/validity/delivery";
 import { markDueIdentitiesStale } from "@/lib/identity/validity/freshness";
 
@@ -29,9 +33,31 @@ export const adminRouter = router({
     listIdentityValiditySourceCursors()
   ),
 
+  listAttestationReconciliationHolds: adminProcedure
+    .input(
+      z.object({
+        kind: z.enum(["issuances", "chain_revocations"]),
+        afterId: z.string().min(1).optional(),
+      })
+    )
+    .query(async ({ input }) =>
+      input.kind === "issuances"
+        ? {
+            kind: input.kind,
+            entries: await listRegistryReconciliationHolds(input.afterId),
+          }
+        : {
+            kind: input.kind,
+            entries: await listHeldChainRevocations(input.afterId),
+          }
+    ),
+
   retryPendingRevocations: adminProcedure.mutation(() =>
     deliverPendingValidityDeliveries({
-      targets: ["blockchain_attestation_revocation"],
+      targets: [
+        "blockchain_attestation_revocation_fanout",
+        "blockchain_attestation_revocation",
+      ],
     })
   ),
 
