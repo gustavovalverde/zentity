@@ -1,8 +1,14 @@
 import type { DBAdapter } from "@better-auth/core/db/adapter";
 import type { ResolveClaimsInput } from "@better-auth/oidc4vci";
 
-import { defineRequestState } from "@better-auth/core/context";
+import {
+  defineRequestState,
+  getRequestStateAsyncLocalStorage,
+  type RequestStateWeakMap,
+} from "@better-auth/core/context";
 import { APIError } from "better-auth";
+import { isAPIError } from "better-auth/api";
+import { decodeJwt } from "jose";
 import { z } from "zod";
 
 import {
@@ -13,6 +19,7 @@ import {
 
 import { loadCredentialClaimsAndHumanity } from "./disclosure/claims";
 
+const defaultCredentialLifetimeSeconds = 365 * 24 * 60 * 60;
 const issuedCredentialModel = "oidc4vciIssuedCredential";
 const statusEntry = z.object({
   id: z.string(),
@@ -25,6 +32,22 @@ const credentialEvidence = defineRequestState<{
   humanityEvidence: CredentialHumanityEvidence | null;
   userId: string;
 } | null>(() => null);
+
+const credentialResponse = z.object({
+  credentials: z.tuple([z.object({ credential: z.string() })]),
+});
+const boundEvidence = new WeakMap<
+  RequestStateWeakMap,
+  { expiresAt: number; statusEntryId: string }
+>();
+let requestStateStorage:
+  | Awaited<ReturnType<typeof getRequestStateAsyncLocalStorage>>
+  | undefined;
+
+function getBoundEvidence() {
+  const request = requestStateStorage?.getStore();
+  return request && boundEvidence.get(request);
+}
 
 function credentialEvidenceChanged() {
   return new APIError(
@@ -62,6 +85,47 @@ export async function resolveVendoredCredentialClaims({
   return claims;
 }
 
+// The signer samples iat before reading the lifetime. Using a second, later
+// sample rounds the resulting expiry down even across a second boundary.
+export function vendoredCredentialLifetimeSeconds(): number | undefined {
+  const evidence = getBoundEvidence();
+  if (!evidence) {
+    return;
+  }
+  const remaining = evidence.expiresAt - Math.floor(Date.now() / 1000);
+  if (remaining <= 0) {
+    throw credentialEvidenceChanged();
+  }
+  return Math.min(defaultCredentialLifetimeSeconds, remaining);
+}
+
+export async function checkVendoredCredentialResponse(
+  returned: unknown,
+  adapter: DBAdapter
+): Promise<void> {
+  const evidence = getBoundEvidence();
+  if (!evidence || isAPIError(returned)) {
+    return;
+  }
+  const response = credentialResponse.safeParse(returned);
+  if (response.success) {
+    const [jwt] = response.data.credentials[0].credential.split("~", 1);
+    const exp = decodeJwt(jwt ?? "").exp;
+    if (
+      exp !== undefined &&
+      exp <= evidence.expiresAt &&
+      exp > Date.now() / 1000
+    ) {
+      return;
+    }
+  }
+  await adapter.delete({
+    model: issuedCredentialModel,
+    where: [{ field: "id", value: evidence.statusEntryId }],
+  });
+  throw credentialEvidenceChanged();
+}
+
 // The vendored issuer awaits the status entry before signing in both flows.
 export function bindVendoredCredentialStatus(adapter: DBAdapter): DBAdapter {
   const create = adapter.create;
@@ -89,6 +153,26 @@ export function bindVendoredCredentialStatus(adapter: DBAdapter): DBAdapter {
         }))
       ) {
         throw credentialEvidenceChanged();
+      }
+      const documentDeadline = dependency.documentEvidence?.expiresAt;
+      const humanityDeadline = dependency.humanityEvidence?.expiresAt;
+      if (documentDeadline || humanityDeadline) {
+        const expiresAt = Math.floor(
+          Math.min(
+            documentDeadline
+              ? Date.parse(documentDeadline)
+              : Number.POSITIVE_INFINITY,
+            humanityDeadline
+              ? Date.parse(humanityDeadline)
+              : Number.POSITIVE_INFINITY
+          ) / 1000
+        );
+        requestStateStorage ??= await getRequestStateAsyncLocalStorage();
+        const request = requestStateStorage.getStore();
+        if (!(request && Number.isFinite(expiresAt))) {
+          throw credentialEvidenceChanged();
+        }
+        boundEvidence.set(request, { expiresAt, statusEntryId: id });
       }
     } catch (error) {
       await adapter.delete({

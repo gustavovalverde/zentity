@@ -17,6 +17,7 @@ import {
 import { cache } from "react";
 
 import { type DbExecutor, db } from "../connection";
+import { isoTimestampNow } from "../schema/auth";
 import {
   type HumanityChallenge,
   type HumanityCredential,
@@ -43,14 +44,17 @@ export class HumanityCredentialAlreadyAttachedError extends Error {
 
 type Executor = Pick<typeof db, "select">;
 
-function activeHumanityCredentialsFilter(userId: string, now: string): SQL {
+function activeHumanityCredentialsFilter(
+  userId: string,
+  now: string | SQL
+): SQL {
   return and(
     eq(humanityCredentials.userId, userId),
     activeHumanityEvidence(now)
   ) as SQL;
 }
 
-function activeHumanityEvidence(now: string) {
+function activeHumanityEvidence(now: string | SQL) {
   return and(
     isNull(humanityCredentials.revokedAt),
     or(
@@ -333,7 +337,6 @@ export async function bindCredentialEvidence(args: {
     statusListIndex,
   } = args;
   const credential = oidc4vciIssuedCredentials;
-  const now = new Date().toISOString();
   const currentHumanity =
     humanityEvidence &&
     db
@@ -346,7 +349,7 @@ export async function bindCredentialEvidence(args: {
           humanityEvidence.expiresAt === null
             ? isNull(humanityCredentials.expiresAt)
             : eq(humanityCredentials.expiresAt, humanityEvidence.expiresAt),
-          activeHumanityCredentialsFilter(userId, now)
+          activeHumanityCredentialsFilter(userId, isoTimestampNow)
         )
       );
   const currentDocument =
@@ -367,7 +370,7 @@ export async function bindCredentialEvidence(args: {
           ),
           eq(identityBundles.validityStatus, "verified"),
           eq(identityVerificationExpiry, documentEvidence.expiresAt),
-          gt(identityVerificationExpiry, now)
+          gt(identityVerificationExpiry, isoTimestampNow)
         )
       );
 

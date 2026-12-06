@@ -196,7 +196,9 @@ import { tokenExchangePlugin } from "@/lib/auth/oidc/token-exchange";
 import { recordRevokedAccessToken } from "@/lib/auth/oidc/token-revocation";
 import {
   bindVendoredCredentialStatus,
+  checkVendoredCredentialResponse,
   resolveVendoredCredentialClaims,
+  vendoredCredentialLifetimeSeconds,
 } from "@/lib/auth/oidc/vendored-credential-issuance";
 import { BUILT_IN_WALLET_CLIENT_ID } from "@/lib/auth/oidc/wallet-dcr";
 import {
@@ -2424,6 +2426,15 @@ export const auth = betterAuth({
       if (ctx.path === "/oauth2/create-client") {
         await afterCreateClientMakePairwise(ctx);
       }
+      if (
+        ctx.path === "/oidc4vci/credential" ||
+        ctx.path === "/oidc4vci/credential/deferred"
+      ) {
+        await checkVendoredCredentialResponse(
+          ctx.context.returned,
+          ctx.context.adapter
+        );
+      }
       return;
     }),
   },
@@ -2786,6 +2797,9 @@ export const auth = betterAuth({
         ? { resolveCredentialHeaders: createX5cHeaders(x5cChain) }
         : {}),
       statusList: { ttlSeconds: 300 },
+      get credentialExpiresInSeconds() {
+        return vendoredCredentialLifetimeSeconds();
+      },
       ...oidc4vciEvidenceOptions,
       ...(oidc4vciDeferredIssuance
         ? { deferredIssuance: oidc4vciDeferredIssuance }

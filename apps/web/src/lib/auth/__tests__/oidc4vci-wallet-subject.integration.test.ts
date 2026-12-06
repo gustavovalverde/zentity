@@ -8,6 +8,7 @@ import { makeSignature } from "better-auth/crypto";
 import { eq } from "drizzle-orm";
 import {
   decodeJwt,
+  decodeProtectedHeader,
   exportJWK,
   generateKeyPair,
   type JWTPayload,
@@ -27,6 +28,8 @@ import {
   ensureWalletClientExists,
 } from "@/lib/auth/oidc/wallet-dcr";
 import { db } from "@/lib/db/connection";
+// biome-ignore lint/performance/noNamespaceImport: Advance the clock after the binding write.
+import * as humanityQueries from "@/lib/db/queries/humanity";
 import {
   attachHumanityCredential,
   detachHumanityCredential,
@@ -66,6 +69,11 @@ import {
   postTokenWithDpop,
 } from "@/test-utils/dpop-test-utils";
 
+vi.mock("@/env", async (importOriginal) => {
+  const { env: testEnv } = await importOriginal<typeof import("@/env")>();
+  return { env: { ...testEnv, E2E_OIDC_ONLY: true } };
+});
+
 vi.mock("@/lib/auth/oidc/disclosure/claims", async (importOriginal) => {
   const actual =
     await importOriginal<typeof import("@/lib/auth/oidc/disclosure/claims")>();
@@ -85,9 +93,11 @@ vi.mock("@/lib/privacy/fhe/encryption", () => ({
 const APP_URL = "http://localhost:3000";
 const AUTH_URL = `${APP_URL}/api/auth`;
 const CREDENTIAL_URL = `${AUTH_URL}/oidc4vci/credential`;
+const DEFERRED_URL = `${CREDENTIAL_URL}/deferred`;
 const PRE_AUTHORIZED_GRANT_TYPE =
   "urn:ietf:params:oauth:grant-type:pre-authorized_code";
 const CREDENTIAL_CONFIGURATION_ID = "identity_verification";
+const DEFERRED_CONFIGURATION_ID = "identity_verification_deferred";
 const supportsIssuanceContext =
   typeof Reflect.get(oidc4vciPlugin, "credentialIssuanceContext") === "symbol";
 
@@ -135,11 +145,12 @@ describe("OIDC4VCI wallet subjects", () => {
 
   async function preAuthorizedCode(
     clientId: string,
-    claims?: string[]
+    claims?: string[],
+    configurationId = CREDENTIAL_CONFIGURATION_ID
   ): Promise<string> {
     const response = await sessionRequest("/oidc4vci/credential-offer", {
       client_id: clientId,
-      credential_configuration_id: CREDENTIAL_CONFIGURATION_ID,
+      credential_configuration_id: configurationId,
       ...(claims ? { claims: claims.map((name) => ({ path: [name] })) } : {}),
     });
     const body = (await response.json()) as {
@@ -160,12 +171,17 @@ describe("OIDC4VCI wallet subjects", () => {
   async function walletToken(
     clientId: string,
     keyPair: DpopKeyPair,
-    claims?: string[]
+    claims?: string[],
+    configurationId = CREDENTIAL_CONFIGURATION_ID
   ): Promise<string> {
     const { status, json } = await postTokenWithDpop(
       {
         grant_type: PRE_AUTHORIZED_GRANT_TYPE,
-        "pre-authorized_code": await preAuthorizedCode(clientId, claims),
+        "pre-authorized_code": await preAuthorizedCode(
+          clientId,
+          claims,
+          configurationId
+        ),
         client_id: clientId,
       },
       keyPair
@@ -178,7 +194,8 @@ describe("OIDC4VCI wallet subjects", () => {
 
   async function requestCredential(
     accessToken: string,
-    keyPair: DpopKeyPair
+    keyPair: DpopKeyPair,
+    configurationId = CREDENTIAL_CONFIGURATION_ID
   ): Promise<Response> {
     const nonceResponse = await auth.handler(
       new Request(`${AUTH_URL}/oidc4vci/nonce`, { method: "POST" })
@@ -208,9 +225,32 @@ describe("OIDC4VCI wallet subjects", () => {
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          credential_configuration_id: CREDENTIAL_CONFIGURATION_ID,
+          credential_configuration_id: configurationId,
           proofs: { jwt: [proofJwt] },
         }),
+      })
+    );
+  }
+
+  async function pollDeferredCredential(
+    accessToken: string,
+    keyPair: DpopKeyPair,
+    transactionId: string
+  ): Promise<Response> {
+    return auth.handler(
+      new Request(DEFERRED_URL, {
+        method: "POST",
+        headers: {
+          Authorization: `DPoP ${accessToken}`,
+          DPoP: await buildDpopProof(
+            keyPair,
+            "POST",
+            DEFERRED_URL,
+            accessToken
+          ),
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ transaction_id: transactionId }),
       })
     );
   }
@@ -484,19 +524,133 @@ describe("OIDC4VCI wallet subjects", () => {
     expect(await db.select().from(oidc4vciIssuedCredentials).all()).toEqual([]);
   });
 
-  it("caps the signed expiry at the evidence deadline before any sweep", async ({
-    skip,
-  }) => {
-    if (!supportsIssuanceContext) {
-      skip();
-      return;
+  it.each(["document", "humanity"])(
+    "caps the signed expiry at the %s evidence deadline before any sweep",
+    async (evidence) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        const { expiresAt: documentExpiry } = await seedChipEvidence();
+        const expiresAt =
+          evidence === "humanity"
+            ? new Date(Date.parse(documentExpiry) - 5000).toISOString()
+            : documentExpiry;
+        if (evidence === "humanity") {
+          await seedHumanity(expiresAt);
+        }
+        const issued = await issueToWallet(await builtInWallet());
+        expect(issued.credentialClaims.exp).toBe(
+          Math.floor(Date.parse(expiresAt) / 1000)
+        );
+        expect(await publishedStatus(issued.credentialClaims)).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
     }
-    const { expiresAt, issued } = await issueBeforeChipExpiry();
-    expect(issued.credentialClaims.exp).toBe(
-      Math.floor(Date.parse(expiresAt) / 1000)
-    );
-    expect(await publishedStatus(issued.credentialClaims)).toBe(0);
+  );
+
+  it("uses the database clock to refuse expired evidence when the app clock lags", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(Date.now() - 60_000);
+      await seedChipEvidence();
+      const keyPair = await createTestDpopKeyPair();
+      const accessToken = await walletToken(await builtInWallet(), keyPair);
+      const response = await requestCredential(accessToken, keyPair);
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({
+        error: "credential_request_denied",
+      });
+      expect(await db.select().from(oidc4vciIssuedCredentials).all()).toEqual(
+        []
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
+
+  it.each([
+    { deferred: false, timing: "after binding" },
+    { deferred: true, timing: "after binding" },
+    { deferred: false, timing: "during signing" },
+    { deferred: true, timing: "during signing" },
+  ])(
+    "refuses issuance when evidence expires $timing (deferred=$deferred)",
+    async ({ deferred, timing }) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        const { expiresAt: documentExpiry } = await seedChipEvidence();
+        const deadline = new Date(Date.parse(documentExpiry) - 5000);
+        await seedHumanity(deadline.toISOString());
+        const configurationId = deferred
+          ? DEFERRED_CONFIGURATION_ID
+          : CREDENTIAL_CONFIGURATION_ID;
+        const keyPair = await createTestDpopKeyPair();
+        const accessToken = await walletToken(
+          await builtInWallet(),
+          keyPair,
+          undefined,
+          configurationId
+        );
+        const pendingResponse = deferred
+          ? await requestCredential(accessToken, keyPair, configurationId)
+          : null;
+        const transaction = pendingResponse
+          ? ((await pendingResponse.json()) as { transaction_id: string })
+          : null;
+        if (pendingResponse) {
+          expect(pendingResponse.status).toBe(202);
+          expect(transaction?.transaction_id).toEqual(expect.any(String));
+        }
+
+        if (timing === "after binding") {
+          const bind = humanityQueries.bindCredentialEvidence;
+          vi.spyOn(
+            humanityQueries,
+            "bindCredentialEvidence"
+          ).mockImplementationOnce(async (input) => {
+            const bound = await bind(input);
+            expect(bound).toBe(true);
+            vi.setSystemTime(deadline);
+            return bound;
+          });
+        } else {
+          const sign = crypto.subtle.sign.bind(crypto.subtle);
+          vi.spyOn(crypto.subtle, "sign").mockImplementation(
+            async (alg, key, data) => {
+              const signature = await sign(alg, key, data);
+              if (
+                key.type === "private" &&
+                decodeProtectedHeader(`${new TextDecoder().decode(data)}.`)
+                  .typ === "dc+sd-jwt"
+              ) {
+                vi.setSystemTime(deadline);
+              }
+              return signature;
+            }
+          );
+        }
+
+        const response = transaction
+          ? await pollDeferredCredential(
+              accessToken,
+              keyPair,
+              transaction.transaction_id
+            )
+          : await requestCredential(accessToken, keyPair, configurationId);
+        expect(Date.now()).toBe(deadline.getTime());
+        expect(response.status).toBe(400);
+        expect(response.headers.get("cache-control")).toBe("no-store");
+        expect(await response.json()).toMatchObject({
+          error: "credential_request_denied",
+        });
+        expect(await db.select().from(oidc4vciIssuedCredentials).all()).toEqual(
+          []
+        );
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  );
 
   it.each([
     "stale transition",
