@@ -346,23 +346,19 @@ async function signWithAlg(
 // JWT dispatcher
 // ---------------------------------------------------------------------------
 
-/**
- * Access tokens (payload has `scope`) are EdDSA for compact size, and a user
- * token for an audience outside Zentity gets that audience's pairwise
- * subject. Every other JWT, including ID tokens, is RS256: the OAuth provider
- * computes `at_hash` for the JWT plugin's configured algorithm and rejects a
- * mismatched signer.
- */
 export async function signJwt(
   payload: Record<string, unknown>,
-  header?: { typ?: string }
+  header?: { typ?: string },
+  signingConfig?: { signingAlgorithm?: JWKOptions["alg"] | undefined }
 ): Promise<string> {
-  if (typeof payload.scope === "string") {
-    return signWithAlg(
-      await projectAudienceSubject(payload),
-      "EdDSA",
-      header?.typ
-    );
+  const scoped = typeof payload.scope === "string";
+  const alg = signingConfig?.signingAlgorithm ?? (scoped ? "EdDSA" : "RS256");
+  if (!isSigningAlg(alg)) {
+    throw new Error(`Unsupported JWT signing algorithm: ${alg}`);
   }
-  return signWithAlg(payload, "RS256", header?.typ);
+  return signWithAlg(
+    scoped ? await projectAudienceSubject(payload) : payload,
+    alg,
+    header?.typ
+  );
 }
