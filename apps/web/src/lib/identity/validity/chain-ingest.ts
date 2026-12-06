@@ -25,7 +25,9 @@ import {
   getRegistryIssuance,
   holdRegistryIssuance,
   reconcileRegistryIssuance,
+  resolveIssuanceVerificationId,
 } from "@/lib/db/queries/attestation";
+import { retireHumanityCredentials } from "@/lib/db/queries/humanity";
 import {
   getIdentityValiditySnapshot,
   getIdentityValiditySourceCursor,
@@ -366,26 +368,17 @@ async function applyRegistryRevocation(
         tx
       );
 
-      let verificationId = attestation.issuedVerificationId;
+      const verificationId = await resolveIssuanceVerificationId(
+        attestation,
+        tx
+      );
       if (
         !verificationId &&
         snapshot &&
         snapshot.validityStatus !== "revoked"
       ) {
-        const verifications = await tx
-          .select({ id: identityVerifications.id })
-          .from(identityVerifications)
-          .where(eq(identityVerifications.userId, attestation.userId))
-          .limit(2)
-          .all();
-        if (
-          verifications.length !== 1 ||
-          attestation.reconciliationReason === "legacy_ambiguous"
-        ) {
-          await holdRegistryIssuance(attestation.id, "legacy_ambiguous", tx);
-          return "held";
-        }
-        verificationId = verifications[0]?.id ?? null;
+        await holdRegistryIssuance(attestation.id, "legacy_ambiguous", tx);
+        return "held";
       }
 
       const updated = await tx
@@ -409,16 +402,15 @@ async function applyRegistryRevocation(
       if (!updated.rowsAffected) {
         return "duplicate";
       }
-      if (!snapshot || snapshot.validityStatus === "revoked") {
+      if (
+        !snapshot ||
+        snapshot.validityStatus === "revoked" ||
+        !verificationId
+      ) {
         return "already_revoked";
       }
 
-      if (
-        !verificationId ||
-        snapshot.effectiveVerificationId !== verificationId
-      ) {
-        return "historical";
-      }
+      const historical = snapshot.effectiveVerificationId !== verificationId;
 
       await tx
         .update(identityVerifications)
@@ -427,14 +419,27 @@ async function applyRegistryRevocation(
           revokedAt: revocation.occurredAt,
           revokedBy: "chain",
           revokedReason: "blockchain_attestation_revoked",
+          updatedAt: revocation.occurredAt,
         })
-        .where(eq(identityVerifications.id, verificationId))
+        .where(
+          and(
+            eq(identityVerifications.id, verificationId),
+            eq(identityVerifications.userId, attestation.userId)
+          )
+        )
         .run();
-      await tx
-        .update(identityBundles)
-        .set({ nullifierSeed: null, updatedAt: revocation.occurredAt })
-        .where(eq(identityBundles.userId, attestation.userId))
-        .run();
+      if (!historical) {
+        await retireHumanityCredentials(
+          attestation.userId,
+          revocation.occurredAt,
+          tx
+        );
+        await tx
+          .update(identityBundles)
+          .set({ nullifierSeed: null, updatedAt: revocation.occurredAt })
+          .where(eq(identityBundles.userId, attestation.userId))
+          .run();
+      }
       const recorded = await recordValidityTransition({
         executor: tx,
         userId: attestation.userId,
@@ -447,20 +452,22 @@ async function applyRegistryRevocation(
         occurredAt: revocation.occurredAt,
         reason: "blockchain_attestation_revoked",
         revokedRegistryIssuanceId: attestation.id,
-        bundleSnapshot: {
-          effectiveVerificationId: null,
-          freshnessCheckedAt: snapshot.freshnessCheckedAt ?? null,
-          verificationExpiresAt: snapshot.verificationExpiresAt ?? null,
-          validityStatus: "revoked",
-          revokedAt: revocation.occurredAt,
-          revokedBy: "chain",
-          revokedReason: "blockchain_attestation_revoked",
-        },
+        ...(!historical && {
+          bundleSnapshot: {
+            effectiveVerificationId: null,
+            freshnessCheckedAt: snapshot.freshnessCheckedAt ?? null,
+            verificationExpiresAt: snapshot.verificationExpiresAt ?? null,
+            validityStatus: "revoked",
+            revokedAt: revocation.occurredAt,
+            revokedBy: "chain",
+            revokedReason: "blockchain_attestation_revoked",
+          },
+        }),
       });
       if (!recorded) {
         tx.rollback();
       }
-      return "transition";
+      return historical ? "historical" : "transition";
     });
   } catch (error) {
     if (error instanceof TransactionRollbackError) {

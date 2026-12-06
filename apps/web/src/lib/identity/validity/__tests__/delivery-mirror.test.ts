@@ -657,9 +657,11 @@ describe("identity validity mirror deliveries", () => {
     ).resolves.toMatchObject({ attempted: 0 });
   });
 
-  it("queues confirmed and unexpired permits for revocation", async () => {
-    const { userId, attestationId } = await seedConfirmedAttestation();
+  it("checks the registry for an expired permit that mined without a reported hash", async () => {
+    const { userId, attestationId, verificationId } =
+      await seedConfirmedAttestation();
     const now = Math.floor(Date.now() / 1000);
+    const commitment = "mined-before-expiry";
     const permit = {
       userId,
       networkId: "confidential_sepolia",
@@ -671,7 +673,13 @@ describe("identity validity mirror deliveries", () => {
     const [expired, live] = await db
       .insert(blockchainAttestations)
       .values([
-        { ...permit, permitDeadline: now - 60 },
+        {
+          ...permit,
+          status: "pending",
+          issuedVerificationId: verificationId,
+          issuedCommitment: commitment,
+          permitDeadline: now - 60,
+        },
         { ...permit, permitDeadline: now + 60 },
       ])
       .returning();
@@ -686,9 +694,79 @@ describe("identity validity mirror deliveries", () => {
         (delivery) => delivery.target === "blockchain_attestation_revocation"
       )
       .map((delivery) => delivery.targetKey);
-    expect(targets).toHaveLength(2);
-    expect(targets).toEqual(expect.arrayContaining([attestationId, live?.id]));
-    expect(targets).not.toContain(expired?.id);
+    expect(targets).toHaveLength(3);
+    expect(targets).toEqual(
+      expect.arrayContaining([attestationId, live?.id, expired?.id])
+    );
+    mockRegistryStatus.mockResolvedValue({
+      isAttested: true,
+      proofSetHash: commitment,
+      attestationId: 7n,
+      nonce: 8n,
+      blockTimestamp: BigInt(now),
+    });
+    await deliverPendingValidityDeliveries({
+      eventId: eventId ?? "",
+      targets: ["blockchain_attestation_revocation"],
+    });
+    await expect(
+      db
+        .select()
+        .from(blockchainAttestations)
+        .where(eq(blockchainAttestations.id, expired?.id ?? ""))
+        .get()
+    ).resolves.toMatchObject({ status: "revoked", chainAttestationId: "7" });
+  });
+
+  it("holds an unbound legacy sibling even when its registry entry matches", async () => {
+    const { userId, verificationId, attestationId } =
+      await seedConfirmedAttestation();
+    await createVerification({
+      id: crypto.randomUUID(),
+      userId,
+      method: "ocr",
+      status: "verified",
+      dedupKey: crypto.randomUUID(),
+      verifiedAt: "2026-04-25T12:00:00Z",
+    });
+    await reconcileIdentityBundle(userId);
+    await db
+      .update(blockchainAttestations)
+      .set({ issuedCommitment: "legacy", chainAttestationId: "8" })
+      .where(eq(blockchainAttestations.id, attestationId))
+      .run();
+    mockRegistryStatus.mockResolvedValue({
+      isAttested: true,
+      attestationId: 8n,
+      proofSetHash: "legacy",
+    });
+    const { event } = await db.transaction((tx) =>
+      recordValidityTransition({
+        executor: tx,
+        userId,
+        verificationId,
+        eventKind: "revoked",
+        source: "chain",
+      })
+    );
+
+    await expect(
+      deliverPendingValidityDeliveries({
+        eventId: event.id,
+        targets: ["blockchain_attestation_revocation"],
+      })
+    ).resolves.toMatchObject({ delivered: 0, retrying: 1 });
+    expect(mockRevokeAttestation).not.toHaveBeenCalled();
+    await expect(
+      db
+        .select()
+        .from(blockchainAttestations)
+        .where(eq(blockchainAttestations.id, attestationId))
+        .get()
+    ).resolves.toMatchObject({
+      status: "revocation_pending",
+      reconciliationReason: "legacy_ambiguous",
+    });
   });
 
   it("schedules and delivers a Base mirror revocation write for identity revocation", async () => {

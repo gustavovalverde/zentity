@@ -47,6 +47,7 @@ import {
   getRegistryIssuance,
   getSubmittedBlockchainAttestation,
   hasPendingWalletRevocation,
+  holdUnmatchedAttestationReceipt,
   listSubmittedBlockchainAttestations,
   recordAttestationIssuance,
   updateBlockchainAttestationFailed,
@@ -108,6 +109,7 @@ async function refreshSubmittedAttestation(attestation: BlockchainAttestation) {
     );
     const expired =
       !(txStatus.confirmed || txStatus.failed) &&
+      attestation.reconciliationReason !== "receipt_unmatched" &&
       Date.now() >= submittedAt + SUBMISSION_WINDOW_MS;
     let errorMessage = txStatus.failed
       ? (txStatus.error ?? "Transaction reverted")
@@ -118,9 +120,6 @@ async function refreshSubmittedAttestation(attestation: BlockchainAttestation) {
     }
 
     if (txStatus.confirmed) {
-      const chainStatus = await provider.getAttestationStatus(
-        attestation.walletAddress
-      );
       const validation = await provider.validateAttestationTransaction({
         txHash: attestation.txHash,
         userAddress: attestation.walletAddress,
@@ -128,9 +127,21 @@ async function refreshSubmittedAttestation(attestation: BlockchainAttestation) {
       if (validation.verdict === "pending_lookup") {
         return { status: "submitted", pending: true };
       }
+      if (validation.verdict === "invalid") {
+        await holdUnmatchedAttestationReceipt(
+          attestation.id,
+          attestation.txHash
+        );
+        return {
+          status: "revocation_pending",
+          blockNumber: txStatus.blockNumber,
+        };
+      }
+      const chainStatus = await provider.getAttestationStatus(
+        attestation.walletAddress
+      );
       if (
         chainStatus.isAttested &&
-        validation.verdict === "valid" &&
         validation.commitment === chainStatus.proofSetHash &&
         (attestation.permitDeadline === null ||
           validation.deadline === attestation.permitDeadline)
@@ -238,7 +249,8 @@ export const attestationRouter = router({
                 id: attestation.id,
                 status:
                   attestation.reconciliationReason &&
-                  attestation.status === "confirmed"
+                  (attestation.status === "confirmed" ||
+                    attestation.status === "submitted")
                     ? ("revocation_pending" as const)
                     : attestation.status,
                 txHash: attestation.txHash,

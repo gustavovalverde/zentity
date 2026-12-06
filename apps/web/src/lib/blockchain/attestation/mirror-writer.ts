@@ -14,6 +14,7 @@ import { baseSepolia } from "viem/chains";
 import {
   canCreateProvider,
   createProvider,
+  isMissingGuardedRevocation,
   toHexPrefixed,
 } from "@/lib/blockchain/attestation/providers";
 import {
@@ -25,6 +26,7 @@ import {
   getCurrentMirrorComplianceLevel,
   getRevokedMirrorSource,
 } from "@/lib/db/queries/attestation";
+import { logger } from "@/lib/logging/logger";
 
 interface MirrorWriteResult {
   reason?: string;
@@ -88,15 +90,6 @@ async function readMirrorLevel(
     isAttested,
     currentLevel,
   };
-}
-
-function readMirrorAttestationId(userAddress: Address, session: MirrorSession) {
-  return session.client.readContract({
-    address: session.mirrorAddress,
-    abi: identityRegistryMirrorAbi,
-    functionName: "currentMirrorAttestationId",
-    args: [userAddress],
-  });
 }
 
 export async function writeMirrorCompliance(
@@ -169,8 +162,30 @@ export async function writeMirrorRevocation(
 
   const userAddress = attestation.walletAddress as Address;
   const session = getMirrorSession();
-  const mirrorId = await readMirrorAttestationId(userAddress, session);
-  if (mirrorId === 0n) {
+  const mirror = {
+    address: session.mirrorAddress,
+    abi: identityRegistryMirrorAbi,
+  } as const;
+  let versionReader:
+    | "currentComplianceGeneration"
+    | "currentMirrorAttestationId" = "currentComplianceGeneration";
+  const readVersion = () =>
+    session.client.readContract({
+      ...mirror,
+      functionName: versionReader,
+      args: [userAddress],
+    });
+  let version: bigint;
+  try {
+    version = await readVersion();
+  } catch (error) {
+    if (!isMissingGuardedRevocation(error)) {
+      throw error;
+    }
+    versionReader = "currentMirrorAttestationId";
+    version = await readVersion();
+  }
+  if (version === 0n) {
     return { status: "skipped", reason: "mirror_not_attested" };
   }
   const active = await createProvider(
@@ -179,17 +194,30 @@ export async function writeMirrorRevocation(
   if (
     active.isAttested ||
     !(await getRevokedMirrorSource(attestation.id)) ||
-    (await readMirrorAttestationId(userAddress, session)) !== mirrorId
+    (await readVersion()) !== version
   ) {
     return { status: "skipped", reason: "mirror_source_replaced" };
   }
 
-  const txHash = await session.client.writeContract({
-    address: session.mirrorAddress,
-    abi: identityRegistryMirrorAbi,
-    functionName: "revokeAttestation",
-    args: [userAddress],
-  });
+  if (versionReader === "currentMirrorAttestationId") {
+    logger.warn(
+      {
+        mirrorAddress: mirror.address,
+        mirrorAttestationId: String(version),
+        issuanceId: attestation.id,
+      },
+      "Legacy mirror revocation can revoke a replacement mined before execution"
+    );
+  }
+  const txHash = await session.client.writeContract(
+    versionReader === "currentComplianceGeneration"
+      ? {
+          ...mirror,
+          functionName: "revokeAttestationForGeneration",
+          args: [userAddress, version],
+        }
+      : { ...mirror, functionName: "revokeAttestation", args: [userAddress] }
+  );
 
   const receipt = await session.client.waitForTransactionReceipt({
     hash: txHash,

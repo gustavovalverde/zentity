@@ -416,10 +416,14 @@ On-chain attestation revocation is one delivery target of the canonical validity
 1. A revoke transition updates the current account snapshot and appends one `identity_validity_events` row.
 2. The transition queues credential-status updates, CIBA cancellation, RP validity notices, and the first batch of on-chain revocations. Each batch reads the current issuance state and queues eligible issuances without an existing delivery for the event. This covers previous wallets and issuances that become active while a chain event is on hold.
 3. The worker checks the issuing registry for the matching attestation before sending the revocation. A registry address change leaves work for the previous registry on hold until that registry is available for reconciliation.
-4. An outstanding permit stays in `revocation_pending` until it expires, its nonce is spent, or the worker revokes the matching attestation. If it mines after the identity was revoked, chain ingestion queues revocation for that issuance.
+4. The worker checks for a mined issuance before considering permit expiry or nonce consumption. An expired permit may have mined before its deadline without a transaction hash recorded in Zentity.
 5. The same delivery framework handles retries and operator visibility; `admin.retryPendingRevocations` is an operational convenience, not a second revocation architecture.
 
 Chain-originated revocations and confirmations also feed back through the same validity pipeline, so "confirmed on chain," "revoked on chain," and "valid in product" converge on one lifecycle model.
+
+When a chain revocation belongs to a historical verification, Zentity queues revocations for that verification's issuances and preserves the current account snapshot. Revoking the effective verification also retires the account's active humanity credentials.
+
+On legacy issuing registries and Base mirrors, the worker logs that an address-only revoke can clear a replacement mined between the final read and transaction execution.
 
 ### Migrate and reconcile existing issuances
 
@@ -432,7 +436,7 @@ pnpm exec tsx scripts/backfill-attestation-registries.ts \
 
 The backfill updates rows whose registry address is missing. If a network already used several registries, establish each row's issuing registry from deployment or transaction records before assigning it. The ingress cursor starts independently for each registry. Use `admin.ingestChainRevocations` with `fromBlock` to replay revocations that predate the normal lookback.
 
-An observed registry entry can bind a single previously confirmed legacy row for that wallet and registry. A successful legacy submission with a matching registry entry records the registry attestation ID and commitment. Missing issuance evidence or a legacy row that could belong to several verifications requires operator review. The app records the hold, logs a warning, and saves an observed revocation before advancing the cursor. Use `admin.listAttestationReconciliationHolds` with `kind: "issuances"` or `kind: "chain_revocations"` to list outstanding work. Use the last returned ID as `afterId` to continue a listing.
+An observed registry entry can bind a single previously confirmed legacy row for that wallet and registry. The app selects the permit ABI from the transaction selector. A successful legacy submission with a matching registry entry records the registry attestation ID and commitment. A successful receipt with unreadable calldata goes on hold as `receipt_unmatched`. A legacy issuance stays on hold when the worker cannot tie it to the verification being revoked. The app logs holds and saves observed revocations before advancing the cursor. Use `admin.listAttestationReconciliationHolds` with `kind: "issuances"` or `kind: "chain_revocations"` to list outstanding work. Use the last returned ID as `afterId` to continue a listing.
 
 To resolve an ambiguous candidate, verify historical evidence that ties the account to the specific issuance. Record the verified commitment and registry attestation ID on the matching `blockchain_attestations` row, along with the verification ID if the account has several verifications. Legacy timestamps cannot establish which verification authorized a reused row. If the held event lacks the commitment or registry attestation ID, record those fields on the event once you have verified them. The next ingress pass applies the held revocation to the matching row. For an unavailable registry, restore access to the issuing registry and run `admin.retryPendingRevocations` after the hold retry interval. The mirror delivery waits for the issuing registry delivery. A revocation observed directly on the issuing registry also queues mirror work for that issuance.
 
@@ -447,7 +451,7 @@ The Base mirror is a delivery target of the same validity pipeline:
 3. The delivery worker schedules `mirror_compliance_write`.
 4. The mirror writer reads the current compliance level from the identity read model at execution time.
 5. The writer calls Base `IdentityRegistryMirror.recordCompliance(user, level)`.
-6. A revoke transition queues `mirror_revocation_write` for the pinned source issuance. The worker checks for another confirmed source or a replacement in the issuing registry before calling `revokeAttestation(user)`. The deployed mirror accepts only the wallet address, so those checks cannot guard against a replacement written to Base between the final check and transaction execution.
+6. A revoke transition queues `mirror_revocation_write` for the pinned source issuance. The worker checks for another confirmed source or a replacement in the issuing registry. On mirrors with generation support, `revokeAttestationForGeneration` checks the observed generation when the transaction executes. Every successful `recordCompliance` call advances that generation.
 
 This keeps the mirror eventually consistent with the canonical read model while avoiding a parallel queue or mirror-specific table.
 

@@ -24,20 +24,22 @@ import {
 } from "@zentity/contracts";
 import {
   BaseError,
-  type ContractFunctionArgs,
   ContractFunctionRevertedError,
   ContractFunctionZeroDataError,
   createWalletClient,
   decodeFunctionData,
   http,
+  parseAbi,
   publicActions,
   serializeSignature,
   TransactionNotFoundError,
   TransactionReceiptNotFoundError,
+  toFunctionSelector,
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 
 import { env } from "@/env";
+import { logger } from "@/lib/logging/logger";
 
 import { resolveHardhatFhevmChain } from "../confidential/client-networks";
 import {
@@ -104,6 +106,16 @@ interface AttestationCall {
   deadline: number;
 }
 
+// The published 0.9.0 registry encoded document attributes in both tuples.
+const legacyAttestWithPermitAbi = parseAbi([
+  "struct LegacyPermit { uint8 birthYearOffset; uint16 countryCode; uint8 complianceLevel; bool isBlacklisted; bytes32 proofSetHash; uint32 policyVersion; uint256 deadline; uint8 v; bytes32 r; bytes32 s; }",
+  "struct LegacyEncryptedAttributes { bytes32 birthYearOffset; bytes32 countryCode; bytes32 complianceLevel; bytes32 isBlacklisted; bytes inputProof; }",
+  "function attestWithPermit(LegacyPermit permit, uint8 consentV, bytes32 consentR, bytes32 consentS, uint8 consentAttributeMask, uint256 consentDeadline, LegacyEncryptedAttributes encryptedAttributes)",
+]);
+const legacyAttestWithPermitSelector = toFunctionSelector(
+  legacyAttestWithPermitAbi[0]
+);
+
 export function decodeAttestationCall(
   tx: { to: string | null; from: string; input: `0x${string}` },
   registry: string,
@@ -116,18 +128,36 @@ export function decodeAttestationCall(
     return null;
   }
   try {
-    const decoded = decodeFunctionData({
-      abi: identityRegistryAbi,
-      data: tx.input,
-    });
+    const decoded =
+      tx.input.slice(0, 10) === legacyAttestWithPermitSelector
+        ? decodeFunctionData({ abi: legacyAttestWithPermitAbi, data: tx.input })
+        : decodeFunctionData({ abi: identityRegistryAbi, data: tx.input });
     if (decoded.functionName !== "attestWithPermit") {
       return null;
     }
-    const [permit, consentV] = decoded.args;
+    const [
+      permit,
+      consentV,
+      consentR,
+      consentS,
+      attributeMask,
+      consentDeadline,
+    ] = decoded.args;
     return {
       commitment: permit.proofSetHash,
       deadline: Number(permit.deadline),
-      consent: consentV === 0 ? null : toConsentReceipt(decoded.args),
+      consent:
+        consentV === 0
+          ? null
+          : {
+              attributeMask,
+              deadline: Number(consentDeadline),
+              signature: serializeSignature({
+                r: consentR,
+                s: consentS,
+                v: BigInt(consentV),
+              }),
+            },
     };
   } catch {
     return null;
@@ -177,27 +207,6 @@ function isTransactionNotFoundError(error: unknown): boolean {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-/** Decode consent from the version 3 registry call, between the permit and encrypted attributes. */
-function toConsentReceipt(
-  args: ContractFunctionArgs<
-    typeof identityRegistryAbi,
-    "nonpayable" | "payable",
-    "attestWithPermit"
-  >
-): OnChainConsentReceipt {
-  const [, consentV, consentR, consentS, attributeMask, consentDeadline] = args;
-
-  return {
-    attributeMask,
-    deadline: Number(consentDeadline),
-    signature: serializeSignature({
-      r: consentR,
-      s: consentS,
-      v: BigInt(consentV),
-    }),
-  };
 }
 
 export class AttestationProvider implements IAttestationProvider {
@@ -451,18 +460,18 @@ export class AttestationProvider implements IAttestationProvider {
         args: [wallet, 0n],
       });
     } catch (error) {
-      const selectorMissing =
-        error instanceof BaseError &&
-        error.walk(
-          (cause) =>
-            cause instanceof ContractFunctionZeroDataError ||
-            (cause instanceof ContractFunctionRevertedError &&
-              cause.raw === "0x")
-        );
-      if (!selectorMissing) {
+      if (!isMissingGuardedRevocation(error)) {
         throw error;
       }
       supportsGuardedRevocation = false;
+      logger.warn(
+        {
+          networkId: this.networkId,
+          registryAddress: registry.address,
+          expectedAttestationId: String(expectedAttestationId),
+        },
+        "Legacy registry revocation can revoke a replacement mined before execution"
+      );
     }
 
     const txHash = await client.writeContract(
@@ -482,6 +491,19 @@ export class AttestationProvider implements IAttestationProvider {
       throw new Error("Registry revocation reverted");
     }
   }
+}
+
+export function isMissingGuardedRevocation(error: unknown): boolean {
+  return (
+    error instanceof BaseError &&
+    Boolean(
+      error.walk(
+        (cause) =>
+          cause instanceof ContractFunctionZeroDataError ||
+          (cause instanceof ContractFunctionRevertedError && cause.raw === "0x")
+      )
+    )
+  );
 }
 
 // ---------------------------------------------------------------------------

@@ -3,7 +3,7 @@ import "server-only";
 import { and, eq, gt, isNull, or, type SQL } from "drizzle-orm";
 import { cache } from "react";
 
-import { db } from "../connection";
+import { type DbExecutor, db } from "../connection";
 import {
   type HumanityChallenge,
   type HumanityCredential,
@@ -66,6 +66,23 @@ export async function listActiveHumanityCredentials(
   executor: Executor
 ): Promise<HumanityCredential[]> {
   return await selectActiveHumanityCredentials(userId, executor);
+}
+
+export async function retireHumanityCredentials(
+  userId: string,
+  revokedAt: string,
+  executor: DbExecutor
+): Promise<void> {
+  await executor
+    .update(humanityCredentials)
+    .set({ revokedAt, updatedAt: revokedAt })
+    .where(
+      and(
+        eq(humanityCredentials.userId, userId),
+        isNull(humanityCredentials.revokedAt)
+      )
+    )
+    .run();
 }
 
 // ─── Challenge lifecycle ─────────────────────────────────────────────

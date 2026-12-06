@@ -40,6 +40,7 @@ import {
   getRevokedMirrorSource,
   holdRegistryIssuance,
   reconcileRegistryIssuance,
+  resolveIssuanceVerificationId,
 } from "@/lib/db/queries/attestation";
 import {
   denyPendingCibaRequest,
@@ -122,7 +123,6 @@ async function scheduleRegistryRevocationBatch(
   event: IdentityValidityEvent,
   executor: DbExecutor
 ): Promise<boolean> {
-  const now = Math.floor(Date.now() / 1000);
   const scheduled = executor
     .select({ id: identityValidityDeliveries.id })
     .from(identityValidityDeliveries)
@@ -163,14 +163,6 @@ async function scheduleRegistryRevocationBatch(
           event.source === "chain" ? undefined : exists(revokedVerification)
         ),
         ne(blockchainAttestations.status, "revoked"),
-        or(
-          inArray(blockchainAttestations.status, [
-            "confirmed",
-            "revocation_pending",
-          ]),
-          sql`${blockchainAttestations.txHash} is not null`,
-          sql`coalesce(${blockchainAttestations.permitDeadline}, unixepoch(${blockchainAttestations.updatedAt}) + 3600) >= ${now}`
-        ),
         notExists(scheduled)
       )
     )
@@ -361,7 +353,12 @@ export async function scheduleValidityDeliveries(
           Boolean(getBaseSepoliaMirrorConfig())
         );
       } else {
-        targets = await buildRevocationDeliveryTargets(event.userId, executor);
+        if (event.source !== "chain" || event.validityStatus === "revoked") {
+          targets = await buildRevocationDeliveryTargets(
+            event.userId,
+            executor
+          );
+        }
         if (revokedRegistryIssuanceId) {
           targets.push(
             ...registryRevocationTargets(
@@ -524,6 +521,19 @@ async function deliverBlockchainAttestationRevocation(
     issuance = result.attestation;
   }
 
+  const event = await getIdentityValidityEventById(delivery.eventId);
+  if (!event) {
+    throw new Error(`Missing validity event ${delivery.eventId}`);
+  }
+  const verificationId = await resolveIssuanceVerificationId(issuance);
+  if (
+    (event.source === "chain" || !issuance.issuedVerificationId) &&
+    (!verificationId || verificationId !== event.verificationId)
+  ) {
+    await holdRegistryIssuance(issuance.id, "legacy_ambiguous");
+    return "reconciliation";
+  }
+
   if (
     active.isAttested &&
     issuance.issuedCommitment === registry.commitment &&
@@ -570,6 +580,7 @@ async function deliverBlockchainAttestationRevocation(
     .update(blockchainAttestations)
     .set({
       status: "revoked",
+      issuedVerificationId: verificationId,
       revokedAt: isoTimestampNow,
       reconciliationReason: null,
     })

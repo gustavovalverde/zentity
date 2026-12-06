@@ -270,6 +270,9 @@ export async function recordChainAttestationConfirmed(args: {
         blockNumber: args.blockNumber,
         ...(args.txHash && { txHash: args.txHash }),
         errorMessage: null,
+        ...(issued.reconciliationReason === "receipt_unmatched" && {
+          reconciliationReason: null,
+        }),
       })
       .where(eq(blockchainAttestations.id, issued.id))
       .run();

@@ -34,8 +34,8 @@ pnpm install --frozen-lockfile
 
 ## Confidential-chain contracts
 
-The web app and demo relying party install `zentity-contracts-a6a2eef.tgz` from this directory. The archive is from commit `a6a2eef93433a39ca4b92e5bdb66c0f35ccc4f9f` of `feat/guarded-revoke` in the Zentity contracts repository. Its SHA-256 is `16564e17f0467b4ea5e7e6f158a12124dc1008cf5cd31f4c3d1b76b60fdf1c2e`.
+The web app and demo relying party install `zentity-contracts-519a8d3.tgz` from this directory. The archive is from commit `519a8d3becc8ebb9e1d441fcc02486fc11e14d0a` of `feat/guarded-revoke` in the Zentity contracts repository. Its SHA-256 is `a47c3e42d80731495b8a1352b21c8cf9394c337f76ea6640bc75fc4ecd39032a`.
 
 This is the `@zentity/contracts` 0.10.0 candidate. Its package metadata still reports 0.9.0. When 0.10.0 is published, update both applications and the lockfile to use the published package. The confidential-chain deployment must use the version 3 registry and matching compliance contracts.
 
-Registries with `revokeIdentityForAttestation` check the issuance ID when a revocation transaction executes. Zentity uses `revokeIdentityFor` on earlier registries such as `79579c0`. On those deployments, a replacement mined between the worker’s registry read and the revocation transaction can still be revoked.
+Registries with `revokeIdentityForAttestation` check the issuance ID when a revocation transaction executes. Base mirrors with `revokeAttestationForGeneration` check the observed compliance generation. The app logs the risk of revoking a replacement when it falls back to address-only revocation on older contracts such as `79579c0`.

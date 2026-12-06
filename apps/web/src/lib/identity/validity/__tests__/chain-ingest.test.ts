@@ -226,6 +226,105 @@ describe("ingestChainValidityEvents", () => {
     );
   });
 
+  it.each([false, true])(
+    "queues only historical issuance deliveries after re-verification (replay: %s)",
+    async (replay) => {
+      mockMirrorConfig.mockReturnValue({ enabled: true });
+      const userId = await createTestUser();
+      const oldVerification = await seedIdentity(userId);
+      const source = await seedIssuance(
+        userId,
+        oldVerification,
+        ISSUED_COMMITMENT,
+        "30"
+      );
+      const sibling = await seedIssuance(
+        userId,
+        oldVerification,
+        "sibling",
+        "31"
+      );
+      const currentVerification = await seedIdentity(
+        userId,
+        "2026-04-25T00:00:00Z"
+      );
+      const current = await seedIssuance(
+        userId,
+        currentVerification,
+        SECOND_COMMITMENT,
+        "32"
+      );
+      const snapshot = await db.select().from(identityBundles).get();
+      expect(snapshot?.effectiveVerificationId).toBe(currentVerification);
+
+      if (replay) {
+        await db
+          .update(blockchainAttestations)
+          .set({ issuedVerificationId: null })
+          .where(eq(blockchainAttestations.id, source.id))
+          .run();
+        await expect(scanRevocation()).resolves.toMatchObject({
+          heldRevocations: 1,
+        });
+        await db
+          .update(blockchainAttestations)
+          .set({ issuedVerificationId: oldVerification })
+          .where(eq(blockchainAttestations.id, source.id))
+          .run();
+        await db.run(sql`CREATE TRIGGER reject_historical_delivery
+          BEFORE INSERT ON identity_validity_deliveries
+          BEGIN SELECT RAISE(ABORT, 'delivery write failed'); END`);
+        try {
+          await expect(
+            ingestChainValidityEvents({ networkId: mockNetwork.id })
+          ).rejects.toThrow('insert into "identity_validity_deliveries"');
+          await expect(
+            db.select().from(heldChainRevocations).get()
+          ).resolves.toMatchObject({ id: REVOCATION_EVENT_ID });
+          await expect(
+            db
+              .select()
+              .from(blockchainAttestations)
+              .where(eq(blockchainAttestations.id, source.id))
+              .get()
+          ).resolves.toMatchObject({ status: "confirmed" });
+        } finally {
+          await db.run(sql`DROP TRIGGER reject_historical_delivery`);
+        }
+        await ingestChainValidityEvents({ networkId: mockNetwork.id });
+      } else {
+        await scanRevocation();
+      }
+
+      await expect(
+        db.select().from(heldChainRevocations).all()
+      ).resolves.toEqual([]);
+      await expect(db.select().from(identityBundles).get()).resolves.toEqual(
+        snapshot
+      );
+      const deliveries = await db
+        .select()
+        .from(identityValidityDeliveries)
+        .all();
+      expect(
+        deliveries.map(({ target, targetKey }) => [target, targetKey])
+      ).toEqual(
+        expect.arrayContaining([
+          ["mirror_revocation_write", source.id],
+          ["blockchain_attestation_revocation", sibling.id],
+        ])
+      );
+      expect(
+        deliveries.every(
+          ({ target, targetKey }) =>
+            targetKey !== current.id &&
+            (target === "mirror_revocation_write" ||
+              target === "blockchain_attestation_revocation")
+        )
+      ).toBe(true);
+    }
+  );
+
   it("holds a reused legacy row until its verification is identified", async () => {
     const userId = await createTestUser();
     await seedIdentity(userId, "2026-01-02T00:00:00.000Z");

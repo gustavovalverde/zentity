@@ -6,6 +6,14 @@ import type { SecurityPosture } from "@zentity/sdk/protocol";
 import type { Session } from "@/lib/auth/auth-config";
 
 import { eq } from "drizzle-orm";
+import {
+  encodeFunctionData,
+  pad,
+  parseAbi,
+  toEventSelector,
+  zeroHash,
+} from "viem";
+import { generatePrivateKey } from "viem/accounts";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { rateLimiters } = vi.hoisted(() => ({
@@ -14,6 +22,7 @@ const { rateLimiters } = vi.hoisted(() => ({
 const mockIsWalletLinkedToUser = vi.fn();
 const mockGetEnabledNetworks = vi.fn();
 const mockGetNetworkById = vi.fn();
+const mockCreateNetworkPublicClient = vi.fn();
 const mockCanCreateProvider = vi.fn();
 const mockCreateProvider = vi.fn();
 const mockGetExplorerTxUrl = vi.fn();
@@ -33,10 +42,13 @@ const mockUpsertAttestationEvidence = vi.fn();
 const mockGetSecurityPosture = vi.fn();
 
 // All mocks must be hoisted before any imports
-vi.mock("@/lib/blockchain/networks", () => ({
+vi.mock(import("@/lib/blockchain/networks"), async (importOriginal) => ({
+  ...(await importOriginal()),
   getEnabledNetworks: (...args: unknown[]) => mockGetEnabledNetworks(...args),
   getNetworkById: (...args: unknown[]) => mockGetNetworkById(...args),
   getExplorerTxUrl: (...args: unknown[]) => mockGetExplorerTxUrl(...args),
+  createNetworkPublicClient: (...args) =>
+    mockCreateNetworkPublicClient(...args),
 }));
 
 vi.mock("@/lib/blockchain/attestation/providers", () => ({
@@ -200,8 +212,8 @@ const WALLET_A = "0x0000000000000000000000000000000000000001";
 const WALLET_B = "0x0000000000000000000000000000000000000002";
 const IDENTITY_REGISTRY = "0x00000000000000000000000000000000000000aa";
 const CONSENT_RECEIPT = `0x${"4".repeat(130)}`;
-const TX_HASH = `0x${"1".repeat(64)}`;
-const PROOF_SET_HASH = `0x${"a".repeat(64)}`;
+const TX_HASH = `0x${"1".repeat(64)}` as const;
+const PROOF_SET_HASH = `0x${"a".repeat(64)}` as const;
 const VERIFICATION_EXPIRES_AT = new Date(
   Date.now() + 30 * 60_000
 ).toISOString();
@@ -1001,70 +1013,167 @@ describe("attestation router", () => {
     );
   });
 
-  it("keeps a mined legacy submission eligible for reconciliation", async () => {
-    const { db } = await import("@/lib/db/connection");
-    const { blockchainAttestations } = await import("@/lib/db/schema/identity");
-    const { createTestUser } = await import("@/test-utils/db-test-utils");
-    const userId = await createTestUser();
-    const submitted = await db
-      .insert(blockchainAttestations)
-      .values({
-        userId,
-        registryAddress: IDENTITY_REGISTRY.toLowerCase(),
-        networkId: "confidential_sepolia",
-        chainId: 11_155_111,
-        status: "submitted",
-        txHash: TX_HASH,
-        walletAddress: WALLET_A,
-      })
-      .returning()
-      .get();
-    const provider = createProviderMock({
-      getAttestationStatus: vi.fn().mockResolvedValue({
-        isAttested: true,
-        proofSetHash: PROOF_SET_HASH,
-        attestationId: 7n,
-      }),
-    });
-    mockCreateProvider.mockReturnValue(provider);
-    mockListSubmittedBlockchainAttestations.mockResolvedValueOnce([submitted]);
-    mockGetBlockchainAttestationByUserAndNetwork.mockResolvedValue({
-      id: "other-issuance",
-      status: "pending",
-    });
+  it.each([true, false])(
+    "holds a successful legacy receipt for reconciliation (known selector: %s)",
+    async (knownSelector) => {
+      const { db } = await import("@/lib/db/connection");
+      const { blockchainAttestations } = await import(
+        "@/lib/db/schema/identity"
+      );
+      const { createTestUser } = await import("@/test-utils/db-test-utils");
+      const userId = await createTestUser();
+      const submitted = await db
+        .insert(blockchainAttestations)
+        .values({
+          userId,
+          registryAddress: IDENTITY_REGISTRY.toLowerCase(),
+          networkId: "confidential_sepolia",
+          chainId: 11_155_111,
+          status: "submitted",
+          txHash: TX_HASH,
+          walletAddress: WALLET_A,
+        })
+        .returning()
+        .get();
+      // The deployed @zentity/contracts 0.9.0 ABI includes four plaintext fields
+      // and four ciphertext handles.
+      const abi = parseAbi([
+        "function attestWithPermit((uint8,uint16,uint8,bool,bytes32,uint32,uint256,uint8,bytes32,bytes32),uint8,bytes32,bytes32,uint8,uint256,(bytes32,bytes32,bytes32,bytes32,bytes))",
+      ]);
+      const call = encodeFunctionData({
+        abi,
+        functionName: "attestWithPermit",
+        args: [
+          [
+            25,
+            840,
+            3,
+            false,
+            PROOF_SET_HASH,
+            1,
+            1_700_000_000n,
+            27,
+            zeroHash,
+            zeroHash,
+          ],
+          0,
+          zeroHash,
+          zeroHash,
+          0,
+          0n,
+          [zeroHash, zeroHash, zeroHash, zeroHash, "0x"],
+        ],
+      });
+      expect(call.slice(0, 10)).toBe("0x16b592d8");
+      const { AttestationProvider } = await vi.importActual<
+        typeof import("@/lib/blockchain/attestation/providers")
+      >("@/lib/blockchain/attestation/providers");
+      const provider = new AttestationProvider({
+        ...mockGetNetworkById(),
+        registrarPrivateKey: generatePrivateKey(),
+        rpcUrl: "http://localhost:8545",
+      });
+      const client = provider.getWalletClient();
+      vi.spyOn(provider, "getWalletClient").mockReturnValue(client);
+      const block = {
+        blockHash: zeroHash,
+        blockNumber: 54n,
+        transactionIndex: 0,
+      };
+      const transaction = {
+        ...block,
+        from: WALLET_A,
+        to: IDENTITY_REGISTRY,
+      } as const;
+      const receipt = vi
+        .spyOn(client, "getTransactionReceipt")
+        .mockResolvedValue({
+          ...transaction,
+          status: "success",
+          type: "legacy",
+          contractAddress: null,
+          effectiveGasPrice: 1n,
+          gasUsed: 200_000n,
+          cumulativeGasUsed: 200_000n,
+          transactionHash: TX_HASH,
+          logsBloom: "0x",
+          logs: [
+            {
+              ...block,
+              address: IDENTITY_REGISTRY,
+              topics: [
+                toEventSelector("IdentityAttested(address)"),
+                pad(WALLET_A),
+              ],
+              data: "0x",
+              removed: false,
+              logIndex: 0,
+              transactionHash: TX_HASH,
+            },
+          ],
+        });
+      vi.spyOn(client, "getTransaction").mockResolvedValue({
+        ...transaction,
+        hash: TX_HASH,
+        type: "legacy",
+        typeHex: "0x0",
+        gas: 200_000n,
+        gasPrice: 1n,
+        nonce: 0,
+        r: zeroHash,
+        s: zeroHash,
+        v: 27n,
+        value: 0n,
+        input: knownSelector ? call : "0xdeadbeef",
+      });
+      mockCreateNetworkPublicClient.mockReturnValue({
+        getBlock: vi
+          .fn()
+          .mockResolvedValue({ number: 54n, timestamp: 1_699_999_999n }),
+        readContract: vi.fn().mockImplementation(({ functionName }) => {
+          return Promise.resolve(
+            functionName === "proofSetHashes" ? PROOF_SET_HASH : 7n
+          );
+        }),
+      });
+      mockCreateProvider.mockReturnValue(provider);
+      mockListSubmittedBlockchainAttestations.mockResolvedValueOnce([
+        submitted,
+      ]);
+      mockGetBlockchainAttestationByUserAndNetwork.mockResolvedValue({
+        id: "other-issuance",
+        status: "pending",
+      });
 
-    const actual = await vi.importActual<
-      typeof import("@/lib/identity/validity/transition")
-    >("@/lib/identity/validity/transition");
-    mockRecordChainAttestationConfirmed.mockImplementationOnce(
-      actual.recordChainAttestationConfirmed
-    );
-    const caller = await createCaller(authedSession);
-    await expect(
-      caller.refresh({ networkId: "confidential_sepolia" })
-    ).resolves.toMatchObject({ status: "revocation_pending" });
-    await expect(
-      db
-        .select()
-        .from(blockchainAttestations)
-        .where(eq(blockchainAttestations.id, submitted.id))
-        .get()
-    ).resolves.toMatchObject({
-      status: "confirmed",
-      issuedCommitment: PROOF_SET_HASH,
-      chainAttestationId: "7",
-      issuedVerificationId: null,
-      reconciliationReason: "legacy_unmatched",
-    });
-    expect(mockUpdateBlockchainAttestationFailed).not.toHaveBeenCalled();
-    expect(provider.checkTransaction).toHaveBeenCalledExactlyOnceWith(TX_HASH);
-    expect(mockRecordChainAttestationConfirmed).toHaveBeenCalledWith(
-      expect.objectContaining({
-        attestation: submitted,
-        chainAttestationId: "7",
-      })
-    );
-  });
+      const actual = await vi.importActual<
+        typeof import("@/lib/identity/validity/transition")
+      >("@/lib/identity/validity/transition");
+      mockRecordChainAttestationConfirmed.mockImplementationOnce(
+        actual.recordChainAttestationConfirmed
+      );
+      const caller = await createCaller(authedSession);
+      await expect(
+        caller.refresh({ networkId: "confidential_sepolia" })
+      ).resolves.toMatchObject({ status: "revocation_pending" });
+      await expect(
+        db
+          .select()
+          .from(blockchainAttestations)
+          .where(eq(blockchainAttestations.id, submitted.id))
+          .get()
+      ).resolves.toMatchObject({
+        status: knownSelector ? "confirmed" : "submitted",
+        issuedCommitment: knownSelector ? PROOF_SET_HASH : null,
+        chainAttestationId: knownSelector ? "7" : null,
+        issuedVerificationId: null,
+        reconciliationReason: knownSelector
+          ? "legacy_unmatched"
+          : "receipt_unmatched",
+      });
+      expect(mockUpdateBlockchainAttestationFailed).not.toHaveBeenCalled();
+      expect(receipt).toHaveBeenCalledExactlyOnceWith({ hash: TX_HASH });
+    }
+  );
 
   it("refreshes all reverted submissions behind a confirmed issuance", async () => {
     const networkId = "confidential_sepolia";

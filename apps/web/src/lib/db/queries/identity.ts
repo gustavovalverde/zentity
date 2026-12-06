@@ -12,7 +12,7 @@ import type {
   ValidityTransitionSource,
 } from "../schema/identity";
 
-import { and, desc, eq, isNull, ne } from "drizzle-orm";
+import { and, desc, eq, ne } from "drizzle-orm";
 // React.cache() is per-request memoization - NOT persistent across requests.
 // Safe for shared computers: each HTTP request gets isolated cache scope.
 import { cache } from "react";
@@ -50,6 +50,7 @@ import {
   signedClaims,
   zkChallenges,
 } from "../schema/privacy";
+import { retireHumanityCredentials } from "./humanity";
 
 export function isChipVerified(v: IdentityVerification | null): boolean {
   return v?.method === "nfc_chip" && v.status === "verified";
@@ -1058,16 +1059,7 @@ export async function revokeIdentity(
     // gates on bundle validity). Auditors can still read the row by
     // `revokedAt`; the unique-active index releases the provider slot for
     // a future re-attach.
-    await tx
-      .update(humanityCredentials)
-      .set({ revokedAt: now, updatedAt: now })
-      .where(
-        and(
-          eq(humanityCredentials.userId, userId),
-          isNull(humanityCredentials.revokedAt)
-        )
-      )
-      .run();
+    await retireHumanityCredentials(userId, now, tx);
 
     // Step 3: Clear selected credential state on the identity bundle
     let shouldRecordRevocation = false;

@@ -646,7 +646,12 @@ export const blockchainAttestations = sqliteTable(
     chainId: integer("chain_id").notNull(),
     registryAddress: text("registry_address"),
     reconciliationReason: text("reconciliation_reason", {
-      enum: ["registry_unavailable", "legacy_unmatched", "legacy_ambiguous"],
+      enum: [
+        "registry_unavailable",
+        "legacy_unmatched",
+        "legacy_ambiguous",
+        "receipt_unmatched",
+      ],
     }),
     status: text("status", {
       enum: [

@@ -505,7 +505,10 @@ export function confirmLegacyAttestationFromReceipt(
         chainAttestationId: receipt.chainAttestationId,
         blockNumber: receipt.blockNumber,
         confirmedAt: sql`coalesce(${blockchainAttestations.confirmedAt}, ${isoTimestampNow})`,
-        reconciliationReason: sql`coalesce(${blockchainAttestations.reconciliationReason}, 'legacy_unmatched')`,
+        reconciliationReason: sql`case
+          when ${blockchainAttestations.reconciliationReason} is null
+            or ${blockchainAttestations.reconciliationReason} = 'receipt_unmatched'
+          then 'legacy_unmatched' else ${blockchainAttestations.reconciliationReason} end`,
         errorMessage: null,
       })
       .where(
@@ -557,6 +560,9 @@ export async function holdRegistryIssuance(
         eq(blockchainAttestations.id, id),
         or(
           isNull(blockchainAttestations.reconciliationReason),
+          reason === "legacy_ambiguous"
+            ? sql`${blockchainAttestations.reconciliationReason} is not 'legacy_ambiguous'`
+            : undefined,
           // Ambiguity stays on hold until an operator verifies the issuance.
           and(
             eq(
@@ -574,6 +580,52 @@ export async function holdRegistryIssuance(
     logger.warn(
       { issuanceId: id, reason },
       "Attestation reconciliation required"
+    );
+  }
+}
+
+export async function resolveIssuanceVerificationId(
+  issuance: BlockchainAttestation,
+  executor: DbExecutor = db
+): Promise<string | null> {
+  if (issuance.issuedVerificationId) {
+    return issuance.issuedVerificationId;
+  }
+  if (issuance.reconciliationReason === "legacy_ambiguous") {
+    return null;
+  }
+  const [verification, other] = await executor
+    .select({ id: identityVerifications.id })
+    .from(identityVerifications)
+    .where(eq(identityVerifications.userId, issuance.userId))
+    .limit(2)
+    .all();
+  return verification && !other ? verification.id : null;
+}
+
+export async function holdUnmatchedAttestationReceipt(
+  id: string,
+  txHash: string
+): Promise<void> {
+  const changed = await db
+    .update(blockchainAttestations)
+    .set({
+      reconciliationReason: "receipt_unmatched",
+      updatedAt: blockchainAttestations.updatedAt,
+    })
+    .where(
+      and(
+        eq(blockchainAttestations.id, id),
+        eq(blockchainAttestations.status, "submitted"),
+        eq(blockchainAttestations.txHash, txHash),
+        isNull(blockchainAttestations.reconciliationReason)
+      )
+    )
+    .run();
+  if (changed.rowsAffected) {
+    logger.warn(
+      { issuanceId: id, txHash },
+      "Successful attestation receipt requires reconciliation"
     );
   }
 }
@@ -868,7 +920,8 @@ export async function updateBlockchainAttestationFailed(
       and(
         eq(blockchainAttestations.id, id),
         eq(blockchainAttestations.status, "submitted"),
-        eq(blockchainAttestations.txHash, txHash)
+        eq(blockchainAttestations.txHash, txHash),
+        sql`${blockchainAttestations.reconciliationReason} is not 'receipt_unmatched'`
       )
     )
     .run();

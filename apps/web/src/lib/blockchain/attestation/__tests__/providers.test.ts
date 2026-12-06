@@ -3,6 +3,8 @@ import { ContractFunctionRevertedError } from "viem";
 import { generatePrivateKey } from "viem/accounts";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { logger } from "@/lib/logging/logger";
+
 import { AttestationEvidenceExpiryError } from "../permit-deadline";
 import { AttestationProvider } from "../providers";
 
@@ -227,6 +229,7 @@ describe("AttestationProvider revocation", () => {
 
   it("uses the older write when the registry lacks the guarded selector", async () => {
     const { provider, simulate, write } = mockRevocationClient();
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => undefined);
     simulate.mockRejectedValue(
       new ContractFunctionRevertedError({
         abi: identityRegistryAbi,
@@ -242,6 +245,10 @@ describe("AttestationProvider revocation", () => {
         functionName: "revokeIdentityFor",
         args: [WALLET],
       })
+    );
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({ expectedAttestationId: "32" }),
+      expect.stringContaining("can revoke a replacement")
     );
   });
 
