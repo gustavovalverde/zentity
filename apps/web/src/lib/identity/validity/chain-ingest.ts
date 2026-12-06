@@ -1,7 +1,7 @@
 import "server-only";
 
 import { identityRegistryAbi } from "@zentity/contracts";
-import { and, eq, isNotNull, ne } from "drizzle-orm";
+import { and, eq, ne } from "drizzle-orm";
 import { parseAbiItem } from "viem";
 
 import {
@@ -19,8 +19,8 @@ import {
   expireAttestationPermits,
   findAttestationPermit,
   getRegistryIssuance,
+  listActiveIssuanceRegistries,
   type RegistryWallet,
-  reopenOrphanedPermitExpirations,
 } from "@/lib/db/queries/attestation";
 import { retireHumanityCredentials } from "@/lib/db/queries/humanity";
 import {
@@ -29,17 +29,16 @@ import {
   upsertIdentityValiditySourceCursor,
 } from "@/lib/db/queries/identity-validity";
 import {
-  type BlockchainAttestation,
   blockchainAttestations,
   identityBundles,
   identityValidityEvents,
   identityVerifications,
 } from "@/lib/db/schema/identity";
+import { logger } from "@/lib/logging/logger";
 
 import {
   recordChainAttestationConfirmed,
   recordValidityTransition,
-  rewindAttestationConfirmation,
 } from "./transition";
 
 const MAX_BLOCK_RANGE = 50_000;
@@ -103,9 +102,34 @@ export function ingestChainValidityEvents(args: {
 }
 
 async function scanChainValidityEvents(args: {
-  fromBlock?: number;
   networkId: string;
-}): Promise<{
+  fromBlock?: number;
+}) {
+  const network = getNetworkById(args.networkId);
+  if (!(network?.enabled && network.contracts.identityRegistry)) {
+    throw new Error(
+      `Chain validity ingress is not configured for ${args.networkId}`
+    );
+  }
+  const registry = network.contracts.identityRegistry.toLowerCase();
+  const result = await scanRegistry(network, registry, args.fromBlock);
+  const oldScopes = await listActiveIssuanceRegistries(
+    network.id,
+    network.chainId
+  );
+  for (const { registryAddress } of oldScopes) {
+    if (registryAddress && registryAddress !== registry) {
+      await scanRegistry(network, registryAddress);
+    }
+  }
+  return result;
+}
+
+async function scanRegistry(
+  network: NonNullable<ReturnType<typeof getNetworkById>>,
+  address: string,
+  requestedFrom?: number
+): Promise<{
   cursorAdvancedTo: number | null;
   eventsSeen: number;
   fromBlock: number;
@@ -118,49 +142,49 @@ async function scanChainValidityEvents(args: {
   toBlock: number;
   transitionsCreated: number;
 }> {
-  const network = getNetworkById(args.networkId);
-  if (!(network?.enabled && network.contracts.identityRegistry)) {
-    throw new Error(
-      `Chain validity ingress is not configured for ${args.networkId}`
-    );
-  }
-
   const client = createNetworkPublicClient(network);
-  const registry =
-    network.contracts.identityRegistry.toLowerCase() as `0x${string}`;
+  const registry = address as `0x${string}`;
   const registryKey = `${network.chainId}:${registry}`;
   const cursorKey = `${network.id}:${registryKey}`;
-  const currentBlock = Number(await client.getBlockNumber());
+  const finalBlock = await client.getBlock({
+    blockTag: network.id === "hardhat" ? "latest" : "finalized",
+  });
+  const currentBlock = Number(finalBlock.number);
   const cursor = await getIdentityValiditySourceCursor("chain", cursorKey);
   const lastHeight = cursor?.lastSeenBlockNumber ?? -1;
-  const fork = Boolean(
-    cursor?.lastSeenBlockHash &&
+  const assertCursor = async () => {
+    if (
+      cursor?.lastSeenBlockHash &&
       (lastHeight > currentBlock ||
         (await client.getBlock({ blockNumber: BigInt(lastHeight) })).hash !==
           cursor.lastSeenBlockHash)
-  );
+    ) {
+      logger.error(
+        { networkId: network.id, registry, lastHeight },
+        "Finalized registry cursor hash changed"
+      );
+      throw new Error("Finalized registry cursor hash changed");
+    }
+  };
+  await assertCursor();
   const scope = {
-    networkId: args.networkId,
+    networkId: network.id,
     chainId: network.chainId,
     registryAddress: registry,
   };
-  const orphaned = fork
-    ? await findOrphanedConfirmations(scope, currentBlock, client)
-    : [];
-  const earliest =
-    cursor?.firstScannedBlock ??
-    Math.max(0, currentBlock - MAX_BLOCK_RANGE + 1);
-  let fromBlock = args.fromBlock ?? earliest;
-  if (fork) {
-    fromBlock = Math.min(earliest, fromBlock, currentBlock);
-  } else if (lastHeight >= 0) {
-    fromBlock = Math.min(args.fromBlock ?? lastHeight + 1, lastHeight + 1);
-  }
+  const nextBlock =
+    lastHeight >= 0
+      ? lastHeight + 1
+      : Math.max(0, currentBlock - MAX_BLOCK_RANGE + 1);
+  const fromBlock =
+    lastHeight >= 0
+      ? Math.min(requestedFrom ?? nextBlock, nextBlock)
+      : (requestedFrom ?? nextBlock);
   const toBlock = Math.min(currentBlock, fromBlock + MAX_BLOCK_RANGE - 1);
 
   if (toBlock < fromBlock) {
     return {
-      networkId: args.networkId,
+      networkId: network.id,
       fromBlock,
       toBlock,
       eventsSeen: 0,
@@ -326,8 +350,16 @@ async function scanChainValidityEvents(args: {
     observations.push({ kind, revocation });
   }
 
+  await assertCursor();
   const canonicalEnd = await client.getBlock({ blockNumber: BigInt(toBlock) });
-  if (canonicalEnd.hash !== rangeEnd.hash) {
+  const finalizedTip =
+    toBlock === currentBlock
+      ? canonicalEnd
+      : await client.getBlock({ blockNumber: finalBlock.number });
+  if (
+    canonicalEnd.hash !== rangeEnd.hash ||
+    finalizedTip.hash !== finalBlock.hash
+  ) {
     throw new Error("Chain changed during validity ingestion");
   }
   await db.transaction(async (tx) => {
@@ -338,16 +370,9 @@ async function scanChainValidityEvents(args: {
     );
     if (
       currentCursor?.lastSeenBlockHash !== cursor?.lastSeenBlockHash ||
-      currentCursor?.lastSeenBlockNumber !== cursor?.lastSeenBlockNumber ||
-      currentCursor?.firstScannedBlock !== cursor?.firstScannedBlock
+      currentCursor?.lastSeenBlockNumber !== cursor?.lastSeenBlockNumber
     ) {
       throw new Error("Chain validity cursor advanced during ingestion");
-    }
-    for (const issuance of orphaned) {
-      await rewindAttestationConfirmation(issuance, tx);
-    }
-    if (fork) {
-      await reopenOrphanedPermitExpirations(scope, rangeEnd.timestamp, tx);
     }
     for (const observation of observations) {
       if (observation.kind === "attested") {
@@ -398,26 +423,15 @@ async function scanChainValidityEvents(args: {
         skippedDuplicate += 1;
       }
     }
-    const advances = fork || toBlock >= lastHeight;
-    const firstScannedBlock = Math.min(
-      cursor?.firstScannedBlock ?? fromBlock,
-      fromBlock
-    );
-    if (advances) {
+    if (toBlock >= lastHeight) {
       await expireAttestationPermits(scope, rangeEnd.timestamp, tx);
-    }
-    if (advances || firstScannedBlock !== cursor?.firstScannedBlock) {
-      const height = advances ? toBlock : lastHeight;
       await upsertIdentityValiditySourceCursor(
         {
           source: "chain",
           network: cursorKey,
-          cursor: String(height),
-          lastSeenBlockNumber: height,
-          lastSeenBlockHash: advances
-            ? canonicalEnd.hash
-            : cursor?.lastSeenBlockHash,
-          firstScannedBlock,
+          cursor: String(toBlock),
+          lastSeenBlockNumber: toBlock,
+          lastSeenBlockHash: canonicalEnd.hash,
         },
         tx
       );
@@ -425,7 +439,7 @@ async function scanChainValidityEvents(args: {
   });
 
   return {
-    networkId: args.networkId,
+    networkId: network.id,
     fromBlock,
     toBlock,
     eventsSeen: attestationLogs.length + revocationLogs.length,
@@ -435,45 +449,8 @@ async function scanChainValidityEvents(args: {
     skippedUnknownAttestation,
     skippedUnknownSubject,
     skippedUserAlreadyRevoked,
-    cursorAdvancedTo: fork ? toBlock : Math.max(lastHeight, toBlock),
+    cursorAdvancedTo: Math.max(lastHeight, toBlock),
   };
-}
-
-async function findOrphanedConfirmations(
-  scope: Omit<RegistryWallet, "walletAddress">,
-  head: number,
-  client: ReturnType<typeof createNetworkPublicClient>
-) {
-  const issued = await db
-    .select()
-    .from(blockchainAttestations)
-    .where(
-      and(
-        eq(blockchainAttestations.networkId, scope.networkId),
-        eq(blockchainAttestations.chainId, scope.chainId),
-        eq(blockchainAttestations.registryAddress, scope.registryAddress),
-        isNotNull(blockchainAttestations.confirmingBlockHash)
-      )
-    )
-    .all();
-  const canonical = new Map<number, string>();
-  const orphaned: BlockchainAttestation[] = [];
-  for (const issuance of issued) {
-    const height = issuance.blockNumber;
-    if (height === null || height > head) {
-      orphaned.push(issuance);
-      continue;
-    }
-    let hash = canonical.get(height);
-    if (!hash) {
-      hash = (await client.getBlock({ blockNumber: BigInt(height) })).hash;
-      canonical.set(height, hash);
-    }
-    if (hash !== issuance.confirmingBlockHash) {
-      orphaned.push(issuance);
-    }
-  }
-  return orphaned;
 }
 
 type ChainRevocation = RegistryWallet & {
@@ -519,7 +496,6 @@ async function applyRegistryRevocation(
     .set({
       status: "revoked",
       revokedAt: revocation.occurredAt,
-      reconciliationReason: null,
       updatedAt: revocation.occurredAt,
     })
     .where(
@@ -575,7 +551,6 @@ async function applyRegistryRevocation(
     sourceBlockNumber: revocation.blockNumber,
     occurredAt: revocation.occurredAt,
     reason: "blockchain_attestation_revoked",
-    revokedRegistryIssuanceId: attestation.id,
     registryOnly: historical,
     ...(!historical && {
       bundleSnapshot: {

@@ -58,10 +58,6 @@ export type ValidityEventKind = (typeof validityEventKindEnum)[number];
 export const validityDeliveryTargetEnum = [
   "oidc4vci_credential_status",
   "ciba_request_cancellation",
-  "blockchain_attestation_revocation",
-  "blockchain_attestation_revocation_fanout",
-  "mirror_compliance_write",
-  "mirror_revocation_write",
   "rp_validity_notice",
 ] as const;
 
@@ -275,7 +271,6 @@ export const identityValidityEvents = sqliteTable(
     sourceEventId: text("source_event_id"),
     sourceNetwork: text("source_network"),
     sourceBlockNumber: integer("source_block_number"),
-    registryRevocationCursor: text("registry_revocation_cursor"),
     triggeredBy: text("triggered_by"),
     reason: text("reason"),
     createdAt: text("created_at").notNull().default(isoTimestampNow),
@@ -310,7 +305,6 @@ export const identityValiditySourceCursors = sqliteTable(
     cursor: text("cursor"),
     lastSeenBlockNumber: integer("last_seen_block_number"),
     lastSeenBlockHash: text("last_seen_block_hash"),
-    firstScannedBlock: integer("first_scanned_block"),
     createdAt: text("created_at").notNull().default(isoTimestampNow),
     updatedAt: text("updated_at")
       .notNull()
@@ -595,11 +589,6 @@ export const attestationEvidence = sqliteTable(
     policyVersion: text("policy_version"),
     policyHash: text("policy_hash"),
     proofSetHash: text("proof_set_hash"),
-    consentReceipt: text("consent_receipt"),
-    consentIssuanceId: text("consent_issuance_id"),
-    consentScope: text("consent_scope"),
-    consentedAt: text("consented_at"),
-    consentRpId: text("consent_rp_id"),
     createdAt: text("created_at").notNull().default(isoTimestampNow),
     updatedAt: text("updated_at")
       .notNull()
@@ -648,9 +637,6 @@ export const blockchainAttestations = sqliteTable(
     networkId: text("network_id").notNull(),
     chainId: integer("chain_id").notNull(),
     registryAddress: text("registry_address"),
-    reconciliationReason: text("reconciliation_reason", {
-      enum: ["registry_unavailable"],
-    }),
     status: text("status", {
       enum: [
         "pending",
@@ -668,6 +654,8 @@ export const blockchainAttestations = sqliteTable(
     chainAttestationId: text("chain_attestation_id"),
     submissionHash: text("submission_hash"),
     calldataDigest: text("calldata_digest"),
+    consentReceipt: text("consent_receipt"),
+    consentScope: text("consent_scope"),
     confirmingBlockHash: text("confirming_block_hash"),
     txHash: text("tx_hash"),
     blockNumber: integer("block_number"),
@@ -683,7 +671,11 @@ export const blockchainAttestations = sqliteTable(
     check(
       "attestation_receipt_binding",
       sql`(${table.chainAttestationId} is null) = (${table.txHash} is null)
-        and (${table.status} != 'confirmed' or ${table.chainAttestationId} is not null)`
+        and (${table.status} != 'confirmed' or (
+          ${table.txHash} is not null and ${table.blockNumber} is not null
+          and ${table.confirmingBlockHash} is not null and ${table.permitNonce} is not null
+          and ${table.calldataDigest} is not null and ${table.chainAttestationId} is not null
+        ))`
     ),
     index("idx_attestations_user_status").on(table.userId, table.status),
     index("idx_attestations_user_issuance").on(table.userId, table.id),
@@ -710,9 +702,29 @@ export const blockchainAttestations = sqliteTable(
       table.issuedCommitment,
       table.chainAttestationId
     ),
-    index("idx_attestations_reconciliation").on(
-      table.reconciliationReason,
-      table.id
+  ]
+);
+
+export const registrarTransactions = sqliteTable(
+  "registrar_transactions",
+  {
+    chainId: integer("chain_id").notNull(),
+    registrar: text("registrar").notNull(),
+    walletAddress: text("wallet_address").notNull(),
+    nonce: integer("nonce").notNull(),
+    signedTransaction: text("signed_transaction")
+      .$type<`0x${string}`>()
+      .notNull(),
+  },
+  (table) => [
+    uniqueIndex("registrar_transactions_signer_nonce").on(
+      table.chainId,
+      table.registrar,
+      table.nonce
+    ),
+    uniqueIndex("registrar_transactions_chain_wallet").on(
+      table.chainId,
+      table.walletAddress
     ),
   ]
 );

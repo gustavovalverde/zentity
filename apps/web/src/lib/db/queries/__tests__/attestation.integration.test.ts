@@ -13,7 +13,6 @@ import {
   hasConfirmedBlockchainAttestation,
   recordAttestationIssuance,
   recordAttestationSubmissionHint,
-  reopenOrphanedPermitExpirations,
   upsertAttestationEvidence,
 } from "@/lib/db/queries/attestation";
 import {
@@ -65,6 +64,9 @@ describe("attestation queries", () => {
       .update(blockchainAttestations)
       .set({
         status: "confirmed",
+        confirmingBlockHash: "0xblock",
+        calldataDigest: "0xdigest",
+        permitNonce: "0",
         txHash: "0xtx2",
         chainAttestationId: "1",
         blockNumber: 123,
@@ -111,10 +113,6 @@ describe("attestation queries", () => {
     await expect(
       getBlockchainAttestationByUserAndNetwork(userId, "sepolia")
     ).resolves.toMatchObject({ status: "expired", txHash: null });
-    await reopenOrphanedPermitExpirations(scope, 12n, db);
-    await expect(getOpenAttestationPermit(userId)).resolves.toMatchObject({
-      status: "pending",
-    });
   });
 
   it("selects the confirmed issuance over a newer open permit", async () => {
@@ -132,6 +130,9 @@ describe("attestation queries", () => {
         {
           ...sepolia,
           status: "confirmed",
+          blockNumber: 123,
+          confirmingBlockHash: "0xblock",
+          calldataDigest: "0xdigest",
           chainAttestationId: "19",
           txHash: "0xconfirmed",
         },
@@ -156,40 +157,6 @@ describe("attestation queries", () => {
         expect.objectContaining({ networkId: "hardhat", status: "pending" }),
       ])
     );
-  });
-
-  it("preserves evidence on consent-only and partial policy updates", async () => {
-    const userId = await createTestUser();
-    const subject = { userId, verificationId: crypto.randomUUID() };
-    await upsertAttestationEvidence({
-      ...subject,
-      policyVersion: "v1",
-      policyHash: "hash-1",
-      proofSetHash: "proof-1",
-    });
-    await upsertAttestationEvidence({
-      ...subject,
-      consentReceipt: "0xreceipt",
-      consentScope: "0x0c",
-    });
-    await upsertAttestationEvidence({
-      ...subject,
-      policyVersion: "v2",
-      policyHash: null,
-      proofSetHash: null,
-    });
-    await expect(
-      getAttestationEvidenceByUserAndVerification(
-        userId,
-        subject.verificationId
-      )
-    ).resolves.toMatchObject({
-      policyVersion: "v1",
-      policyHash: "hash-1",
-      proofSetHash: "proof-1",
-      consentReceipt: "0xreceipt",
-      consentScope: "0x0c",
-    });
   });
 
   it("replaces both policy fields when supplied together", async () => {

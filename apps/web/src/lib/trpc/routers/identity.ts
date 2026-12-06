@@ -44,6 +44,7 @@ import {
   ANTISPOOF_REAL_THRESHOLD,
   FACE_MATCH_MIN_CONFIDENCE,
 } from "@/lib/identity/liveness/thresholds";
+import { reconcileChainState } from "@/lib/identity/validity/chain-reconciliation";
 import { deliverPendingValidityDeliveries } from "@/lib/identity/validity/delivery";
 import { getIdentityValidityOverview } from "@/lib/identity/validity/read-model";
 import { dobDaysToBirthYearOffset } from "@/lib/identity/verification/birth-year";
@@ -463,7 +464,10 @@ const revokeProcedure = adminProcedure
       "admin"
     );
     if (result.eventId) {
-      await deliverPendingValidityDeliveries({ eventId: result.eventId });
+      await Promise.all([
+        deliverPendingValidityDeliveries({ eventId: result.eventId }),
+        reconcileChainState(),
+      ]);
     }
     return result;
   });
@@ -483,7 +487,10 @@ const selfRevokeProcedure = protectedProcedure
       "product"
     );
     if (result.eventId) {
-      await deliverPendingValidityDeliveries({ eventId: result.eventId });
+      await Promise.all([
+        deliverPendingValidityDeliveries({ eventId: result.eventId }),
+        reconcileChainState(),
+      ]);
     }
     return result;
   });

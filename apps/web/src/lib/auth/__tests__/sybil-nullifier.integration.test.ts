@@ -428,12 +428,17 @@ describe("sybil nullifier disclosure", () => {
         chainAttestationId: "7",
         txHash: `0x${"d".repeat(64)}`,
         status: "confirmed",
+        permitNonce: "0",
+        calldataDigest: "0xdigest",
+        confirmingBlockHash: "0xblock",
+        blockNumber: 9,
       })
       .run();
     registry.getBlockNumber.mockResolvedValue(10n);
     const blockHash = `0x${"b".repeat(64)}`;
     registry.getBlock.mockResolvedValue({
       hash: blockHash,
+      number: 10n,
       timestamp: 1_800_000_000n,
       parentHash: `0x${"e".repeat(64)}`,
     });

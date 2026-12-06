@@ -16,7 +16,6 @@ import {
 } from "vitest";
 
 import { encryptPrivateKey } from "@/lib/auth/oidc/jwt-signer";
-import { getBaseSepoliaMirrorConfig } from "@/lib/blockchain/networks";
 import { db } from "@/lib/db/connection";
 import { attachHumanityCredential } from "@/lib/db/queries/humanity";
 import {
@@ -248,7 +247,7 @@ describe("identity revocation cascade", () => {
     expect(compliance.policy.checks.sybilResistant).toBe(false);
   });
 
-  it("processes blockchain revocation through the delivery worker", async () => {
+  it("records the desired registry revocation independently of delivered events", async () => {
     await seedVerifiedIdentity(userId);
     const bundle = await getIdentityBundleByUserId(userId);
     const attestationId = crypto.randomUUID();
@@ -258,6 +257,10 @@ describe("identity revocation cascade", () => {
         id: attestationId,
         userId,
         status: "confirmed",
+        permitNonce: "0",
+        calldataDigest: "0xdigest",
+        confirmingBlockHash: "0xblock",
+        blockNumber: 9,
         issuedVerificationId: bundle?.effectiveVerificationId,
         txHash: `0x${"a".repeat(64)}`,
         chainAttestationId: "1",
@@ -273,14 +276,7 @@ describe("identity revocation cascade", () => {
       "fraud",
       "admin"
     );
-    // A configured Base Sepolia mirror schedules a mirror_revocation_write
-    // alongside the primary blockchain_attestation_revocation.
-    const mirrorEnabled = Boolean(getBaseSepoliaMirrorConfig());
-    expect(result.scheduledDeliveries).toBe(mirrorEnabled ? 2 : 1);
-
-    await deliverPendingValidityDeliveries({
-      eventId: result.eventId as string,
-    });
+    expect(result.scheduledDeliveries).toBe(0);
 
     const attestation = await db
       .select()

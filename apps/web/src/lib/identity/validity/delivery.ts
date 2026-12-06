@@ -7,40 +7,9 @@ import type {
   ValidityDeliveryTarget,
 } from "@/lib/db/schema/identity";
 
-import {
-  and,
-  asc,
-  desc,
-  eq,
-  exists,
-  inArray,
-  lte,
-  ne,
-  notExists,
-  notInArray,
-  or,
-  sql,
-} from "drizzle-orm";
+import { and, desc, eq, exists, inArray, lte, or } from "drizzle-orm";
 
-import {
-  writeMirrorCompliance,
-  writeMirrorRevocation,
-} from "@/lib/blockchain/attestation/mirror-writer";
-import {
-  canCreateProvider,
-  createProvider,
-} from "@/lib/blockchain/attestation/providers";
-import {
-  getBaseSepoliaMirrorConfig,
-  getNetworkById,
-} from "@/lib/blockchain/networks";
 import { type DbExecutor, db } from "@/lib/db/connection";
-import {
-  getBlockchainAttestationById,
-  getRevokedMirrorSource,
-  holdRegistryIssuance,
-  verificationMatchesRevocation,
-} from "@/lib/db/queries/attestation";
 import {
   denyPendingCibaRequest,
   listPendingCibaRequestIdsByUserId,
@@ -53,10 +22,8 @@ import {
   markIdentityValidityDeliveryDelivered,
   markIdentityValidityDeliveryRetrying,
 } from "@/lib/db/queries/identity-validity";
-import { isoTimestampNow } from "@/lib/db/schema/auth";
 import {
   blockchainAttestations,
-  identityValidityDeliveries,
   identityValidityEvents,
   identityVerifications,
 } from "@/lib/db/schema/identity";
@@ -69,20 +36,12 @@ import {
 const MAX_ATTEMPTS_BY_TARGET: Record<ValidityDeliveryTarget, number> = {
   oidc4vci_credential_status: 1,
   ciba_request_cancellation: 1,
-  blockchain_attestation_revocation: 3,
-  blockchain_attestation_revocation_fanout: 3,
-  mirror_compliance_write: 3,
-  mirror_revocation_write: 3,
   rp_validity_notice: 3,
 };
 
 const RETRY_DELAY_MS_BY_TARGET: Record<ValidityDeliveryTarget, number[]> = {
   oidc4vci_credential_status: [],
   ciba_request_cancellation: [],
-  blockchain_attestation_revocation: [1000, 3000],
-  blockchain_attestation_revocation_fanout: [1000, 3000],
-  mirror_compliance_write: [1000, 3000],
-  mirror_revocation_write: [1000, 3000],
   rp_validity_notice: [1000, 3000],
 };
 
@@ -101,37 +60,13 @@ function getNextAvailableAt(
   return new Date(now.getTime() + delayMs).toISOString();
 }
 
-function registryRevocationTargets(
-  id: string,
-  mirrorEnabled: boolean
-): DeliveryTargetDescriptor[] {
-  const targets: DeliveryTargetDescriptor[] = [
-    { target: "blockchain_attestation_revocation", targetKey: id },
-  ];
-  if (mirrorEnabled) {
-    targets.push({ target: "mirror_revocation_write", targetKey: id });
-  }
-  return targets;
-}
-
-const REVOCATION_BATCH_SIZE = 50;
-const REGISTRY_REVOCATION = "blockchain_attestation_revocation";
-const REGISTRY_REVOCATION_FANOUT = "blockchain_attestation_revocation_fanout";
-
-async function scheduleRegistryRevocationBatch(
+async function markDesiredRegistryRevocation(
   event: IdentityValidityEvent,
   executor: DbExecutor
-): Promise<boolean> {
-  const scheduled = executor
-    .select({ id: identityValidityDeliveries.id })
-    .from(identityValidityDeliveries)
-    .where(
-      and(
-        eq(identityValidityDeliveries.eventId, event.id),
-        eq(identityValidityDeliveries.target, REGISTRY_REVOCATION),
-        eq(identityValidityDeliveries.targetKey, blockchainAttestations.id)
-      )
-    );
+) {
+  if (event.reason === "blockchain_attestation_no_longer_authorized") {
+    return;
+  }
   const revokedVerification = executor
     .select({ id: identityVerifications.id })
     .from(identityVerifications)
@@ -146,47 +81,31 @@ async function scheduleRegistryRevocationBatch(
         lte(identityVerifications.revokedAt, event.createdAt)
       )
     );
-  const rows = await executor
-    .select({ id: blockchainAttestations.id })
-    .from(blockchainAttestations)
-    .where(
-      and(
-        eq(blockchainAttestations.userId, event.userId),
-        or(
-          event.verificationId
-            ? eq(
-                blockchainAttestations.issuedVerificationId,
-                event.verificationId
-              )
-            : undefined,
-          event.source !== "chain" && event.validityStatus === "revoked"
-            ? exists(revokedVerification)
-            : undefined
-        ),
-        notInArray(blockchainAttestations.status, ["revoked", "expired"]),
-        notExists(scheduled)
-      )
-    )
-    .orderBy(asc(blockchainAttestations.id))
-    .limit(REVOCATION_BATCH_SIZE + 1)
-    .all();
-
-  const ids = rows.slice(0, REVOCATION_BATCH_SIZE).map(({ id }) => id);
-  const mirrorEnabled = Boolean(getBaseSepoliaMirrorConfig());
-  await scheduleTargets(
-    event,
-    ids.flatMap((id) => registryRevocationTargets(id, mirrorEnabled)),
-    executor
+  const applies = or(
+    event.verificationId
+      ? eq(blockchainAttestations.issuedVerificationId, event.verificationId)
+      : undefined,
+    event.source !== "chain" && event.validityStatus === "revoked"
+      ? exists(revokedVerification)
+      : undefined
   );
-  const lastId = ids.at(-1);
-  if (lastId) {
+  if (applies) {
     await executor
-      .update(identityValidityEvents)
-      .set({ registryRevocationCursor: lastId })
-      .where(eq(identityValidityEvents.id, event.id))
+      .update(blockchainAttestations)
+      .set({ status: "revocation_pending" })
+      .where(
+        and(
+          eq(blockchainAttestations.userId, event.userId),
+          applies,
+          inArray(blockchainAttestations.status, [
+            "pending",
+            "submitted",
+            "confirmed",
+          ])
+        )
+      )
       .run();
   }
-  return rows.length > REVOCATION_BATCH_SIZE;
 }
 
 async function buildRevocationDeliveryTargets(
@@ -224,75 +143,6 @@ async function buildRevocationDeliveryTargets(
   ];
 }
 
-async function scheduleTargets(
-  event: IdentityValidityEvent,
-  targets: DeliveryTargetDescriptor[],
-  executor: DbExecutor
-): Promise<void> {
-  const registryIds = targets
-    .filter(({ target }) => target === REGISTRY_REVOCATION)
-    .map(({ targetKey }) => targetKey);
-  if (registryIds.length) {
-    await executor
-      .update(blockchainAttestations)
-      .set({
-        status: "revocation_pending",
-        confirmedAt: sql`case when ${blockchainAttestations.status} = 'confirmed'
-          then coalesce(${blockchainAttestations.confirmedAt}, ${blockchainAttestations.updatedAt})
-          else ${blockchainAttestations.confirmedAt} end`,
-        updatedAt: blockchainAttestations.updatedAt,
-      })
-      .where(
-        and(
-          inArray(blockchainAttestations.id, registryIds),
-          ne(blockchainAttestations.status, "revoked")
-        )
-      )
-      .run();
-  }
-  await createIdentityValidityDeliveries(
-    targets.map((target) => ({
-      eventId: event.id,
-      userId: event.userId,
-      ...target,
-    })),
-    executor
-  );
-}
-
-async function buildMirrorComplianceWriteTargets(
-  userId: string,
-  sourceNetwork: string | null,
-  executor: DbExecutor = db,
-  issuanceId?: string
-): Promise<DeliveryTargetDescriptor[]> {
-  if (!getBaseSepoliaMirrorConfig()) {
-    return [];
-  }
-
-  const conditions = [
-    eq(blockchainAttestations.userId, userId),
-    eq(blockchainAttestations.status, "confirmed"),
-  ];
-  if (issuanceId) {
-    conditions.push(eq(blockchainAttestations.id, issuanceId));
-  }
-  if (sourceNetwork) {
-    conditions.push(eq(blockchainAttestations.networkId, sourceNetwork));
-  }
-
-  return (
-    await executor
-      .select({ id: blockchainAttestations.id })
-      .from(blockchainAttestations)
-      .where(and(...conditions))
-      .all()
-  ).map((attestation) => ({
-    target: "mirror_compliance_write" as const,
-    targetKey: attestation.id,
-  }));
-}
-
 async function buildRpValidityNoticeTargets(
   userId: string
 ): Promise<DeliveryTargetDescriptor[]> {
@@ -304,118 +154,43 @@ async function buildRpValidityNoticeTargets(
   }));
 }
 
-async function buildValidityChangeDeliveryTargets(
-  userId: string,
-  sourceNetwork: string | null,
-  executor: DbExecutor = db,
-  issuanceId?: string
-): Promise<DeliveryTargetDescriptor[]> {
-  const [rpValidityTargets, mirrorComplianceTargets] = await Promise.all([
-    buildRpValidityNoticeTargets(userId),
-    buildMirrorComplianceWriteTargets(
-      userId,
-      sourceNetwork,
-      executor,
-      issuanceId
-    ),
-  ]);
-
-  return [...rpValidityTargets, ...mirrorComplianceTargets];
-}
-
 export async function scheduleValidityDeliveries(
   eventId: string,
   executor?: DbExecutor,
-  options: { registryOnly?: boolean; revokedRegistryIssuanceId?: string } = {}
+  options: { registryOnly?: boolean } = {}
 ): Promise<IdentityValidityDelivery[]> {
   if (!executor) {
     return await db.transaction((tx) =>
       scheduleValidityDeliveries(eventId, tx, options)
     );
   }
-  const { registryOnly, revokedRegistryIssuanceId } = options;
   const event = await getIdentityValidityEventById(eventId, executor);
   if (!event) {
     throw new Error(
       `Cannot schedule validity deliveries for missing event ${eventId}`
     );
   }
-
   let targets: DeliveryTargetDescriptor[] = [];
-
-  switch (event.eventKind) {
-    case "revoked":
-      if (
-        event.source === "chain" &&
-        event.sourceEventId?.startsWith("late-attestation:")
-      ) {
-        const targetKey = event.sourceEventId.split(":")[1] ?? "";
-        targets = registryRevocationTargets(
-          targetKey,
-          Boolean(getBaseSepoliaMirrorConfig())
-        );
-      } else {
-        if (
-          !registryOnly &&
-          (event.source !== "chain" || event.validityStatus === "revoked")
-        ) {
-          targets = await buildRevocationDeliveryTargets(
-            event.userId,
-            executor
-          );
-        }
-        if (revokedRegistryIssuanceId) {
-          targets.push(
-            ...registryRevocationTargets(
-              revokedRegistryIssuanceId,
-              Boolean(getBaseSepoliaMirrorConfig())
-            )
-          );
-        }
-        if (await scheduleRegistryRevocationBatch(event, executor)) {
-          targets.push({
-            target: REGISTRY_REVOCATION_FANOUT,
-            targetKey: event.id,
-          });
-        }
-      }
-      break;
-    case "verified":
-    case "stale":
-    case "superseded":
-      if (event.sourceEventId?.startsWith("orphaned-attestation:")) {
-        const issuanceId = event.sourceEventId.split(":")[1];
-        if (issuanceId && getBaseSepoliaMirrorConfig()) {
-          targets.push({
-            target: "mirror_revocation_write",
-            targetKey: issuanceId,
-          });
-        }
-        break;
-      }
-      targets = await buildValidityChangeDeliveryTargets(
-        event.userId,
-        event.source === "chain" ? event.sourceNetwork : null,
-        executor,
-        event.source === "chain" &&
-          event.sourceEventId?.startsWith("attestation:")
-          ? event.sourceEventId.split(":")[1]
-          : undefined
-      );
-      break;
-    case "failed":
-      targets = [];
-      break;
-    default: {
-      const unreachableEventKind: never = event.eventKind;
-      throw new Error(
-        `Unsupported identity validity event kind: ${unreachableEventKind}`
-      );
+  if (event.eventKind === "revoked") {
+    await markDesiredRegistryRevocation(event, executor);
+    if (
+      !options.registryOnly &&
+      event.reason !== "blockchain_attestation_no_longer_authorized" &&
+      (event.source !== "chain" || event.validityStatus === "revoked")
+    ) {
+      targets = await buildRevocationDeliveryTargets(event.userId, executor);
     }
+  } else if (event.eventKind !== "failed") {
+    targets = await buildRpValidityNoticeTargets(event.userId);
   }
-
-  await scheduleTargets(event, targets, executor);
-
+  await createIdentityValidityDeliveries(
+    targets.map((target) => ({
+      eventId: event.id,
+      userId: event.userId,
+      ...target,
+    })),
+    executor
+  );
   return await listIdentityValidityDeliveriesForEvent(eventId, executor);
 }
 
@@ -443,194 +218,6 @@ async function deliverCibaRequestCancellation(
   await denyPendingCibaRequest(delivery.targetKey);
 }
 
-const deferredDeliveries = {
-  awaiting_permit: {
-    delay: 15_000,
-    message: "Waiting for the outstanding attestation permit",
-  },
-  reconciliation: {
-    delay: 60_000,
-    message: "Waiting for attestation reconciliation",
-  },
-  registry_revocation_pending: {
-    delay: 15_000,
-    message: "Waiting for the issuing registry revocation",
-  },
-  continue_fanout: {
-    delay: 0,
-    message: "More attestation revocations to schedule",
-  },
-};
-
-type DeferredDelivery = keyof typeof deferredDeliveries;
-
-async function getPendingRegistryRevocation(
-  delivery: IdentityValidityDelivery,
-  executor: DbExecutor
-) {
-  const activeDelivery = await executor
-    .select({ id: identityValidityDeliveries.id })
-    .from(identityValidityDeliveries)
-    .where(
-      and(
-        eq(identityValidityDeliveries.id, delivery.id),
-        inArray(identityValidityDeliveries.status, ["pending", "retrying"])
-      )
-    )
-    .get();
-  if (!activeDelivery) {
-    return null;
-  }
-  const issuance = await getBlockchainAttestationById(
-    delivery.targetKey,
-    executor
-  );
-  return issuance?.status === "revocation_pending" ? issuance : null;
-}
-
-async function markRegistryIssuanceRevoked(
-  issuanceId: string,
-  executor: DbExecutor
-): Promise<void> {
-  await executor
-    .update(blockchainAttestations)
-    .set({
-      status: "revoked",
-      revokedAt: isoTimestampNow,
-      reconciliationReason: null,
-    })
-    .where(eq(blockchainAttestations.id, issuanceId))
-    .run();
-}
-
-async function deliverBlockchainAttestationRevocation(
-  delivery: IdentityValidityDelivery
-): Promise<DeferredDelivery | undefined> {
-  const attestation = await getPendingRegistryRevocation(delivery, db);
-  if (!attestation) {
-    return;
-  }
-
-  const network = getNetworkById(attestation.networkId);
-  if (
-    !attestation.registryAddress ||
-    network?.chainId !== attestation.chainId ||
-    network.contracts.identityRegistry.toLowerCase() !==
-      attestation.registryAddress ||
-    !canCreateProvider(attestation.networkId)
-  ) {
-    await holdRegistryIssuance(
-      attestation.id,
-      "registry_unavailable",
-      db,
-      "revocation_pending"
-    );
-    return "reconciliation";
-  }
-
-  const provider = createProvider(attestation.networkId);
-  const active = await provider.getAttestationStatus(attestation.walletAddress);
-  const registry = {
-    networkId: attestation.networkId,
-    chainId: attestation.chainId,
-    registryAddress: attestation.registryAddress,
-    walletAddress: attestation.walletAddress,
-    commitment: active.proofSetHash,
-    chainAttestationId: String(active.attestationId),
-  };
-
-  const result = await db.transaction(async (tx) => {
-    const issuance = await getPendingRegistryRevocation(delivery, tx);
-    if (!issuance) {
-      return;
-    }
-    if (!issuance.chainAttestationId) {
-      return { deferred: "awaiting_permit" } as const;
-    }
-
-    const event = await getIdentityValidityEventById(delivery.eventId, tx);
-    if (
-      !event ||
-      event.eventKind !== "revoked" ||
-      event.userId !== issuance.userId
-    ) {
-      throw new Error(`Invalid registry revocation event ${delivery.eventId}`);
-    }
-    const verificationId = issuance.issuedVerificationId;
-    const verification =
-      issuance.issuedVerificationId &&
-      event.source !== "chain" &&
-      event.verificationId !== verificationId
-        ? await tx
-            .select({
-              status: identityVerifications.status,
-              revokedAt: identityVerifications.revokedAt,
-            })
-            .from(identityVerifications)
-            .where(
-              and(
-                eq(identityVerifications.id, issuance.issuedVerificationId),
-                eq(identityVerifications.userId, event.userId)
-              )
-            )
-            .get()
-        : undefined;
-    if (
-      !(
-        verificationId &&
-        verificationMatchesRevocation(event, verificationId, verification)
-      )
-    ) {
-      throw new Error(
-        `Invalid registry revocation verification for issuance ${issuance.id}`
-      );
-    }
-
-    if (
-      active.isAttested &&
-      issuance.issuedCommitment === registry.commitment &&
-      issuance.chainAttestationId === registry.chainAttestationId
-    ) {
-      const txHash = await provider.revokeAttestation(
-        issuance.walletAddress,
-        active.attestationId
-      );
-      return {
-        txHash,
-        verificationId,
-        chainAttestationId: issuance.chainAttestationId,
-      };
-    }
-    await markRegistryIssuanceRevoked(issuance.id, tx);
-    return undefined;
-  });
-  if (result && !result.deferred) {
-    await provider.confirmRevocation(result.txHash);
-    await db.transaction(async (tx) => {
-      const issuance = await getPendingRegistryRevocation(delivery, tx);
-      if (
-        issuance?.issuedVerificationId === result.verificationId &&
-        issuance.chainAttestationId === result.chainAttestationId
-      ) {
-        await markRegistryIssuanceRevoked(issuance.id, tx);
-      }
-    });
-  }
-  return result?.deferred;
-}
-
-async function continueRegistryRevocationFanout(
-  eventId: string
-): Promise<DeferredDelivery | undefined> {
-  return await db.transaction(async (tx) => {
-    const event = await getIdentityValidityEventById(eventId, tx);
-    if (event && (await scheduleRegistryRevocationBatch(event, tx))) {
-      return "continue_fanout";
-    }
-    return undefined;
-  });
-}
-
 async function deliverRpValidityNotice(
   delivery: IdentityValidityDelivery
 ): Promise<void> {
@@ -649,49 +236,9 @@ async function deliverRpValidityNotice(
   });
 }
 
-async function deliverMirrorComplianceWrite(
-  delivery: IdentityValidityDelivery
-): Promise<void> {
-  await writeMirrorCompliance(delivery.targetKey);
-}
-
-async function deliverMirrorRevocationWrite(
-  delivery: IdentityValidityDelivery
-): Promise<DeferredDelivery | undefined> {
-  const registryDelivery = await db
-    .select({ status: identityValidityDeliveries.status })
-    .from(identityValidityDeliveries)
-    .where(
-      and(
-        eq(identityValidityDeliveries.eventId, delivery.eventId),
-        eq(identityValidityDeliveries.target, REGISTRY_REVOCATION),
-        eq(identityValidityDeliveries.targetKey, delivery.targetKey)
-      )
-    )
-    .get();
-  if (
-    registryDelivery?.status === "pending" ||
-    registryDelivery?.status === "retrying"
-  ) {
-    return "registry_revocation_pending";
-  }
-  if (registryDelivery?.status === "dead_letter") {
-    throw new Error("Issuing registry revocation failed");
-  }
-  const event = await getIdentityValidityEventById(delivery.eventId);
-  const orphaned = event?.reason === "blockchain_attestation_orphaned";
-  if (!(await getRevokedMirrorSource(delivery.targetKey, orphaned))) {
-    return;
-  }
-  const result = orphaned
-    ? await writeMirrorRevocation(delivery.targetKey, orphaned)
-    : await writeMirrorRevocation(delivery.targetKey);
-  return result.status === "deferred" ? "reconciliation" : undefined;
-}
-
 async function deliverValidityTarget(
   delivery: IdentityValidityDelivery
-): Promise<DeferredDelivery | undefined> {
+): Promise<void> {
   switch (delivery.target) {
     case "oidc4vci_credential_status":
       await deliverOidc4vciCredentialStatus(delivery);
@@ -699,15 +246,6 @@ async function deliverValidityTarget(
     case "ciba_request_cancellation":
       await deliverCibaRequestCancellation(delivery);
       return;
-    case "blockchain_attestation_revocation":
-      return await deliverBlockchainAttestationRevocation(delivery);
-    case REGISTRY_REVOCATION_FANOUT:
-      return await continueRegistryRevocationFanout(delivery.eventId);
-    case "mirror_compliance_write":
-      await deliverMirrorComplianceWrite(delivery);
-      return;
-    case "mirror_revocation_write":
-      return await deliverMirrorRevocationWrite(delivery);
     case "rp_validity_notice":
       await deliverRpValidityNotice(delivery);
       return;
@@ -765,20 +303,7 @@ export async function deliverPendingValidityDeliveries(
     const nextAttemptCount = delivery.attemptCount + 1;
 
     try {
-      const deferred = await deliverValidityTarget(delivery);
-      if (deferred) {
-        const { delay, message } = deferredDeliveries[deferred];
-        await markIdentityValidityDeliveryRetrying({
-          deliveryId: delivery.id,
-          attemptCount: delivery.attemptCount,
-          availableAt: new Date(now.getTime() + delay).toISOString(),
-          error: message,
-          lastAttemptedAt: attemptedAt,
-          status: "retrying",
-        });
-        retrying += 1;
-        continue;
-      }
+      await deliverValidityTarget(delivery);
       await markIdentityValidityDeliveryDelivered(
         delivery.id,
         nextAttemptCount,

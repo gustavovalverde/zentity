@@ -217,9 +217,8 @@ async function replacePendingAttestation(
         async () => {
           const result = await db.execute({
             sql: `select issuance.status, issuance.submission_hash, issuance.tx_hash,
-              issuance.confirming_block_hash, evidence.consent_receipt
+              issuance.confirming_block_hash, issuance.consent_receipt
               from blockchain_attestations issuance
-              join attestation_evidence evidence on evidence.consent_issuance_id = issuance.id
               where issuance.id = ?`,
             args: [data.issuanceId],
           });

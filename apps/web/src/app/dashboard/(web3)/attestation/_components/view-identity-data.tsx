@@ -161,7 +161,6 @@ export function ViewIdentityData() {
       networksData.networks.find(
         (network) =>
           network.attestation?.status === "confirmed" &&
-          !network.attestation.reconciliationRequired &&
           network.identityRegistry &&
           (!chainId || network.chainId === chainId)
       ) ?? null

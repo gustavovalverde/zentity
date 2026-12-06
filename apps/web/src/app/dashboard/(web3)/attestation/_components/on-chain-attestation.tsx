@@ -215,7 +215,6 @@ export function OnChainAttestation({
     () =>
       Boolean(
         selectedNetworkData?.attestation?.status === "confirmed" &&
-          !selectedNetworkData.attestation.reconciliationRequired &&
           selectedNetworkData?.identityRegistry &&
           selectedNetworkData?.complianceRules
       ),
@@ -573,7 +572,6 @@ const STATUS_VARIANT: Record<
   pending: "warning",
   submitted: "info",
   confirmed: "success",
-  failed: "destructive",
   revoked: "warning",
   revocation_pending: "warning",
 };
@@ -590,7 +588,6 @@ interface ApiNetworkStatus {
       | "revoked"
       | "revocation_pending"
       | null;
-    reconciliationRequired: boolean;
     txHash: string | null;
     blockNumber: number | null;
     confirmedAt: string | null;
@@ -716,16 +713,7 @@ const AttestationContentBody = memo(function AttestationContentBody({
         </div>
       </fieldset>
 
-      {selectedNetworkData?.attestation?.reconciliationRequired ? (
-        <Alert variant="warning">
-          <AlertTriangle className="h-4 w-4" />
-          <AlertTitle>Attestation Needs Review</AlertTitle>
-          <AlertDescription>
-            Confirmation is paused while this attestation is reviewed.
-          </AlertDescription>
-        </Alert>
-      ) : (
-        selectedNetworkData &&
+      {selectedNetworkData &&
         address &&
         (walletAuthorization ?? (
           <NetworkActions
@@ -741,8 +729,7 @@ const AttestationContentBody = memo(function AttestationContentBody({
             onSubmit={onSubmit}
             walletAddress={address}
           />
-        ))
-      )}
+        ))}
 
       {needsReAttestation ? (
         <Alert variant="warning">
@@ -756,7 +743,6 @@ const AttestationContentBody = memo(function AttestationContentBody({
       ) : null}
 
       {selectedNetworkData?.attestation?.status === "confirmed" &&
-      !selectedNetworkData.attestation.reconciliationRequired &&
       isCheckingOnChain ? (
         <div className="flex items-center gap-2 text-muted-foreground text-sm">
           <Spinner size="sm" />
@@ -821,10 +807,9 @@ const NetworkCard = memo(function NetworkCard({
   onSelect: () => void;
 }>) {
   const status = network.attestation?.status ?? undefined;
-  const held = network.attestation?.reconciliationRequired;
   const statusLabel =
     status === "revocation_pending" ? "Revocation pending" : status;
-  const statusIcon = getStatusIcon(held ? "failed" : status);
+  const statusIcon = getStatusIcon(status);
 
   return (
     <button
@@ -850,14 +835,9 @@ const NetworkCard = memo(function NetworkCard({
         </p>
       </div>
       {network.attestation && status ? (
-        <Badge
-          className="shrink-0"
-          variant={held ? "warning" : STATUS_VARIANT[status]}
-        >
+        <Badge className="shrink-0" variant={STATUS_VARIANT[status]}>
           {statusIcon}
-          <span className="ml-1 capitalize">
-            {held ? "Needs review" : statusLabel}
-          </span>
+          <span className="ml-1 capitalize">{statusLabel}</span>
         </Badge>
       ) : null}
     </button>
@@ -1034,7 +1014,11 @@ const NetworkActions = memo(function NetworkActions({
       <div className="space-y-3">
         <Alert variant="info">
           <Spinner className="size-5" />
-          <AlertTitle>Transaction Pending</AlertTitle>
+          <AlertTitle>
+            {attestation.status === "submitted"
+              ? "Submitted, waiting for finality"
+              : "Attestation permit open"}
+          </AlertTitle>
           <AlertDescription>
             Your attestation is being confirmed on {network.name}
           </AlertDescription>

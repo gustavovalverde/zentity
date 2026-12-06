@@ -30,7 +30,7 @@ const LOCAL_HARDHAT_BUTTON = /Local \(Hardhat\) Encrypted/i;
 const REGISTER_ON_BUTTON = /Register on/i;
 const UPDATE_ATTESTATION_BUTTON = /Update Attestation/i;
 const ATTESTED_ON_TEXT = /Attested on/i;
-const TRANSACTION_PENDING_TEXT = /Transaction Pending/i;
+const TRANSACTION_PENDING_TEXT = /Submitted, waiting for finality/i;
 const ATTESTATION_NETWORKS_REQUEST = /\/api\/trpc\/[^?]*attestation\.networks/;
 
 interface NetworkResponse {
@@ -216,14 +216,13 @@ test.describe("MetaMask wallet (Hardhat)", () => {
         );
         if (network?.attestation) {
           network.attestation.status = "submitted";
-          network.attestation.reconciliationRequired = true;
         }
       }
       await route.fulfill({ response, json: batch });
     });
     try {
       await page.reload();
-      await expect(page.getByText("Attestation Needs Review")).toBeVisible();
+      await expect(page.getByText(TRANSACTION_PENDING_TEXT)).toBeVisible();
       await expect(
         page.getByRole("button", { name: "Retry Attestation" })
       ).toHaveCount(0);
@@ -239,10 +238,17 @@ test.describe("MetaMask wallet (Hardhat)", () => {
       }
     );
     expect(revoked.ok()).toBe(true);
-    const inactive = await registryStatus();
-    expect(inactive.ok()).toBe(true);
-    expect(await inactive.json()).toMatchObject({
-      result: { data: { status: "not_attested" } },
-    });
+    await expect
+      .poll(
+        async () => {
+          const inactive = await registryStatus();
+          expect(inactive.ok()).toBe(true);
+          return await inactive.json();
+        },
+        { timeout: 75_000 }
+      )
+      .toMatchObject({
+        result: { data: { status: "not_attested" } },
+      });
   });
 });

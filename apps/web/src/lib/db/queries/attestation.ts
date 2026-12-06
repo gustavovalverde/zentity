@@ -1,21 +1,9 @@
 import type {
   AttestationEvidenceRecord,
   BlockchainAttestation,
-  IdentityValidityEvent,
 } from "../schema/identity";
 
-import {
-  and,
-  desc,
-  eq,
-  exists,
-  inArray,
-  isNotNull,
-  isNull,
-  ne,
-  or,
-  sql,
-} from "drizzle-orm";
+import { and, desc, eq, exists, inArray, isNull, or, sql } from "drizzle-orm";
 import { getAddress } from "viem";
 
 import { getNetworkById } from "@/lib/blockchain/networks";
@@ -24,7 +12,6 @@ import {
   type ComplianceChecks,
   EMPTY_CHECKS,
 } from "@/lib/identity/verification/compliance";
-import { logger } from "@/lib/logging/logger";
 
 import { type DbExecutor, db } from "../connection";
 import { walletAddresses } from "../schema/auth";
@@ -33,7 +20,6 @@ import {
   attestationEvidence,
   blockchainAttestations,
   identityBundles,
-  identityValidityDeliveries,
   identityVerifications,
 } from "../schema/identity";
 import { verificationChecks } from "../schema/privacy";
@@ -50,9 +36,6 @@ const CHECK_TYPE_TO_COMPLIANCE_KEY = {
 
 export async function upsertAttestationEvidence(
   args: {
-    consentReceipt?: string | undefined;
-    consentIssuanceId?: string | undefined;
-    consentScope?: string | undefined;
     policyHash?: string | null;
     policyVersion?: string | null;
     proofSetHash?: string | null | undefined;
@@ -61,8 +44,6 @@ export async function upsertAttestationEvidence(
   },
   executor: DbExecutor = db
 ): Promise<void> {
-  const now = new Date().toISOString();
-  const consentedAt = args.consentReceipt || args.consentScope ? now : null;
   const policy =
     typeof args.policyVersion === "string" &&
     typeof args.policyHash === "string"
@@ -79,26 +60,12 @@ export async function upsertAttestationEvidence(
     verificationId: args.verificationId,
     ...policy,
     proofSetHash: args.proofSetHash ?? null,
-    consentReceipt: args.consentReceipt ?? null,
-    consentIssuanceId: args.consentIssuanceId ?? null,
-    consentScope: args.consentScope ?? null,
-    consentedAt,
   });
   const updates = {
     ...policy,
     ...(typeof args.proofSetHash === "string" && {
       proofSetHash: args.proofSetHash,
     }),
-    ...(args.consentReceipt
-      ? {
-          consentReceipt: args.consentReceipt,
-          consentIssuanceId: args.consentIssuanceId ?? null,
-          consentedAt: now,
-        }
-      : {}),
-    ...(args.consentScope
-      ? { consentScope: args.consentScope, consentedAt: now }
-      : {}),
   };
   if (Object.keys(updates).length === 0) {
     await insert.onConflictDoNothing({ target }).run();
@@ -138,52 +105,6 @@ export async function getBlockchainAttestationById(
     .get();
 
   return row ?? null;
-}
-
-export async function getRevokedMirrorSource(
-  issuanceId: string,
-  orphaned = false
-): Promise<BlockchainAttestation | null> {
-  const issuance = await getBlockchainAttestationById(issuanceId);
-  if (!(issuance?.registryAddress && issuance.issuedCommitment)) {
-    return null;
-  }
-  if (
-    orphaned
-      ? issuance.chainAttestationId !== null
-      : issuance.status !== "revoked" || !issuance.chainAttestationId
-  ) {
-    return null;
-  }
-
-  // The mirror holds one entry per wallet across all issuing registries.
-  const otherSource = await db
-    .select({ id: blockchainAttestations.id })
-    .from(blockchainAttestations)
-    .where(
-      and(
-        ne(blockchainAttestations.id, issuance.id),
-        sql`lower(${blockchainAttestations.walletAddress}) = ${issuance.walletAddress.toLowerCase()}`,
-        or(
-          sql`${blockchainAttestations.registryAddress} is not ${issuance.registryAddress}`,
-          ne(blockchainAttestations.chainId, issuance.chainId),
-          isNull(blockchainAttestations.chainAttestationId),
-          orphaned
-            ? sql`true`
-            : sql`(length(${blockchainAttestations.chainAttestationId}), ${blockchainAttestations.chainAttestationId})
-              >= (${issuance.chainAttestationId?.length}, ${issuance.chainAttestationId})`
-        ),
-        or(
-          eq(blockchainAttestations.status, "confirmed"),
-          and(
-            eq(blockchainAttestations.status, "revocation_pending"),
-            isNotNull(blockchainAttestations.confirmedAt)
-          )
-        )
-      )
-    )
-    .get();
-  return otherSource ? null : issuance;
 }
 
 export async function getCurrentMirrorComplianceLevel(
@@ -322,8 +243,7 @@ export async function hasConfirmedBlockchainAttestation(
     .where(
       and(
         eq(blockchainAttestations.userId, userId),
-        eq(blockchainAttestations.status, "confirmed"),
-        isNull(blockchainAttestations.reconciliationReason)
+        eq(blockchainAttestations.status, "confirmed")
       )
     );
   const row = await db.get<{ found: number }>(
@@ -441,42 +361,25 @@ export interface AttestationReceipt {
 
 export async function updateIssuanceBinding(
   issuance: BlockchainAttestation,
-  receipt: AttestationReceipt | null,
+  receipt: AttestationReceipt,
   executor: DbExecutor
 ): Promise<BlockchainAttestation | null> {
   return (
     (await executor
       .update(blockchainAttestations)
       .set({
-        chainAttestationId: receipt?.chainAttestationId ?? null,
-        txHash: receipt?.txHash ?? null,
-        blockNumber: receipt?.blockNumber ?? null,
-        confirmingBlockHash: receipt?.blockHash ?? null,
-        ...(receipt
-          ? {}
-          : {
-              status: issuance.submissionHash ? "submitted" : "pending",
-              confirmedAt: null,
-              revokedAt: null,
-            }),
+        chainAttestationId: receipt.chainAttestationId,
+        txHash: receipt.txHash,
+        blockNumber: receipt.blockNumber,
+        confirmingBlockHash: receipt.blockHash,
       })
       .where(
         and(
           eq(blockchainAttestations.id, issuance.id),
-          receipt
-            ? and(
-                isNull(blockchainAttestations.chainAttestationId),
-                eq(blockchainAttestations.issuedCommitment, receipt.commitment),
-                eq(
-                  blockchainAttestations.calldataDigest,
-                  receipt.calldataDigest
-                ),
-                eq(blockchainAttestations.permitDeadline, receipt.deadline)
-              )
-            : eq(
-                blockchainAttestations.confirmingBlockHash,
-                issuance.confirmingBlockHash ?? ""
-              )
+          isNull(blockchainAttestations.chainAttestationId),
+          eq(blockchainAttestations.issuedCommitment, receipt.commitment),
+          eq(blockchainAttestations.calldataDigest, receipt.calldataDigest),
+          eq(blockchainAttestations.permitDeadline, receipt.deadline)
         )
       )
       .returning()
@@ -511,26 +414,6 @@ function issuingRegistry(scope: Omit<RegistryWallet, "walletAddress">) {
   );
 }
 
-export async function reopenOrphanedPermitExpirations(
-  scope: Omit<RegistryWallet, "walletAddress">,
-  blockTimestamp: bigint,
-  executor: DbExecutor
-) {
-  await executor
-    .update(blockchainAttestations)
-    .set({
-      status: sql`case when ${blockchainAttestations.submissionHash} is null then 'pending' else 'submitted' end`,
-    })
-    .where(
-      and(
-        issuingRegistry(scope),
-        eq(blockchainAttestations.status, "expired"),
-        sql`${blockchainAttestations.permitDeadline} >= ${Number(blockTimestamp)}`
-      )
-    )
-    .run();
-}
-
 export async function expireAttestationPermits(
   scope: Omit<RegistryWallet, "walletAddress">,
   blockTimestamp: bigint,
@@ -549,93 +432,27 @@ export async function expireAttestationPermits(
     .run();
 }
 
-export async function clearOrphanedAttestationConsent(
-  issuanceId: string,
-  executor: DbExecutor
+export function listActiveIssuanceRegistries(
+  networkId: string,
+  chainId: number
 ) {
-  await executor
-    .update(attestationEvidence)
-    .set({
-      consentReceipt: null,
-      consentIssuanceId: null,
-      consentScope: null,
-      consentedAt: null,
-    })
-    .where(eq(attestationEvidence.consentIssuanceId, issuanceId))
-    .run();
-}
-
-type ReconciliationReason = NonNullable<
-  BlockchainAttestation["reconciliationReason"]
->;
-
-export async function holdRegistryIssuance(
-  id: string,
-  reason: ReconciliationReason,
-  executor: DbExecutor = db,
-  expectedStatus?: NonNullable<BlockchainAttestation["status"]>
-): Promise<void> {
-  const changed = await executor
-    .update(blockchainAttestations)
-    .set({
-      reconciliationReason: reason,
-      updatedAt: blockchainAttestations.updatedAt,
-    })
+  return db
+    .selectDistinct({ registryAddress: blockchainAttestations.registryAddress })
+    .from(blockchainAttestations)
     .where(
       and(
-        eq(blockchainAttestations.id, id),
-        expectedStatus
-          ? eq(blockchainAttestations.status, expectedStatus)
-          : undefined,
-        ne(blockchainAttestations.status, "revoked"),
-        isNull(blockchainAttestations.reconciliationReason)
+        eq(blockchainAttestations.networkId, networkId),
+        eq(blockchainAttestations.chainId, chainId),
+        or(openPermit(), eq(blockchainAttestations.status, "confirmed"))
       )
     )
-    .run();
-  if (changed.rowsAffected) {
-    logger.warn(
-      { issuanceId: id, reason },
-      "Attestation reconciliation required"
-    );
-  }
-}
-
-export function verificationMatchesRevocation(
-  event: Pick<
-    IdentityValidityEvent,
-    "verificationId" | "source" | "createdAt" | "validityStatus"
-  >,
-  verificationId: string,
-  verification?: { status: string; revokedAt: string | null }
-): boolean {
-  return (
-    event.verificationId === verificationId ||
-    (event.source !== "chain" &&
-      event.validityStatus === "revoked" &&
-      verification?.status === "revoked" &&
-      verification.revokedAt !== null &&
-      verification.revokedAt <= event.createdAt)
-  );
+    .all();
 }
 
 export async function hasPendingWalletRevocation(
   input: RegistryWallet,
   executor: DbExecutor = db
 ): Promise<boolean> {
-  const fanout = executor
-    .select({ id: identityValidityDeliveries.id })
-    .from(identityValidityDeliveries)
-    .where(
-      and(
-        eq(identityValidityDeliveries.userId, blockchainAttestations.userId),
-        eq(
-          identityValidityDeliveries.target,
-          "blockchain_attestation_revocation_fanout"
-        ),
-        inArray(identityValidityDeliveries.status, ["pending", "retrying"])
-      )
-    );
-
   const row = await executor
     .select({ id: blockchainAttestations.id })
     .from(blockchainAttestations)
@@ -648,13 +465,7 @@ export async function hasPendingWalletRevocation(
           input.registryAddress.toLowerCase()
         ),
         sql`lower(${blockchainAttestations.walletAddress}) = ${input.walletAddress.toLowerCase()}`,
-        or(
-          eq(blockchainAttestations.status, "revocation_pending"),
-          and(
-            sql`${blockchainAttestations.status} is not 'revoked'`,
-            exists(fanout)
-          )
-        )
+        eq(blockchainAttestations.status, "revocation_pending")
       )
     )
     .get();

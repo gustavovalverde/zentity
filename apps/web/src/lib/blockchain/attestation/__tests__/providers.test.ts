@@ -1,14 +1,6 @@
-import { identityRegistryAbi } from "@zentity/contracts";
-import {
-  ContractFunctionRevertedError,
-  type Log,
-  pad,
-  toEventSelector,
-} from "viem";
+import { type Log, pad, toEventSelector } from "viem";
 import { generatePrivateKey } from "viem/accounts";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-
-import { logger } from "@/lib/logging/logger";
 
 import { AttestationEvidenceExpiryError } from "../permit-deadline";
 import { AttestationProvider } from "../providers";
@@ -295,82 +287,5 @@ describe("AttestationProvider issuance receipts", () => {
         blockHash,
       })
     );
-  });
-});
-
-describe("AttestationProvider revocation", () => {
-  function mockRevocationClient() {
-    const { provider } = setup();
-    const wallet = provider.getWalletClient();
-    const simulate = vi
-      .spyOn(wallet, "simulateContract")
-      .mockResolvedValue({ result: false } as Awaited<
-        ReturnType<typeof wallet.simulateContract>
-      >);
-    const write = vi
-      .spyOn(wallet, "writeContract")
-      .mockResolvedValue(COMMITMENT);
-    const wait = vi
-      .spyOn(wallet, "waitForTransactionReceipt")
-      .mockResolvedValue({ status: "success" } as Awaited<
-        ReturnType<typeof wallet.waitForTransactionReceipt>
-      >);
-    return { provider, simulate, wait, write };
-  }
-
-  it("uses the guarded write and completes when the transaction succeeds", async () => {
-    const { provider, simulate, wait, write } = mockRevocationClient();
-    const txHash = await provider.revokeAttestation(WALLET, 32n);
-    expect(txHash).toBe(COMMITMENT);
-    expect(simulate).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({
-        functionName: "revokeIdentityForAttestation",
-        args: [WALLET, 0n],
-      })
-    );
-    expect(write).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({
-        functionName: "revokeIdentityForAttestation",
-        args: [WALLET, 32n],
-      })
-    );
-    expect(wait).not.toHaveBeenCalled();
-    await expect(provider.confirmRevocation(txHash)).resolves.toBeUndefined();
-    expect(wait).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ hash: COMMITMENT })
-    );
-  });
-
-  it("uses the older write when the registry lacks the guarded selector", async () => {
-    const { provider, simulate, write } = mockRevocationClient();
-    const warn = vi.spyOn(logger, "warn").mockImplementation(() => undefined);
-    simulate.mockRejectedValue(
-      new ContractFunctionRevertedError({
-        abi: identityRegistryAbi,
-        functionName: "revokeIdentityForAttestation",
-        data: "0x",
-      })
-    );
-    const txHash = await provider.revokeAttestation(WALLET, 32n);
-    expect(txHash).toBe(COMMITMENT);
-    expect(write).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({
-        functionName: "revokeIdentityFor",
-        args: [WALLET],
-      })
-    );
-    expect(warn).toHaveBeenCalledWith(
-      expect.objectContaining({ expectedAttestationId: "32" }),
-      expect.stringContaining("can revoke a replacement")
-    );
-  });
-
-  it("keeps a failed capability probe retryable", async () => {
-    const { provider, simulate, write } = mockRevocationClient();
-    simulate.mockRejectedValue(new Error("RPC unavailable"));
-    await expect(provider.revokeAttestation(WALLET, 32n)).rejects.toThrow(
-      "RPC unavailable"
-    );
-    expect(write).not.toHaveBeenCalled();
   });
 });

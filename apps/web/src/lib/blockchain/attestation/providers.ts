@@ -39,7 +39,6 @@ import {
 import { privateKeyToAccount } from "viem/accounts";
 
 import { env } from "@/env";
-import { logger } from "@/lib/logging/logger";
 
 import { resolveHardhatFhevmChain } from "../confidential/client-networks";
 import {
@@ -166,7 +165,6 @@ export interface IAttestationProvider {
     userAddress?: string
   ): Promise<TransactionStatus>;
   readonly config: NetworkConfig;
-  confirmRevocation(txHash: `0x${string}`): Promise<void>;
   getAttestationStatus(
     userAddress: string,
     atBlock?: bigint | `0x${string}`
@@ -174,10 +172,6 @@ export interface IAttestationProvider {
   getWalletClient(): ReturnType<AttestationProvider["getWalletClient"]>;
   readonly networkId: string;
   readonly networkName: string;
-  revokeAttestation(
-    userAddress: string,
-    expectedAttestationId: bigint
-  ): Promise<`0x${string}`>;
   signPermit(params: PermitInput): Promise<PermitResult>;
 }
 
@@ -493,61 +487,6 @@ export class AttestationProvider implements IAttestationProvider {
       blockNumber: Number(block.number),
       blockTimestamp: block.timestamp,
     };
-  }
-
-  async revokeAttestation(
-    userAddress: string,
-    expectedAttestationId: bigint
-  ): Promise<`0x${string}`> {
-    const client = this.getWalletClient();
-    const wallet = userAddress as `0x${string}`;
-    const registry = {
-      address: this.getContractAddress(),
-      abi: identityRegistryAbi,
-    } as const;
-
-    let supportsGuardedRevocation = true;
-    try {
-      // ID zero always returns false on a registry with guarded revocation.
-      await client.simulateContract({
-        ...registry,
-        functionName: "revokeIdentityForAttestation",
-        args: [wallet, 0n],
-      });
-    } catch (error) {
-      if (!isMissingGuardedRevocation(error)) {
-        throw error;
-      }
-      supportsGuardedRevocation = false;
-      logger.warn(
-        {
-          networkId: this.networkId,
-          registryAddress: registry.address,
-          expectedAttestationId: String(expectedAttestationId),
-        },
-        "Legacy registry revocation can revoke a replacement mined before execution"
-      );
-    }
-
-    return await client.writeContract(
-      supportsGuardedRevocation
-        ? {
-            ...registry,
-            functionName: "revokeIdentityForAttestation",
-            args: [wallet, expectedAttestationId],
-          }
-        : { ...registry, functionName: "revokeIdentityFor", args: [wallet] }
-    );
-  }
-
-  async confirmRevocation(txHash: `0x${string}`): Promise<void> {
-    const receipt = await this.getWalletClient().waitForTransactionReceipt({
-      hash: txHash,
-      timeout: 60_000,
-    });
-    if (receipt.status !== "success") {
-      throw new Error("Registry revocation reverted");
-    }
   }
 }
 

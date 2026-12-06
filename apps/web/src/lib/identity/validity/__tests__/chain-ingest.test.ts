@@ -47,8 +47,7 @@ vi.mock("viem", async () => {
   };
 });
 
-const { mockNetwork, mockMirrorConfig } = vi.hoisted(() => ({
-  mockMirrorConfig: vi.fn(),
+const { mockNetwork } = vi.hoisted(() => ({
   mockNetwork: {
     id: "confidential_sepolia",
     name: "Zama Confidential Sepolia",
@@ -71,14 +70,12 @@ vi.mock("@/lib/blockchain/networks", async () => {
 
   return {
     ...actual,
-    getBaseSepoliaMirrorConfig: mockMirrorConfig,
     getNetworkById: () => mockNetwork,
   };
 });
 
 import { db } from "@/lib/db/connection";
 import {
-  getAttestationEvidenceByUserAndVerification,
   getCurrentBlockchainAttestations,
   recordAttestationSubmissionHint,
 } from "@/lib/db/queries/attestation";
@@ -90,7 +87,6 @@ import { walletAddresses } from "@/lib/db/schema/auth";
 import {
   blockchainAttestations,
   identityBundles,
-  identityValidityDeliveries,
   identityValidityEvents,
 } from "@/lib/db/schema/identity";
 import { createTestUser, resetDatabase } from "@/test-utils/db-test-utils";
@@ -142,13 +138,16 @@ async function seedIssuance(
       issuedVerificationId: verificationId,
       issuedCommitment: commitment,
       permitDeadline: 1_800_000_000,
+      permitNonce: "0",
       calldataDigest: chainAttestationId
-        ? null
+        ? zeroHash
         : keccak256(attestationInput(commitment as `0x${string}`)),
       ...(chainAttestationId
         ? {
             chainAttestationId,
             status: "confirmed" as const,
+            blockNumber: 8,
+            confirmingBlockHash: GRANDPARENT_HASH,
             txHash: `0x${crypto.randomBytes(32).toString("hex")}`,
           }
         : { status: "pending" as const }),
@@ -224,7 +223,6 @@ function scannedAttestationLogs(): Promise<ReturnType<typeof log>[]> {
 
 beforeEach(async () => {
   vi.clearAllMocks();
-  mockMirrorConfig.mockReturnValue(null);
   await resetDatabase();
   mockGetBlockNumber.mockResolvedValue(10n);
   mockReadContract.mockImplementation(({ functionName }) => {
@@ -233,7 +231,8 @@ beforeEach(async () => {
     }
     return functionName === "latestAttestationId" ? 31n : 30n;
   });
-  mockGetBlock.mockImplementation(async ({ blockHash }) => ({
+  mockGetBlock.mockImplementation(async ({ blockHash, blockNumber } = {}) => ({
+    number: blockNumber ?? (await mockGetBlockNumber()),
     hash: blockHash ?? BLOCK_HASH,
     timestamp: 1_799_999_999n,
     parentHash: blockHash === PARENT_HASH ? GRANDPARENT_HASH : PARENT_HASH,
@@ -277,8 +276,7 @@ async function scanRevocation(tx: `0x${string}` = REVOCATION_TX) {
 }
 
 describe("ingestChainValidityEvents", () => {
-  it("schedules mirror revocation for the issuing registry's external revocation", async () => {
-    mockMirrorConfig.mockReturnValue({ enabled: true });
+  it("applies a finalized external revocation to the issuing registry's row", async () => {
     const userId = await createTestUser();
     const issuance = await seedIssuance(
       userId,
@@ -286,18 +284,16 @@ describe("ingestChainValidityEvents", () => {
       ISSUED_COMMITMENT,
       "30"
     );
-
     await expect(scanRevocation()).resolves.toMatchObject({
       transitionsCreated: 1,
     });
     await expect(
-      db.select().from(identityValidityDeliveries).all()
-    ).resolves.toContainEqual(
-      expect.objectContaining({
-        target: "mirror_revocation_write",
-        targetKey: issuance.id,
-      })
-    );
+      db
+        .select()
+        .from(blockchainAttestations)
+        .where(eq(blockchainAttestations.id, issuance.id))
+        .get()
+    ).resolves.toMatchObject({ status: "revoked" });
   });
 
   it.each([
@@ -305,9 +301,8 @@ describe("ingestChainValidityEvents", () => {
     { currentRevoked: true },
     { currentRevoked: true, sourceAlreadyRevoked: true },
   ])(
-    "queues only historical issuance deliveries (%j)",
+    "updates only the historical issuance desired states (%j)",
     async ({ currentRevoked, sourceAlreadyRevoked }) => {
-      mockMirrorConfig.mockReturnValue({ enabled: true });
       const userId = await createTestUser();
       const oldVerification = await seedIdentity(userId);
       const source = await seedIssuance(
@@ -366,27 +361,14 @@ describe("ingestChainValidityEvents", () => {
         .where(eq(identityValidityEvents.sourceEventId, REVOCATION_EVENT_ID))
         .get();
       expect(event?.verificationId).toBe(oldVerification);
-      const deliveries = await db
-        .select()
-        .from(identityValidityDeliveries)
-        .where(eq(identityValidityDeliveries.eventId, event?.id ?? ""))
-        .all();
-      expect(
-        deliveries.map(({ target, targetKey }) => [target, targetKey])
-      ).toEqual(
-        expect.arrayContaining([
-          ["mirror_revocation_write", source.id],
-          ["blockchain_attestation_revocation", sibling.id],
-        ])
+      const rows = await db.select().from(blockchainAttestations).all();
+      expect(rows.find(({ id }) => id === source.id)?.status).toBe("revoked");
+      expect(rows.find(({ id }) => id === sibling.id)?.status).toBe(
+        "revocation_pending"
       );
-      expect(
-        deliveries.every(
-          ({ target, targetKey }) =>
-            targetKey !== current.id &&
-            (target === "mirror_revocation_write" ||
-              target === "blockchain_attestation_revocation")
-        )
-      ).toBe(true);
+      expect(rows.find(({ id }) => id === current.id)?.status).toBe(
+        currentRevoked ? "revoked" : "confirmed"
+      );
     }
   );
 
@@ -634,12 +616,6 @@ describe("ingestChainValidityEvents", () => {
       expect(mockGetTransactionReceipt).toHaveBeenCalledExactlyOnceWith({
         hash: mined.transactionHash,
       });
-      await expect(
-        getAttestationEvidenceByUserAndVerification(userId, verificationId)
-      ).resolves.toMatchObject({
-        consentIssuanceId: issuance.id,
-        consentScope: "0x0c",
-      });
     }
   );
 
@@ -683,6 +659,7 @@ describe("ingestChainValidityEvents", () => {
         await recordAttestationSubmissionHint(issuance.id, ATTESTATION_TX);
       }
       mockGetBlock.mockResolvedValue({
+        number: 10n,
         hash: BLOCK_HASH,
         timestamp: 1_800_000_000n,
       });
@@ -702,6 +679,7 @@ describe("ingestChainValidityEvents", () => {
       });
       mockGetBlockNumber.mockResolvedValue(11n);
       mockGetBlock.mockResolvedValue({
+        number: 11n,
         hash: BLOCK_HASH,
         timestamp: 1_800_000_001n,
       });
@@ -715,37 +693,40 @@ describe("ingestChainValidityEvents", () => {
     }
   );
 
-  it("rewinds a fork and derives the new ID when the same transaction is re-included", async () => {
-    mockMirrorConfig.mockReturnValue({ enabled: true });
+  it("halts instead of moving a finalized cursor when its hash changes during the scan", async () => {
     const userId = await createTestUser();
-    const verificationId = await seedIdentity(userId);
     const issuance = await seedIssuance(
       userId,
-      verificationId,
+      await seedIdentity(userId),
       ISSUED_COMMITMENT
     );
     await seedLink(userId);
     setAttestationTransaction(ISSUED_COMMITMENT);
-    mockReadContract.mockResolvedValue(7n);
     mockGetLogs
       .mockResolvedValueOnce([log(ATTESTATION_TX, 0)])
       .mockResolvedValueOnce([]);
     await expect(
       ingestChainValidityEvents({ networkId: mockNetwork.id, fromBlock: 10 })
-    ).resolves.toMatchObject({ attestationsConfirmed: 1 });
-    mockGetBlock.mockResolvedValue({
-      hash: PARENT_HASH,
-      timestamp: 1_799_999_999n,
+    ).resolves.toMatchObject({
+      attestationsConfirmed: 1,
+      cursorAdvancedTo: 10,
     });
-    mockReadContract.mockResolvedValue(8n);
-    mockGetLogs
-      .mockResolvedValueOnce([
-        { ...log(ATTESTATION_TX, 0), blockHash: PARENT_HASH },
-      ])
-      .mockResolvedValueOnce([]);
+    let cursorChecks = 0;
+    mockGetBlock.mockImplementation(({ blockNumber }) => {
+      if (blockNumber === 10n) {
+        cursorChecks += 1;
+        return {
+          hash: cursorChecks === 1 ? BLOCK_HASH : PARENT_HASH,
+          number: 10n,
+          timestamp: 1_800_000_001n,
+        };
+      }
+      return { hash: GRANDPARENT_HASH, number: 11n, timestamp: 1_800_000_001n };
+    });
+    mockGetLogs.mockResolvedValueOnce([]).mockResolvedValueOnce([]);
     await expect(
       ingestChainValidityEvents({ networkId: mockNetwork.id })
-    ).resolves.toMatchObject({ fromBlock: 10, attestationsConfirmed: 1 });
+    ).rejects.toThrow("Finalized registry cursor hash changed");
     await expect(
       db
         .select()
@@ -754,82 +735,185 @@ describe("ingestChainValidityEvents", () => {
         .get()
     ).resolves.toMatchObject({
       status: "confirmed",
-      txHash: ATTESTATION_TX,
-      chainAttestationId: "8",
-      confirmingBlockHash: PARENT_HASH,
+      confirmingBlockHash: BLOCK_HASH,
     });
-    await expect(
-      db.select().from(identityValidityDeliveries).all()
-    ).resolves.toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          target: "mirror_compliance_write",
-          status: "delivered",
-        }),
-        expect.objectContaining({
-          target: "mirror_compliance_write",
-          status: "pending",
-        }),
-        expect.objectContaining({
-          target: "mirror_revocation_write",
-          status: "pending",
-        }),
-      ])
-    );
-    await expect(
-      getAttestationEvidenceByUserAndVerification(userId, verificationId)
-    ).resolves.toMatchObject({ consentIssuanceId: issuance.id });
   });
 
-  it("unconfirms an orphaned receipt and withdraws its consent when no replacement mined", async () => {
-    mockMirrorConfig.mockReturnValue({ enabled: true });
+  it("ignores an unfinalized confirmation, revocation, and deadline across alternative heads", async () => {
     const userId = await createTestUser();
     const verificationId = await seedIdentity(userId);
-    const issuance = await seedIssuance(
+    const issued = await seedIssuance(
       userId,
       verificationId,
-      ISSUED_COMMITMENT
+      ISSUED_COMMITMENT,
+      "30"
     );
+    const open = await seedIssuance(userId, verificationId, SECOND_COMMITMENT);
     await seedLink(userId);
-    setAttestationTransaction(ISSUED_COMMITMENT);
-    mockGetLogs
-      .mockResolvedValueOnce([log(ATTESTATION_TX, 0)])
-      .mockResolvedValueOnce([]);
-    await expect(
-      ingestChainValidityEvents({ networkId: mockNetwork.id, fromBlock: 10 })
-    ).resolves.toMatchObject({ attestationsConfirmed: 1 });
-    mockGetBlock.mockResolvedValue({
-      hash: PARENT_HASH,
-      timestamp: 1_799_999_999n,
+    setAttestationTransaction(SECOND_COMMITMENT);
+    let finalized = 9n;
+    let latestHash = PARENT_HASH;
+    mockGetBlock.mockImplementation(({ blockNumber, blockTag }) => {
+      const height =
+        blockNumber ?? (blockTag === "finalized" ? finalized : 10n);
+      return {
+        number: height,
+        hash: height === 9n ? GRANDPARENT_HASH : latestHash,
+        timestamp: height === 9n ? 1_799_999_999n : 1_800_000_001n,
+        parentHash: GRANDPARENT_HASH,
+      };
     });
-    mockGetLogs.mockResolvedValueOnce([]).mockResolvedValueOnce([]);
-    await expect(
-      ingestChainValidityEvents({ networkId: mockNetwork.id })
-    ).resolves.toMatchObject({ attestationsConfirmed: 0 });
-    await expect(
+    mockGetLogs.mockImplementation(({ toBlock, event }) => {
+      if (toBlock < 10n) {
+        return [];
+      }
+      return event.name === "IdentityRevoked"
+        ? [{ ...log(REVOCATION_TX, 0), blockHash: latestHash }]
+        : [];
+    });
+    const read = (id: string) =>
       db
         .select()
         .from(blockchainAttestations)
-        .where(eq(blockchainAttestations.id, issuance.id))
-        .get()
-    ).resolves.toMatchObject({
-      status: "pending",
-      txHash: null,
-      chainAttestationId: null,
-      confirmingBlockHash: null,
+        .where(eq(blockchainAttestations.id, id))
+        .get();
+    await expect(
+      ingestChainValidityEvents({ networkId: mockNetwork.id, fromBlock: 9 })
+    ).resolves.toMatchObject({ cursorAdvancedTo: 9, eventsSeen: 0 });
+    latestHash = BLOCK_HASH;
+    await expect(
+      ingestChainValidityEvents({ networkId: mockNetwork.id })
+    ).resolves.toMatchObject({ cursorAdvancedTo: 9, eventsSeen: 0 });
+    latestHash = PARENT_HASH;
+    await expect(
+      ingestChainValidityEvents({ networkId: mockNetwork.id })
+    ).resolves.toMatchObject({ cursorAdvancedTo: 9, eventsSeen: 0 });
+    await expect(read(issued.id)).resolves.toMatchObject({
+      status: "confirmed",
     });
+    await expect(read(open.id)).resolves.toMatchObject({ status: "pending" });
+
+    finalized = 10n;
     await expect(
-      getAttestationEvidenceByUserAndVerification(userId, verificationId)
-    ).resolves.toMatchObject({ consentIssuanceId: null, consentReceipt: null });
-    await expect(
-      db.select().from(identityValidityDeliveries).all()
-    ).resolves.toContainEqual(
-      expect.objectContaining({
-        target: "mirror_revocation_write",
-        targetKey: issuance.id,
-        status: "pending",
-      })
+      ingestChainValidityEvents({ networkId: mockNetwork.id })
+    ).resolves.toMatchObject({ transitionsCreated: 1, cursorAdvancedTo: 10 });
+    await expect(read(issued.id)).resolves.toMatchObject({ status: "revoked" });
+    await expect(read(open.id)).resolves.toMatchObject({ status: "expired" });
+  });
+
+  it("keeps consent for two finalized issuances of the same verification", async () => {
+    const userId = await createTestUser();
+    const verificationId = await seedIdentity(userId);
+    await seedLink(userId);
+    const first = await seedIssuance(userId, verificationId, ISSUED_COMMITMENT);
+    const otherRegistry = "0x0000000000000000000000000000000000000005";
+    const second = await seedIssuance(
+      userId,
+      verificationId,
+      SECOND_COMMITMENT
     );
+    const original = mockNetwork.contracts.identityRegistry;
+    try {
+      await db
+        .update(blockchainAttestations)
+        .set({
+          registryAddress: otherRegistry,
+          calldataDigest: keccak256(attestationInput(SECOND_COMMITMENT, 8)),
+        })
+        .where(eq(blockchainAttestations.id, second.id))
+        .run();
+      setAttestationTransaction(ISSUED_COMMITMENT);
+      mockGetLogs
+        .mockResolvedValueOnce([log(ATTESTATION_TX, 0)])
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([]);
+      await expect(
+        ingestChainValidityEvents({ networkId: mockNetwork.id, fromBlock: 10 })
+      ).resolves.toMatchObject({ attestationsConfirmed: 1 });
+      mockNetwork.contracts.identityRegistry = otherRegistry;
+      setAttestationTransaction(SECOND_COMMITMENT, 8);
+      mockGetLogs
+        .mockResolvedValueOnce([log(REVOCATION_TX, 0)])
+        .mockResolvedValueOnce([]);
+      await expect(
+        ingestChainValidityEvents({ networkId: mockNetwork.id, fromBlock: 10 })
+      ).resolves.toMatchObject({ attestationsConfirmed: 1 });
+    } finally {
+      mockNetwork.contracts.identityRegistry = original;
+    }
+
+    const rows = await db.select().from(blockchainAttestations).all();
+    expect(rows).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: first.id,
+          consentScope: "0x0c",
+          consentReceipt: expect.any(String),
+        }),
+        expect.objectContaining({
+          id: second.id,
+          consentScope: "0x08",
+          consentReceipt: expect.any(String),
+        }),
+      ])
+    );
+  });
+
+  it("expires an open permit through its issuing registry after the configured address changes", async () => {
+    const userId = await createTestUser();
+    const permit = await seedIssuance(
+      userId,
+      await seedIdentity(userId),
+      ISSUED_COMMITMENT
+    );
+    const original = mockNetwork.contracts.identityRegistry;
+    mockNetwork.contracts.identityRegistry =
+      "0x0000000000000000000000000000000000000005";
+    try {
+      mockGetBlock.mockResolvedValue({
+        hash: BLOCK_HASH,
+        number: 10n,
+        timestamp: 1_800_000_001n,
+      });
+      mockGetLogs.mockResolvedValue([]);
+      await ingestChainValidityEvents({
+        networkId: mockNetwork.id,
+        fromBlock: 10,
+      });
+      expect(mockGetLogs).toHaveBeenCalledWith(
+        expect.objectContaining({ address: original })
+      );
+      await expect(
+        db
+          .select()
+          .from(blockchainAttestations)
+          .where(eq(blockchainAttestations.id, permit.id))
+          .get()
+      ).resolves.toMatchObject({ status: "expired" });
+    } finally {
+      mockNetwork.contracts.identityRegistry = original;
+    }
+  });
+
+  it("rejects a confirmed row with an incomplete receipt", async () => {
+    const userId = await createTestUser();
+    const row = await seedIssuance(
+      userId,
+      await seedIdentity(userId),
+      ISSUED_COMMITMENT
+    );
+    await expect(
+      db
+        .update(blockchainAttestations)
+        .set({
+          status: "confirmed",
+          chainAttestationId: "7",
+          txHash: ATTESTATION_TX,
+        })
+        .where(eq(blockchainAttestations.id, row.id))
+        .run()
+    ).rejects.toThrow();
   });
 
   it("rejects an unsupported chain before reading any block", async () => {
@@ -908,6 +992,39 @@ describe("ingestChainValidityEvents", () => {
       });
     } finally {
       mockNetwork.contracts.identityRegistry = issuingRegistry;
+    }
+  });
+
+  it("applies a finalized revocation on a retired registry with a confirmed issuance", async () => {
+    const userId = await createTestUser();
+    const issuance = await seedIssuance(
+      userId,
+      await seedIdentity(userId),
+      ISSUED_COMMITMENT,
+      "30"
+    );
+    const original = mockNetwork.contracts.identityRegistry;
+    mockNetwork.contracts.identityRegistry =
+      "0x0000000000000000000000000000000000000005";
+    try {
+      mockGetLogs.mockImplementation(({ address, event }) =>
+        Promise.resolve(
+          address === original && event.name === "IdentityRevoked"
+            ? [log(REVOCATION_TX, 1)]
+            : []
+        )
+      );
+      await ingestChainValidityEvents({ networkId: mockNetwork.id });
+      await expect(
+        db
+          .select()
+          .from(blockchainAttestations)
+          .where(eq(blockchainAttestations.id, issuance.id))
+          .get()
+      ).resolves.toMatchObject({ status: "revoked" });
+    } finally {
+      mockNetwork.contracts.identityRegistry = original;
+      mockGetLogs.mockReset();
     }
   });
 

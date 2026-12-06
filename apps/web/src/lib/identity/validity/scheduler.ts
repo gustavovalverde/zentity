@@ -5,6 +5,7 @@ import { logError } from "@/lib/logging/error-logger";
 import { logger } from "@/lib/logging/logger";
 
 import { ingestChainValidityEvents } from "./chain-ingest";
+import { reconcileChainState } from "./chain-reconciliation";
 import { deliverPendingValidityDeliveries } from "./delivery";
 import { markDueIdentitiesStale } from "./freshness";
 
@@ -12,14 +13,16 @@ import { markDueIdentitiesStale } from "./freshness";
  * In-process scheduler for the validity-event pipeline.
  *
  * Runs on a fixed interval inside the long-lived Next.js server process
- * (Railway numReplicas=1). Three cold-path concerns ride here:
+ * (Railway numReplicas=1). The scheduler handles:
  *
  * - drain pending {@link deliverPendingValidityDeliveries}: retry rows that
  *   the inline drain in `recordValidityTransition` left in `retrying`/`pending`
- *   state (e.g., a Base Sepolia RPC blip during the user's polling request).
+ *   state.
  * - {@link ingestChainValidityEvents} per enabled chain network: catches
  *   `IdentityAttested`/`IdentityRevoked` events recorded by the registrar
  *   out-of-band from the dashboard polling path.
+ * - {@link reconcileChainState}: compares finalized registry and mirror state
+ *   with current issuance validity.
  * - {@link markDueIdentitiesStale}: emits `stale` transitions for bundles
  *   whose verification expiry passed.
  *
@@ -72,7 +75,7 @@ export function startScheduler(): void {
 async function runTick(): Promise<void> {
   await Promise.allSettled([
     drainDeliveries(),
-    ingestEnabledChainNetworks(),
+    ingestEnabledChainNetworks().then(reconcileChainState),
     runFreshnessSweep(),
   ]);
 }

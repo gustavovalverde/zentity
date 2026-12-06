@@ -389,66 +389,42 @@ sequenceDiagram
   participant BC as IdentityRegistry
 
   User->>UI: Request on-chain attestation
-  UI->>API: Request registrar permit
-  API->>DB: Validate verified identity
+  UI->>User: Request wallet consent signature
+  UI->>API: Request registrar permit with signed consent
+  API->>DB: Validate verified identity and eligibility
+  API->>BC: Read wallet revision and registry nonce
   API->>REG: Encrypt for registry and wallet, then sign the handles
   REG-->>API: Permit and encrypted attributes
+  API->>DB: Store the permit and complete calldata digest
   API-->>UI: Permit and encrypted attributes
-  UI->>UI: Request user consent signature
   UI->>BC: Submit attestWithPermit with permit, consent, and encrypted attributes
-  BC-->>UI: txHash
+  BC-->>UI: Broadcast hash
+  UI->>API: Report the hash to prompt a scan
+  API->>BC: Read finalized registry logs and receipts
+  API->>DB: Record finalized receipt and issuance consent
 ```
 
 The connected wallet must be linked to the account. Sign-In with Ethereum sign-up links the wallet. If you already have an account, choose **Link wallet** on the attestation page and sign the link request. Linking is a recovery factor change and follows the account's recovery confirmation rules. After linking, register with a passkey session or a Sign-In with Ethereum session for that wallet.
 
-Each permit creates an issuance record for the wallet, chain ID, issuing registry address, and verification used to authorize it. The registrar reads the registry status and nonce at the same block and signs that nonce. The wallet submission identifies the issuance, and Zentity records consent and confirmation against its verification. Chain ingestion matches the issuing registry, issuance commitment, and registry attestation ID. Each registry has its own event cursor.
+An account can have one open permit. The registrar reads the wallet's registry revision and permit nonce at the same block, verifies the wallet's consent, and signs a permit for that nonce. The issuance records the wallet, chain, issuing registry, authorizing verification, and a digest of the complete call.
 
-The dashboard ranks issuances within the configured registry. It checks every outstanding submission for the network, even when it already displays a confirmed issuance. A reverted submission fails as soon as its receipt is available. A submission with no receipt becomes retryable after 15 minutes. Its permit can still be mined before it expires, and Zentity keeps tracking it for revocation. A registry read error leaves the submission pending for another check. Each account can start up to five registrar encryptions per minute per app instance.
+The wallet can report its broadcast hash to prompt a scan. A fee replacement or a lost browser response follows the same confirmation path. Ingestion finds the successful call in finalized registry history, checks its calldata against the permit, and records the receipt-derived ID, transaction hash, and consent on that issuance.
 
-A permit expires at the earlier of the verification deadline and one hour after the latest block timestamp. The registrar requires at least five minutes to submit, so re-verify your identity if the evidence has expired or is about to expire.
+The dashboard shows **Submitted, waiting for finality** after broadcast. Sepolia confirmation and expiry can lag mining by several minutes. Local Hardhat treats its latest block as finalized. A cancellation or revert leaves the permit open until the finalized timestamp for its issuing registry passes the signed deadline. The registrar caps that deadline at the earlier of the verification expiry, consent expiry, and one hour after the latest block, and requires at least five minutes to submit.
+
+Ingestion stores a height and hash cursor for each issuing registry. If a node reports a different hash at an already finalized height, ingestion stops for that registry and logs the mismatch. Use `admin.ingestChainRevocations` to scan from a chosen height without skipping unprocessed finalized blocks.
 
 The permit and the consent receipt use EIP-712 domain version `3`. Consent covers both attributes with mask `0x0C`. Attribute grants support compliance checks (`0`), transfer gating (`1`), and audits (`2`). For Sepolia, deploy the version 3 registry and its matching compliance contracts. Set `CONFIDENTIAL_CHAIN_IDENTITY_REGISTRY`, `CONFIDENTIAL_CHAIN_COMPLIANCE_RULES`, and `CONFIDENTIAL_CHAIN_COMPLIANT_ERC20` to those addresses.
 
-### Revocation Flow
+### Revocation flow
 
-On-chain attestation revocation is one delivery target of the canonical validity pipeline, not a separate business flow:
+A validity transition records the desired revocation for the affected issuances. Credential status updates, CIBA cancellation, and RP notices use validity deliveries. A periodic registrar pass compares the desired revocation with finalized state on the original issuing registry. It revokes only the matching registry issuance. A revocation belonging to an older verification preserves the current account snapshot.
 
-1. A revoke transition updates the current account snapshot and appends one `identity_validity_events` row.
-2. The transition queues credential-status updates, CIBA cancellation, RP validity notices, and the first batch of on-chain revocations. Each batch reads the current issuance state and queues eligible issuances without an existing delivery for the event. This covers previous wallets and issuances that become active while a chain event is on hold.
-3. The worker checks the issuing registry for the matching attestation before sending the revocation. A registry address change leaves work for the previous registry on hold until that registry is available for reconciliation.
-4. The worker checks for a mined issuance before considering permit expiry or nonce consumption. An expired permit may have mined before its deadline without a transaction hash recorded in Zentity.
-5. The same delivery framework handles retries and operator visibility; `admin.retryPendingRevocations` is an operational convenience, not a second revocation architecture.
+The registrar saves each signed transaction and its nonce before broadcasting. While that account has a transaction outstanding, the registrar waits for its nonce to be consumed in finalized history. It then reads the contract again and submits another transaction only if state still differs. `admin.retryPendingRevocations` runs the same reconciliation pass on demand.
 
-Chain-originated revocations and confirmations also feed back through the same validity pipeline, so "confirmed on chain," "revoked on chain," and "valid in product" converge on one lifecycle model.
+### Base mirror flow
 
-When a chain revocation belongs to a historical verification, Zentity queues revocations for that verification's issuances and preserves the current account snapshot. Revoking the effective verification also retires the account's active humanity credentials.
-
-On legacy issuing registries and Base mirrors, the worker logs that an address-only revoke can clear a replacement mined between the final read and transaction execution.
-
-### Confirm a permit on the issuing registry
-
-The wallet signs consent before the server issues the permit. The server verifies the consent against the wallet's registry revision and records a digest of the complete call, including the signed permit, encrypted attributes, and consent. An account can have one open permit.
-
-The browser can report a broadcast hash to prompt an earlier scan. Chain ingestion confirms only a successful registry call that matches the saved permit and calldata digest. The canonical receipt supplies the issuance ID and transaction hash. A fee replacement or a lost browser response follows the same path. A cancelled or reverted transaction leaves the permit open until the ingested chain timestamp passes its deadline.
-
-The chain cursor records its block height and hash. If the hash changes, ingestion clears confirmations from orphaned blocks and scans the canonical range again. The validity pipeline records consent and queues mirror work after a canonical confirmation. It withdraws the mirror entry when a confirmation is orphaned and the issuing registry has no replacement. An account revocation and its credential effects stay in force after a reorg.
-
-For an unavailable issuing registry, restore access and run `admin.retryPendingRevocations` after the hold retry interval. Use `admin.ingestChainRevocations` to replay a registry range.
-
-### Base Mirror Flow
-
-The Base mirror is a delivery target of the same validity pipeline:
-
-1. A Sepolia `IdentityAttested` event is observed or an attestation refresh confirms a transaction.
-2. Zentity records a chain-sourced `verified` validity event.
-3. The delivery worker schedules `mirror_compliance_write`.
-4. The mirror writer reads the current compliance level from the identity read model at execution time.
-5. The writer calls Base `IdentityRegistryMirror.recordCompliance(user, level)`.
-6. A revoke transition queues `mirror_revocation_write` for the pinned source issuance. The worker checks for another confirmed source or a replacement in the issuing registry. On mirrors with generation support, `revokeAttestationForGeneration` checks the observed generation when the transaction executes. Every successful `recordCompliance` call advances that generation.
-
-This keeps the mirror eventually consistent with the canonical read model while avoiding a parallel queue or mirror-specific table.
-
-The mirror is not a second source of identity truth. It is a public delivery surface for payment-time reads, and any new public predicate must go through a separate privacy review before it is added.
+The mirror registrar reads the desired compliance level from the current verification associated with a confirmed issuance. If the wallet has no remaining confirmed issuance, the desired state is revoked. Each pass reads the finalized Base Sepolia mirror state and sends a write only when it differs. A pending compliance write must settle before the registrar can send a revocation for the same wallet.
 
 ### x402 Proof-of-Human presentation
 

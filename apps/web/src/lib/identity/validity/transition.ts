@@ -8,15 +8,13 @@ import type {
   ValidityTransitionSource,
 } from "@/lib/db/schema/identity";
 
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { getAddress } from "viem";
 
 import { type DbExecutor, db } from "@/lib/db/connection";
 import {
   type AttestationReceipt,
-  clearOrphanedAttestationConsent,
   updateIssuanceBinding,
-  upsertAttestationEvidence,
 } from "@/lib/db/queries/attestation";
 import {
   appendIdentityValidityEvent,
@@ -27,8 +25,6 @@ import { isoTimestampNow, walletAddresses } from "@/lib/db/schema/auth";
 import {
   type BlockchainAttestation,
   blockchainAttestations,
-  identityValidityDeliveries,
-  identityValidityEvents,
   identityVerifications,
 } from "@/lib/db/schema/identity";
 import { logError } from "@/lib/logging/error-logger";
@@ -55,7 +51,6 @@ interface ValidityTransitionArgs {
   occurredAt?: string;
   reason?: string | null;
   registryOnly?: boolean;
-  revokedRegistryIssuanceId?: string;
   source: ValidityTransitionSource;
   sourceBlockNumber?: number | null;
   sourceEventId?: string | null;
@@ -158,9 +153,6 @@ export async function recordValidityTransition(
     return null;
   }
   const deliveries = await scheduleValidityDeliveries(event.id, args.executor, {
-    ...(args.revokedRegistryIssuanceId && {
-      revokedRegistryIssuanceId: args.revokedRegistryIssuanceId,
-    }),
     ...(args.registryOnly && { registryOnly: true }),
   });
 
@@ -206,52 +198,6 @@ export async function recordChainAttestationConfirmed(
   return { status: result.status, eventCreated: Boolean(result.event) };
 }
 
-export async function rewindAttestationConfirmation(
-  issuance: BlockchainAttestation,
-  tx: DbExecutor
-) {
-  const result = await updateIssuanceBinding(issuance, null, tx);
-  if (!result) {
-    return;
-  }
-  await clearOrphanedAttestationConsent(issuance.id, tx);
-  const oldEvents = tx
-    .select({ id: identityValidityEvents.id })
-    .from(identityValidityEvents)
-    .where(
-      and(
-        eq(identityValidityEvents.source, "chain"),
-        eq(identityValidityEvents.sourceNetwork, issuance.networkId),
-        inArray(identityValidityEvents.sourceEventId, [
-          `attestation:${issuance.id}:${issuance.confirmingBlockHash}`,
-          `late-attestation:${issuance.id}:${issuance.confirmingBlockHash}`,
-        ])
-      )
-    );
-  await tx
-    .update(identityValidityDeliveries)
-    .set({ status: "delivered", deliveredAt: isoTimestampNow })
-    .where(
-      and(
-        inArray(identityValidityDeliveries.eventId, oldEvents),
-        inArray(identityValidityDeliveries.status, ["pending", "retrying"])
-      )
-    )
-    .run();
-  await recordValidityTransition({
-    executor: tx,
-    registryOnly: true,
-    userId: issuance.userId,
-    verificationId: issuance.issuedVerificationId,
-    source: "chain",
-    sourceNetwork: issuance.networkId,
-    sourceEventId: `orphaned-attestation:${issuance.id}:${issuance.confirmingBlockHash}`,
-    sourceBlockNumber: issuance.blockNumber,
-    eventKind: "superseded",
-    reason: "blockchain_attestation_orphaned",
-  });
-}
-
 async function finishAttestationConfirmation(
   issued: BlockchainAttestation,
   verificationId: string,
@@ -295,24 +241,15 @@ async function finishAttestationConfirmation(
     .update(blockchainAttestations)
     .set({
       status,
-      confirmedAt: issued.confirmedAt ?? isoTimestampNow,
-      reconciliationReason: null,
+      confirmedAt: isoTimestampNow,
+      consentReceipt: consent?.signature ?? null,
+      consentScope: consent
+        ? `0x${consent.attributeMask.toString(16).padStart(2, "0")}`
+        : null,
     })
     .where(eq(blockchainAttestations.id, issued.id))
     .run();
 
-  if (consent) {
-    await upsertAttestationEvidence(
-      {
-        userId: issued.userId,
-        verificationId,
-        consentReceipt: consent.signature,
-        consentIssuanceId: issued.id,
-        consentScope: `0x${consent.attributeMask.toString(16).padStart(2, "0")}`,
-      },
-      tx
-    );
-  }
   const event = await recordValidityTransition({
     executor: tx,
     userId: issued.userId,

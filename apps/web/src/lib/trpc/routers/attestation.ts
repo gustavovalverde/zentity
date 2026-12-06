@@ -107,7 +107,6 @@ function matchesIssuingRegistry(
 function attestationRefreshState(attestation: BlockchainAttestation) {
   return {
     status: attestation.status,
-    ...(attestation.reconciliationReason && { reconciliationRequired: true }),
     ...(["pending", "submitted"].includes(attestation.status ?? "") && {
       pending: true,
     }),
@@ -175,9 +174,6 @@ export const attestationRouter = router({
             ? {
                 id: attestation.id,
                 status: attestation.status,
-                reconciliationRequired: Boolean(
-                  attestation.reconciliationReason
-                ),
                 txHash: attestation.txHash,
                 blockNumber: attestation.blockNumber,
                 confirmedAt: attestation.confirmedAt,
@@ -211,9 +207,7 @@ export const attestationRouter = router({
         : undefined;
 
       return {
-        attested:
-          attestation.status === "confirmed" &&
-          !attestation.reconciliationReason,
+        attested: attestation.status === "confirmed",
         attestation: { ...attestation, explorerUrl },
       };
     }),
