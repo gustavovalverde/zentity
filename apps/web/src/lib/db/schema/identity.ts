@@ -767,6 +767,9 @@ export const registrarTransactions = sqliteTable(
       .$type<RegistrarVariant[]>()
       .notNull(),
     settledAt: text("settled_at"),
+    settlementOutcome: text("settlement_outcome", {
+      enum: ["success", "reverted", "externally_consumed"],
+    }),
     mintReservationId: text("mint_reservation_id").references(
       () => registrarMintReservations.id,
       { onDelete: "set null" }

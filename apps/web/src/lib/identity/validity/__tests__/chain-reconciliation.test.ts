@@ -1015,6 +1015,109 @@ describe("registrar state reconciliation", () => {
     ]);
   });
 
+  it("settles a linked Base reservation whose nonce was consumed by an operator cancellation", async () => {
+    const { attestationId } = await seedConfirmedAttestation(true);
+    const rpc = registrarHarness(84_532);
+    await submitRegistrarCall(rpc.client, wallet, 10n, {
+      to: registry,
+      data: encodeFunctionData({
+        abi: identityRegistryMirrorAbi,
+        functionName: "recordCompliance",
+        args: [wallet, 1],
+      }),
+      mirrorIssuanceId: attestationId,
+    });
+    vi.mocked(rpc.client.getTransactionCount).mockResolvedValue(1);
+    vi.mocked(rpc.client.getTransactionReceipt).mockImplementation(
+      ({ hash: txHash }) =>
+        Promise.reject(new TransactionReceiptNotFoundError({ hash: txHash }))
+    );
+
+    await reconcileMirrorAccount(
+      rpc.client,
+      registry,
+      { number: 12n, hash },
+      wallet,
+      [],
+      []
+    );
+    expect(await db.select().from(registrarTransactions).get()).toMatchObject({
+      settledAt: expect.any(String),
+      settlementOutcome: "externally_consumed",
+    });
+    expect(rpc.readContract).not.toHaveBeenCalled();
+    expect(
+      (await db.select().from(blockchainAttestations).get())?.mirrorGeneration
+    ).toBeNull();
+
+    rpc.readContract.mockResolvedValue(0n);
+    await reconcileMirrorAccount(
+      rpc.client,
+      registry,
+      { number: 12n, hash },
+      wallet,
+      [{ id: attestationId, version: 0 }],
+      [sourceHead]
+    );
+    expect(rpc.signed.map(({ nonce }) => nonce)).toEqual([0, 1]);
+  });
+
+  it("releases the mint without a mined hash when an unrelated transaction consumes its nonce", async () => {
+    const rpc = registrarHarness(11_155_111);
+    const request = {
+      userId: await createTestUser(),
+      walletAddress: wallet,
+      networkId: "confidential_sepolia",
+      chainId: 11_155_111,
+      tokenAddress: registry,
+      amount: "1",
+    };
+    const mint = await createMintReservation(request);
+    if (!mint) {
+      throw new Error("Missing test mint reservation");
+    }
+    const call = {
+      to: registry,
+      data: "0x01" as const,
+      mintReservationId: mint.id,
+    };
+    await submitRegistrarCall(rpc.client, wallet, 10n, call);
+    const unrelatedHash = `0x${"ef".repeat(32)}` as const;
+    vi.mocked(rpc.client.getTransactionCount).mockResolvedValue(1);
+    vi.mocked(rpc.client.getTransactionReceipt).mockImplementation(
+      ({ hash: txHash }) =>
+        txHash === unrelatedHash
+          ? Promise.resolve({
+              status: "success",
+              blockNumber: 12n,
+              blockHash: hash,
+              transactionHash: unrelatedHash,
+            } as Awaited<ReturnType<RegistrarClient["getTransactionReceipt"]>>)
+          : Promise.reject(
+              new TransactionReceiptNotFoundError({ hash: txHash })
+            )
+    );
+
+    await submitRegistrarCall(rpc.client, wallet, 12n, call);
+    expect(await db.select().from(registrarTransactions).get()).toMatchObject({
+      settledAt: expect.any(String),
+      settlementOutcome: "externally_consumed",
+    });
+    expect(
+      await db.select().from(registrarMintReservations).get()
+    ).toMatchObject({
+      status: "failed",
+      minedHash: null,
+      failureReason: "Another transaction consumed the registrar nonce.",
+    });
+    expect(rpc.client.getTransactionReceipt).not.toHaveBeenCalledWith({
+      hash: unrelatedHash,
+    });
+    const retry = await createMintReservation(request);
+    expect(retry?.id).not.toBe(mint.id);
+    expect(retry?.status).toBe("pending");
+  });
+
   it.each(["success", "reverted"] as const)(
     "persists the original mint variant's %s receipt after a bump",
     async (status) => {

@@ -25,6 +25,7 @@ import {
   registrarMintReservations,
   registrarTransactions,
 } from "@/lib/db/schema/identity";
+import { logError } from "@/lib/logging/error-logger";
 import { logger } from "@/lib/logging/logger";
 
 import { assertFinalizedHead, observeFinalizedHead } from "./finalized-head";
@@ -291,9 +292,7 @@ async function settledReceipt(
       }
     }
   }
-  throw new Error(
-    `Finalized receipt unavailable for registrar reservation ${pending.id}`
-  );
+  return null;
 }
 
 async function settleReservation(
@@ -301,10 +300,8 @@ async function settleReservation(
   pending: Reservation,
   height: bigint
 ) {
-  const receipt =
-    pending.mintReservationId || pending.mirrorIssuanceId
-      ? await settledReceipt(client, pending, height)
-      : null;
+  const receipt = await settledReceipt(client, pending, height);
+  const outcome = receipt?.status ?? "externally_consumed";
   let generation: string | null = null;
   if (pending.mirrorIssuanceId && receipt?.status === "success") {
     const original = pending.variants[0];
@@ -312,22 +309,28 @@ async function settleReservation(
     if (!to) {
       throw new Error("Mirror registrar reservation has no destination");
     }
-    generation = String(
-      await client.readContract({
+    try {
+      const observed = await client.readContract({
         address: to,
         abi: identityRegistryMirrorAbi,
         functionName: "currentComplianceGeneration",
         args: [pending.walletAddress as Address],
         blockHash: receipt.blockHash,
         requireCanonical: true,
-      })
-    );
+      });
+      generation = String(observed);
+    } catch (error) {
+      logError(error, {
+        path: "validity.registrar-mirror-generation",
+        operation: pending.id,
+      });
+    }
   }
   await db.transaction(async (tx) => {
     await assertFinalizedHead(client.chain.id, height, tx);
     const settled = await tx
       .update(registrarTransactions)
-      .set({ settledAt: isoTimestampNow })
+      .set({ settledAt: isoTimestampNow, settlementOutcome: outcome })
       .where(
         and(
           eq(registrarTransactions.id, pending.id),
@@ -339,13 +342,21 @@ async function settleReservation(
     if (!settled.rowsAffected) {
       return;
     }
-    if (pending.mintReservationId && receipt) {
+    if (pending.mintReservationId) {
       await tx
         .update(registrarMintReservations)
-        .set({
-          minedHash: receipt.transactionHash,
-          status: receipt.status === "success" ? "succeeded" : "reverted",
-        })
+        .set(
+          receipt
+            ? {
+                minedHash: receipt.transactionHash,
+                status: receipt.status === "success" ? "succeeded" : "reverted",
+              }
+            : {
+                status: "failed",
+                failureReason:
+                  "Another transaction consumed the registrar nonce.",
+              }
+        )
         .where(eq(registrarMintReservations.id, pending.mintReservationId))
         .run();
     }
@@ -357,6 +368,7 @@ async function settleReservation(
         .run();
     }
   });
+  return outcome;
 }
 
 export function submitRegistrarCall(
@@ -451,7 +463,10 @@ export async function reconcileRegistrarAccount(
       await resumeReservation(client, pending, height);
       return null;
     }
-    await settleReservation(client, pending, height);
+    const outcome = await settleReservation(client, pending, height);
+    if (outcome === "externally_consumed") {
+      return null;
+    }
   }
 
   const call = await compare();
