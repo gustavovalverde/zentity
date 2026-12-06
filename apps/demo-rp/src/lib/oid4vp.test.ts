@@ -108,15 +108,13 @@ describe("VP session request objects", () => {
     }
   );
 
-  it("sweeps abandoned sessions and keeps live decryption keys", async () => {
+  it("erases abandoned sessions' keys when a new session starts", async () => {
     const abandoned = await createSession();
-    const live = await createSession();
     await database.current
       ?.update(vpSessions)
       .set({ expiresAt: new Date(0) })
       .where(eq(vpSessions.id, abandoned.sessionId));
-    const { eraseExpiredVpKeys } = await import("./oid4vp");
-    await eraseExpiredVpKeys();
+    const live = await createSession();
     const rows = await database.current?.select().from(vpSessions);
     expect(rows).toEqual(
       expect.arrayContaining([

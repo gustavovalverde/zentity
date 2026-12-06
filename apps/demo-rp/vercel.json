@@ -1,7 +1,4 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "crons": [
-    { "path": "/api/cron/expire-vp-sessions", "schedule": "* * * * *" }
-  ],
   "buildCommand": "pnpm --filter @zentity/sdk build && pnpm run build"
 }

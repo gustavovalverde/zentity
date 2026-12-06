@@ -89,7 +89,8 @@ export async function createVpSession(
   const requestUri = `${appUrl}/api/oid4vp/request?session_id=${sessionId}`;
   const authorizationUri = `openid4vp://?request_uri=${encodeURIComponent(requestUri)}&client_id=${encodeURIComponent(clientId)}`;
 
-  // Store session
+  // Abandoned sessions have no later request that would erase their keys.
+  await eraseExpiredVpKeys();
   const db = getDb();
   const now = new Date();
   await db.insert(vpSessions).values({

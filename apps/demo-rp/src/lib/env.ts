@@ -57,7 +57,6 @@ export const env = createEnv({
       .default("http://127.0.0.1:8090")
       .transform((s) => s.replace(TRAILING_SLASHES, "")),
 
-    CRON_SECRET: z.string().min(32).optional(),
     DATABASE_URL: z.string().default("file:./.data/demo-rp.db"),
     DATABASE_AUTH_TOKEN: z.string().optional(),
 
@@ -96,7 +95,6 @@ export const env = createEnv({
     ZPAY_PAYEE_ID: process.env.ZPAY_PAYEE_ID,
     ZPAY_DPOP_KEY_SEED: process.env.ZPAY_DPOP_KEY_SEED,
     ZSPEND_URL: process.env.ZSPEND_URL,
-    CRON_SECRET: process.env.CRON_SECRET,
     DATABASE_URL: process.env.DATABASE_URL,
     DATABASE_AUTH_TOKEN: process.env.DATABASE_AUTH_TOKEN,
     OIDC4VCI_WALLET_CLIENT_ID: process.env.OIDC4VCI_WALLET_CLIENT_ID,
