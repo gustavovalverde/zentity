@@ -247,6 +247,7 @@ export function encryptBatchFhe(args: {
 }
 
 export function registerFheKey(args: {
+  keyId: string;
   serverKey: Uint8Array;
   publicKey: Uint8Array;
   requestId?: string | undefined;
@@ -254,6 +255,7 @@ export function registerFheKey(args: {
 }): Promise<FheRegisterKeyResult> {
   const url = `${env.FHE_SERVICE_URL}/keys/register`;
   const payload = {
+    keyId: args.keyId,
     serverKey: args.serverKey,
     publicKey: args.publicKey,
   };
@@ -279,5 +281,17 @@ export function registerFheKey(args: {
           ),
         })
     )
+  );
+}
+
+export async function retireFheKey(keyId: string): Promise<void> {
+  await fetchMsgpack(
+    `${env.FHE_SERVICE_URL}/keys/retire`,
+    { keyId },
+    {
+      method: "POST",
+      timeoutMs: 5000,
+      headers: buildMsgpackHeaders(getInternalServiceAuthHeaders()),
+    }
   );
 }

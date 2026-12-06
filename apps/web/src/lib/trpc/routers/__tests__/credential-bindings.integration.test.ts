@@ -5,7 +5,10 @@ import crypto from "node:crypto";
 import { eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { createSessionAuthenticationContext } from "@/lib/auth/auth-context";
+import {
+  createSessionAuthenticationContext,
+  replaceSessionAuthenticationContext,
+} from "@/lib/auth/auth-context";
 import { db } from "@/lib/db/connection";
 import {
   getActiveCredentialBindingCommitments,
@@ -128,7 +131,8 @@ async function bindingAccepts(
 /** Enrolls a vault whose root only the recovery key opens. */
 async function enrollWithRecoveryKey(
   userId: string,
-  sessionId: string
+  sessionId: string,
+  commitment: string
 ): Promise<string> {
   const secretId = crypto.randomUUID();
   const verifier = await deriveRecoveryKeyVerifier(ORIGINAL_KEY, userId);
@@ -148,6 +152,8 @@ async function enrollWithRecoveryKey(
     credentialId: RECOVERY_KEY,
     kekSource: "recovery_key",
     verifierHash: await sha256Hex(verifier),
+    credentialBindingCommitment: commitment,
+    publicKeyFingerprint: "a".repeat(64),
   });
   return secretId;
 }
@@ -174,17 +180,69 @@ async function register(
 describe("credentialBindings.register with a recovery key", () => {
   let userId: string;
   let sessionId: string;
+  let commitment: string;
   const vaultKey = crypto.getRandomValues(new Uint8Array(32));
 
   beforeEach(async () => {
     await resetDatabase();
     userId = await createTestUser();
     sessionId = await walletSession(userId);
+    commitment = await baseCommitment(vaultKey, userId);
+  });
+
+  it("rejects a stale recovery-key vault write and commits its binding with a fresh retry", async () => {
+    const agedSession = await walletSession(userId, 6 * 60 * 1000);
+    const caller = secretsRouter.createCaller(context(userId, agedSession));
+    const secretId = crypto.randomUUID();
+    const upload = await receiveSecretBlob({
+      secretId,
+      userId,
+      body: new Blob(["encrypted"]).stream(),
+    });
+    if (!upload) {
+      throw new Error("Vault upload failed.");
+    }
+    const input = {
+      ...upload,
+      secretId,
+      secretType: "fhe_keys" as const,
+      wrappedDek: WRAPPED_DEK,
+      credentialId: RECOVERY_KEY,
+      kekSource: "recovery_key" as const,
+      verifierHash: await sha256Hex(
+        await deriveRecoveryKeyVerifier(ORIGINAL_KEY, userId)
+      ),
+      credentialBindingCommitment: commitment,
+      publicKeyFingerprint: "a".repeat(64),
+    };
+
+    await expect(caller.storeSecret(input)).rejects.toMatchObject({
+      code: "FORBIDDEN",
+    });
+    await expect(
+      caller.getSecretBundle({ secretType: "fhe_keys" })
+    ).resolves.toEqual({
+      secret: null,
+      wrappers: [],
+    });
+    expect(await bindingAccepts(userId, commitment)).toBe(false);
+
+    await replaceSessionAuthenticationContext({
+      userId,
+      sessionId: agedSession,
+      loginMethod: "eip712",
+      sourceKind: "better_auth",
+    });
+
+    await expect(caller.storeSecret(input)).resolves.toMatchObject({
+      secret: { id: secretId },
+      wrapper: { credentialId: RECOVERY_KEY },
+    });
+    expect(await bindingAccepts(userId, commitment)).toBe(true);
   });
 
   it("binds a vault that only a recovery key opens", async () => {
-    const secretId = await enrollWithRecoveryKey(userId, sessionId);
-    const commitment = await baseCommitment(vaultKey, userId);
+    const secretId = await enrollWithRecoveryKey(userId, sessionId, commitment);
 
     await expect(
       register(userId, sessionId, secretId, commitment)
@@ -205,8 +263,7 @@ describe("credentialBindings.register with a recovery key", () => {
   });
 
   it("requires the current recovery key to register from a fresh session", async () => {
-    const secretId = await enrollWithRecoveryKey(userId, sessionId);
-    const commitment = await baseCommitment(vaultKey, userId);
+    const secretId = await enrollWithRecoveryKey(userId, sessionId, commitment);
     const laterSession = await walletSession(userId);
 
     await expect(
@@ -226,8 +283,7 @@ describe("credentialBindings.register with a recovery key", () => {
   });
 
   it("accepts the replacement recovery key for the same vault binding", async () => {
-    const secretId = await enrollWithRecoveryKey(userId, sessionId);
-    const commitment = await baseCommitment(vaultKey, userId);
+    const secretId = await enrollWithRecoveryKey(userId, sessionId, commitment);
     const original = await register(userId, sessionId, secretId, commitment);
     const verifier = await deriveRecoveryKeyVerifier(REPLACEMENT_KEY, userId);
 
@@ -249,13 +305,12 @@ describe("credentialBindings.register with a recovery key", () => {
   });
 
   it("preserves the winning vault and binding when another enrollment tries to create a root", async () => {
-    const secretId = await enrollWithRecoveryKey(userId, sessionId);
-    const commitment = await baseCommitment(vaultKey, userId);
+    const secretId = await enrollWithRecoveryKey(userId, sessionId, commitment);
     await register(userId, sessionId, secretId, commitment);
 
     const otherSession = await walletSession(userId);
     await expect(
-      enrollWithRecoveryKey(userId, otherSession)
+      enrollWithRecoveryKey(userId, otherSession, commitment)
     ).rejects.toMatchObject({
       code: "CONFLICT",
     });
@@ -274,9 +329,8 @@ describe("credentialBindings.register with a recovery key", () => {
   });
 
   it("requires fresh sign-in before registering a recovery key binding", async () => {
-    const secretId = await enrollWithRecoveryKey(userId, sessionId);
+    const secretId = await enrollWithRecoveryKey(userId, sessionId, commitment);
     const agedSession = await walletSession(userId, 6 * 60 * 1000);
-    const commitment = await baseCommitment(vaultKey, userId);
 
     await expect(
       register(userId, agedSession, secretId, commitment)
@@ -285,16 +339,28 @@ describe("credentialBindings.register with a recovery key", () => {
       message:
         "Sign in again, then return here and enter the same recovery words.",
     });
-    expect(await getActiveCredentialBindingCommitments(userId)).toEqual([]);
+    expect(await bindingAccepts(userId, commitment)).toBe(true);
   });
 
   it("requires a binding on the saved vault before completing FHE enrollment", async () => {
-    const secretId = await enrollWithRecoveryKey(userId, sessionId);
-    await recordVaultFheRegistration({ userId, secretId, keyId: "fhe-key" });
+    const secretId = await enrollWithRecoveryKey(userId, sessionId, commitment);
+    const secrets = secretsRouter.createCaller(context(userId, sessionId));
+    const { secret } = await secrets.getSecretBundle({
+      secretType: "fhe_keys",
+    });
+    const keyId = secret?.fheRegistrationId;
+    if (!keyId) {
+      throw new Error("Missing FHE registration ID.");
+    }
+    await recordVaultFheRegistration({ userId, secretId, keyId });
+    await db
+      .delete(credentialBindingCommitments)
+      .where(eq(credentialBindingCommitments.secretId, secretId))
+      .run();
     const caller = identityRouter.createCaller(context(userId, sessionId));
     const input = {
       secretId,
-      fheKeyId: "fhe-key",
+      fheKeyId: keyId,
       fheStatus: "complete" as const,
     };
     await expect(caller.setFheStatus(input)).rejects.toMatchObject({
@@ -307,12 +373,7 @@ describe("credentialBindings.register with a recovery key", () => {
       code: "CONFLICT",
     });
 
-    await register(
-      userId,
-      sessionId,
-      secretId,
-      await baseCommitment(vaultKey, userId)
-    );
+    await register(userId, sessionId, secretId, commitment);
     await expect(
       caller.setFheStatus({ ...input, secretId: "previous-root" })
     ).rejects.toMatchObject({
@@ -323,19 +384,26 @@ describe("credentialBindings.register with a recovery key", () => {
     });
   });
 
+  it("reserves the public key fingerprint at the vault write", async () => {
+    const secretId = await enrollWithRecoveryKey(userId, sessionId, commitment);
+    const caller = secretsRouter.createCaller(context(userId, sessionId));
+    await expect(
+      caller.updateSecretMetadata({
+        secretType: "fhe_keys",
+        secretId,
+        metadata: { publicKeyFingerprint: "b".repeat(64) },
+      })
+    ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+  });
+
   it("requires a server-recorded FHE key registration even with a legacy metadata ID", async () => {
-    const secretId = await enrollWithRecoveryKey(userId, sessionId);
+    const secretId = await enrollWithRecoveryKey(userId, sessionId, commitment);
     const ctx = context(userId, sessionId);
     const secrets = secretsRouter.createCaller(ctx);
     const bindings = credentialBindingsRouter.createCaller(ctx);
     const identity = identityRouter.createCaller(ctx);
     const keyId = "legacy-key";
-    await register(
-      userId,
-      sessionId,
-      secretId,
-      await baseCommitment(vaultKey, userId)
-    );
+    await register(userId, sessionId, secretId, commitment);
 
     await expect(
       secrets.updateSecretMetadata({
@@ -359,20 +427,26 @@ describe("credentialBindings.register with a recovery key", () => {
       code: "CONFLICT",
     });
 
+    const { secret } = await secrets.getSecretBundle({
+      secretType: "fhe_keys",
+    });
+    const registrationId = secret?.fheRegistrationId;
+    if (!registrationId) {
+      throw new Error("Missing FHE registration ID.");
+    }
     await expect(
-      recordVaultFheRegistration({ userId, secretId, keyId: "service-key" })
-    ).resolves.toBe("service-key");
+      recordVaultFheRegistration({ userId, secretId, keyId: "different-key" })
+    ).resolves.toBeNull();
     await expect(
-      recordVaultFheRegistration({ userId, secretId, keyId: "retry-key" })
-    ).resolves.toBe("service-key");
+      recordVaultFheRegistration({ userId, secretId, keyId: registrationId })
+    ).resolves.toBe(registrationId);
     await expect(
-      identity.setFheStatus({ ...input, fheKeyId: "service-key" })
+      identity.setFheStatus({ ...input, fheKeyId: registrationId })
     ).resolves.toEqual({ success: true });
   });
 
   it("saves the replacement recovery wrapper and binding together", async () => {
-    const secretId = await enrollWithRecoveryKey(userId, sessionId);
-    const commitment = await baseCommitment(vaultKey, userId);
+    const secretId = await enrollWithRecoveryKey(userId, sessionId, commitment);
     const verifier = await deriveRecoveryKeyVerifier(REPLACEMENT_KEY, userId);
     const input = {
       secretId,
@@ -383,6 +457,10 @@ describe("credentialBindings.register with a recovery key", () => {
       credentialBindingCommitment: commitment,
     };
     const agedSession = await walletSession(userId, 6 * 60 * 1000);
+    await db
+      .delete(credentialBindingCommitments)
+      .where(eq(credentialBindingCommitments.secretId, secretId))
+      .run();
     await expect(
       secretsRouter.createCaller(context(userId, agedSession)).addWrapper(input)
     ).rejects.toMatchObject({ code: "FORBIDDEN" });
@@ -401,20 +479,14 @@ describe("credentialBindings.register with a recovery key", () => {
   });
 
   it("refuses a recovery key binding without a recovery key wrapper", async () => {
-    const secretId = await enrollWithRecoveryKey(userId, sessionId);
+    const secretId = await enrollWithRecoveryKey(userId, sessionId, commitment);
     await db
       .delete(secretWrappers)
       .where(eq(secretWrappers.secretId, secretId))
       .run();
 
     await expect(
-      register(
-        userId,
-        sessionId,
-        secretId,
-        await baseCommitment(vaultKey, userId)
-      )
+      register(userId, sessionId, secretId, commitment)
     ).rejects.toMatchObject({ code: "BAD_REQUEST" });
-    expect(await getActiveCredentialBindingCommitments(userId)).toEqual([]);
   });
 });

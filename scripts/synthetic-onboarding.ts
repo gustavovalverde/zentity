@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { gunzipSync, gzipSync } from "node:zlib";
@@ -97,7 +97,7 @@ async function getKeyId(): Promise<string> {
     if (INTERNAL_TOKEN) headers["X-Zentity-Internal-Token"] = INTERNAL_TOKEN;
     const response = await fetchMsgpack<{ keyId: string }>(
       `${FHE_URL}/keys/register`,
-      { serverKey, publicKey },
+      { keyId: randomUUID(), serverKey, publicKey },
       withTraceHeaders(headers),
     );
     return response.keyId;

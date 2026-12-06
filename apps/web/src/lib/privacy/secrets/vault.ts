@@ -114,6 +114,7 @@ interface SecretWrapper {
 interface SecretBundle {
   secret: {
     blobHash: string;
+    fhePublicKeyFingerprint: string | null;
     id: string;
     metadata: Record<string, unknown> | null;
   } | null;
@@ -124,6 +125,7 @@ interface SecretLoadResult {
   envelopeFormat: EnvelopeFormat;
   metadata: Record<string, unknown> | null;
   plaintext: Uint8Array;
+  publicKeyFingerprint: string | null;
   secretId: string;
 }
 
@@ -455,7 +457,7 @@ async function resolveSecretDek(
 /**
  * Decrypt one vault secret with an unlocked vault key.
  */
-async function openVaultSecret(
+export async function loadSecretWithVaultKey(
   vaultKey: VaultKey,
   options: SecretReadOptions
 ): Promise<SecretLoadResult | null> {
@@ -489,6 +491,7 @@ async function openVaultSecret(
     secretId: secret.id,
     plaintext,
     metadata: secret.metadata,
+    publicKeyFingerprint: secret.fhePublicKeyFingerprint,
     envelopeFormat,
   };
 }
@@ -503,6 +506,7 @@ export async function storeSecretWithCredential(params: {
   credential: EnrollmentCredential;
   envelopeFormat: EnvelopeFormat;
   metadata?: Record<string, unknown> | null | undefined;
+  publicKeyFingerprint?: string | undefined;
 }): Promise<{ secretId: string; envelopeFormat: EnvelopeFormat }> {
   const material = materialFromEnrollment(params.credential);
   const userId = params.credential.context.userId;
@@ -510,6 +514,7 @@ export async function storeSecretWithCredential(params: {
   const dek = generateDek();
 
   let vaultRootId: string | undefined;
+  let credentialBindingCommitment: string | undefined;
   let wrapper: {
     credentialId: string;
     kekSource: UnlockingKekSource | "vault";
@@ -528,6 +533,15 @@ export async function storeSecretWithCredential(params: {
         : {}),
       ...(await recoveryKeyVerifierHash(material, userId)),
     };
+    if (material.type === "recovery_key") {
+      const { deriveVaultBindingCommitment } = await import(
+        "@/lib/privacy/zk/prove"
+      );
+      credentialBindingCommitment = await deriveVaultBindingCommitment({
+        key: dek,
+        userId,
+      });
+    }
   } else {
     const vaultKey = await unlockVaultKey(material, { userId });
     if (!vaultKey) {
@@ -571,6 +585,8 @@ export async function storeSecretWithCredential(params: {
       blobHash: blobMetadata.blobHash,
       blobSize: blobMetadata.blobSize,
       ...wrapper,
+      credentialBindingCommitment,
+      publicKeyFingerprint: params.publicKeyFingerprint,
       metadata: {
         ...params.metadata,
         [ENVELOPE_FORMAT_METADATA_KEY]: params.envelopeFormat,
@@ -606,7 +622,7 @@ export async function loadSecret(
       },
       { userId: params.userId }
     );
-    return vaultKey ? openVaultSecret(vaultKey, params) : null;
+    return vaultKey ? loadSecretWithVaultKey(vaultKey, params) : null;
   }
 
   if (root.wrappers.some((w) => w.credentialId === OPAQUE_CREDENTIAL_ID)) {
@@ -636,7 +652,7 @@ export async function loadSecretWithCredential(
   const vaultKey = await unlockVaultKey(params.credential, {
     userId: params.userId,
   });
-  return vaultKey ? openVaultSecret(vaultKey, params) : null;
+  return vaultKey ? loadSecretWithVaultKey(vaultKey, params) : null;
 }
 
 /**
@@ -733,7 +749,7 @@ export async function verifyVaultCredential(
     if (secretType === VAULT_ROOT_SECRET_TYPE) {
       continue;
     }
-    const result = await openVaultSecret(vaultKey, { secretType });
+    const result = await loadSecretWithVaultKey(vaultKey, { secretType });
     if (result) {
       opened.push(secretType);
     }

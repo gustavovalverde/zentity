@@ -58,7 +58,7 @@ describe("fhe-key-store", () => {
 
     await expect(getStoredFheKeys()).resolves.toEqual(keys);
     expect(secretsMocks.storeSecretWithCredential).toHaveBeenCalledWith(
-      expect.objectContaining({ metadata: { publicKeyFingerprint } })
+      expect.objectContaining({ publicKeyFingerprint })
     );
     expect(secretsMocks.loadSecret).not.toHaveBeenCalled();
   });
@@ -68,14 +68,14 @@ describe("fhe-key-store", () => {
     secretsMocks.loadSecret.mockResolvedValue({
       secretId: "secret-123",
       plaintext,
-      metadata: {},
+      publicKeyFingerprint: null,
     });
     await expect(getStoredFheKeys()).rejects.toThrow("fingerprint mismatch");
 
     secretsMocks.loadSecret.mockResolvedValue({
       secretId: "secret-123",
       plaintext,
-      metadata: { publicKeyFingerprint: await sha256Hex(keys.publicKey) },
+      publicKeyFingerprint: await sha256Hex(keys.publicKey),
     });
     await expect(getStoredFheKeys()).resolves.toEqual(keys);
   });

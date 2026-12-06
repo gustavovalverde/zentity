@@ -69,9 +69,14 @@ import {
 
 const metadataSchema = z
   .record(z.string(), z.unknown())
-  .refine((metadata) => !Object.hasOwn(metadata, "keyId"), {
-    message: "The FHE key ID is set by key registration.",
-  })
+  .refine(
+    (metadata) =>
+      !(
+        Object.hasOwn(metadata, "keyId") ||
+        Object.hasOwn(metadata, "publicKeyFingerprint")
+      ),
+    { message: "FHE registration fields are server-owned." }
+  )
   .nullable()
   .optional();
 const sha256HexSchema = z.string().regex(/^[a-fA-F0-9]{64}$/);
@@ -215,6 +220,9 @@ export const secretsRouter = router({
         prfSalt: prfSaltSchema.optional(),
         credentialId: z.string().min(1),
         metadata: metadataSchema,
+        publicKeyFingerprint: sha256HexSchema.optional(),
+        credentialBindingCommitment:
+          credentialBindingCommitmentSchema.optional(),
         kekSource: kekSourceSchema,
         /** Recovery key root only: SHA-256 of `deriveRecoveryKeyVerifier`'s output. */
         verifierHash: sha256HexSchema.optional(),
@@ -243,10 +251,25 @@ export const secretsRouter = router({
 
       assertWrapperForSecretType(input);
       const writesRecoveryKey = assertRecoveryKeyVerifier(input);
+      const isRoot = input.secretType === VAULT_ROOT_SECRET_TYPE;
+      if (isRoot !== Boolean(input.publicKeyFingerprint)) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message:
+            "Only the vault root must declare an FHE public key fingerprint.",
+        });
+      }
+      const commitment = input.credentialBindingCommitment;
+      if (writesRecoveryKey !== Boolean(commitment)) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message:
+            "Only a recovery-key vault must declare its binding at creation.",
+        });
+      }
       if (writesRecoveryKey) {
         await requireRecoveryFactorChange(ctx, "recovery_key");
       }
-      const isRoot = input.secretType === VAULT_ROOT_SECRET_TYPE;
       const upload = { secretId: input.secretId, userId: ctx.userId };
       const metadata = input.metadata ?? null;
       const blobHash = input.blobHash.toLowerCase();
@@ -305,6 +328,20 @@ export const secretsRouter = router({
           });
         }
 
+        const recoveryAuth =
+          writesRecoveryKey && ctx.authenticatedWith === "session_cookie"
+            ? await getAuthenticationStateBySessionId(
+                ctx.session.session.id,
+                tx
+              )
+            : null;
+        if (writesRecoveryKey) {
+          requireFreshCredentialBindingConfirmation(
+            recoveryAuth ? recoveryAuth.authenticatedAt * 1000 : null,
+            { recoveryKey: true }
+          );
+        }
+
         let retired: string[] = [];
         if (existing && existing.id !== input.secretId) {
           const filter = eq(encryptedSecrets.id, existing.id);
@@ -325,6 +362,9 @@ export const secretsRouter = router({
             blobRef: expectedBlobRef,
             blobHash,
             blobSize: input.blobSize,
+            fhePublicKeyFingerprint:
+              input.publicKeyFingerprint?.toLowerCase() ?? null,
+            fheRegistrationId: isRoot ? crypto.randomUUID() : null,
             metadata,
           })
           .onConflictDoUpdate({
@@ -359,6 +399,21 @@ export const secretsRouter = router({
             },
           })
           .run();
+
+        if (commitment && recoveryAuth) {
+          await upsertCredentialBindingCommitment(
+            {
+              id: crypto.randomUUID(),
+              secretId: input.secretId,
+              userId: ctx.userId,
+              credentialId: input.credentialId,
+              credentialKind: "recovery_key",
+              commitment,
+              authContextId: recoveryAuth.id,
+            },
+            tx
+          );
+        }
 
         return retired;
       });

@@ -3,6 +3,7 @@ import "server-only";
 import { getEnabledNetworks } from "@/lib/blockchain/networks";
 import { logError } from "@/lib/logging/error-logger";
 import { logger } from "@/lib/logging/logger";
+import { sweepFheKeyRetirements } from "@/lib/privacy/fhe/key-retirements";
 import { sweepUnclaimedSecretUploads } from "@/lib/privacy/secrets/uploads.server";
 
 import { ingestChainValidityEvents } from "./chain-ingest";
@@ -24,6 +25,7 @@ import { markDueIdentitiesStale } from "./freshness";
  * - {@link markDueIdentitiesStale}: emits `stale` transitions for bundles
  *   whose verification expiry passed.
  * - {@link sweepUnclaimedSecretUploads}: removes expired vault uploads.
+ * - {@link sweepFheKeyRetirements}: removes service keys for deleted vaults.
  *
  * This is the only background driver for these jobs. The HTTP admin endpoints in
  * `app/api/internal/validity/*` remain available for manual debug or backfill
@@ -76,6 +78,9 @@ async function runTick(): Promise<void> {
     drainDeliveries(),
     ingestEnabledChainNetworks(),
     runFreshnessSweep(),
+    sweepFheKeyRetirements().catch((error: unknown) => {
+      logError(error, { path: "fhe.key.retire.sweep" });
+    }),
   ]);
   await sweepUnclaimedSecretUploads().catch((error: unknown) => {
     logError(error, { path: "secrets.upload.sweep" });

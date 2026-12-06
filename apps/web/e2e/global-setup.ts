@@ -379,7 +379,6 @@ async function seedVaultSecret(
   const metadata = escapeSqlString(
     JSON.stringify({
       envelopeFormat: envelope.envelopeFormat,
-      publicKeyFingerprint: params.publicKeyFingerprint,
     })
   );
 
@@ -392,6 +391,7 @@ async function seedVaultSecret(
       blob_ref,
       blob_hash,
       blob_size,
+      fhe_public_key_fingerprint,
       metadata
     ) VALUES (
       '${escapeSqlString(secretId)}',
@@ -400,6 +400,7 @@ async function seedVaultSecret(
       '${escapeSqlString(blobBody.blobRef)}',
       '${blobHash}',
       ${envelope.encryptedBlob.byteLength},
+      ${params.publicKeyFingerprint ? `'${escapeSqlString(params.publicKeyFingerprint)}'` : "NULL"},
       '${metadata}'
     );`
   );

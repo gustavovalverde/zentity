@@ -13,7 +13,7 @@ import { asyncHandler } from "@/lib/async-handler";
 import { withPasskeyConfirmation } from "@/lib/auth/passkey/client";
 import { generateRecoveryKey } from "@/lib/privacy/credentials/recovery-key";
 import { addVaultCredential, type VaultKey } from "@/lib/privacy/secrets/vault";
-import { deriveVaultBindingCommitment } from "@/lib/privacy/zk/binding-context";
+import { deriveVaultBindingCommitment } from "@/lib/privacy/zk/prove";
 
 function recoveryKeyText(words: string[]): string {
   const numbered = words.map((word, index) => `${index + 1}. ${word}`);

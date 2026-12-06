@@ -22,38 +22,47 @@ struct RegisterKeyResponse {
 // Happy Path Tests
 // ============================================================================
 
-/// Register key returns 200 with valid server key.
+/// Register and retire a key through the service using the vault's ID.
 #[tokio::test]
-async fn register_key_returns_uuid() {
+async fn register_and_retire_use_the_reserved_id() {
     let app = http::test_app();
-
-    let (_, _, _) = common::get_test_keys();
     let server_key = common::get_server_key_bytes();
     let public_key = common::get_public_key_bytes();
-
     let body = http::fixtures::register_key_request(&server_key, &public_key);
+    let registration_request = || {
+        Request::builder()
+            .method("POST")
+            .uri("/keys/register")
+            .header("content-type", "application/msgpack")
+            .body(Body::from(http::msgpack_body(&body)))
+            .unwrap()
+    };
+
+    let response = app.clone().oneshot(registration_request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let registered: RegisterKeyResponse = http::parse_msgpack_body(response).await;
+    assert_eq!(registered.key_id, body.key_id);
 
     let response = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/keys/register")
+                .uri("/keys/retire")
                 .header("content-type", "application/msgpack")
-                .body(Body::from(http::msgpack_body(&body)))
+                .body(Body::from(http::msgpack_body(&serde_json::json!({
+                    "keyId": &body.key_id,
+                }))))
                 .unwrap(),
         )
         .await
         .unwrap();
-
     assert_eq!(response.status(), StatusCode::OK);
+    let retired: RegisterKeyResponse = http::parse_msgpack_body(response).await;
+    assert_eq!(retired.key_id, body.key_id);
 
-    let body: RegisterKeyResponse = http::parse_msgpack_body(response).await;
-
-    let key_id = body.key_id;
-    assert!(
-        Uuid::parse_str(&key_id).is_ok(),
-        "keyId should be a valid UUID"
-    );
+    let response = app.oneshot(registration_request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
 /// Multiple key registrations return unique UUIDs.
@@ -174,6 +183,7 @@ async fn register_key_missing_field() {
     let app = http::test_app();
 
     let body = serde_json::json!({
+        "keyId": Uuid::new_v4().to_string(),
         "publicKey": common::get_public_key_bytes()
     });
 
@@ -203,6 +213,7 @@ async fn register_key_null_field() {
     let app = http::test_app();
 
     let body = serde_json::json!({
+        "keyId": Uuid::new_v4().to_string(),
         "serverKey": null,
         "publicKey": common::get_public_key_bytes()
     });
@@ -233,6 +244,7 @@ async fn register_key_wrong_type() {
     let app = http::test_app();
 
     let body = serde_json::json!({
+        "keyId": Uuid::new_v4().to_string(),
         "serverKey": 12345,
         "publicKey": common::get_public_key_bytes()
     });

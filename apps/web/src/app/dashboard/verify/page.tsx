@@ -73,9 +73,8 @@ export default async function VerifyPage() {
     redirect("/dashboard");
   }
 
-  const pendingRecoveryKey =
-    result.step === "enrollment" &&
-    Boolean((await getVaultAccess(userId))?.recoveryKey);
+  const vaultAccess =
+    result.step === "enrollment" ? await getVaultAccess(userId) : null;
   const documentOcrEnabled = env.DOCUMENT_OCR_ENABLED;
   const pageMeta =
     result.step === "method" && !documentOcrEnabled
@@ -109,7 +108,7 @@ export default async function VerifyPage() {
         hasPassword={hasPassword}
         initialStep={result.step}
         key={result.step}
-        pendingRecoveryKey={pendingRecoveryKey}
+        vaultAccess={vaultAccess}
         zkPassportEnabled={zkPassportEnabled}
       />
     </div>

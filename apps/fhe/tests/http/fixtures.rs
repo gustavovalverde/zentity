@@ -13,6 +13,7 @@ use serde::Serialize;
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RegisterKeyRequest {
+    pub key_id: String,
     #[serde(with = "serde_bytes")]
     pub server_key: Vec<u8>,
     #[serde(with = "serde_bytes")]
@@ -22,6 +23,7 @@ pub struct RegisterKeyRequest {
 /// Build a valid key registration request body.
 pub fn register_key_request(server_key: &[u8], public_key: &[u8]) -> RegisterKeyRequest {
     RegisterKeyRequest {
+        key_id: uuid::Uuid::new_v4().to_string(),
         server_key: server_key.to_vec(),
         public_key: public_key.to_vec(),
     }

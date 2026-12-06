@@ -35,6 +35,7 @@ pub fn build_router(settings: &Settings) -> Router {
 
     let protected = Router::new()
         .route("/keys/register", post(routes::register_key))
+        .route("/keys/retire", post(routes::retire_key))
         .route("/encrypt-batch", post(routes::encrypt_batch))
         .route("/verify-age-from-dob", post(routes::verify_age_from_dob))
         .route(

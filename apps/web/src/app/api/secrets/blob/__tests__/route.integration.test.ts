@@ -3,10 +3,12 @@ import type { Session } from "@/lib/auth/auth-config";
 import crypto from "node:crypto";
 import { chmod } from "node:fs/promises";
 
+import { encode } from "@msgpack/msgpack";
 import { eq } from "drizzle-orm";
 import { after } from "next/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { POST as registerKeys } from "@/app/api/fhe/keys/register/route";
 import { env } from "@/env";
 import { getAccountAssurance } from "@/lib/assurance/posture";
 import { db } from "@/lib/db/connection";
@@ -19,11 +21,17 @@ import {
   credentialBindingCommitments,
   encryptedAttributes,
   encryptedSecrets,
+  fheKeyRetirements,
   pendingSecretUploads,
 } from "@/lib/db/schema/privacy";
 import { computeInitialStep } from "@/lib/identity/verification/steps";
-import { encryptBatchFhe } from "@/lib/privacy/fhe/backend";
+import {
+  encryptBatchFhe,
+  registerFheKey,
+  retireFheKey,
+} from "@/lib/privacy/fhe/backend";
 import { scheduleFheEncryption } from "@/lib/privacy/fhe/encryption";
+import { sweepFheKeyRetirements } from "@/lib/privacy/fhe/key-retirements";
 import {
   computeSecretBlobRef,
   secretBlobExists,
@@ -86,6 +94,8 @@ async function newUpload(userId: string, secretType = "fhe_keys") {
     ...blob,
     secretId,
     secretType: "fhe_keys" as const,
+    publicKeyFingerprint:
+      secretType === "fhe_keys" ? "a".repeat(64) : undefined,
     credentialId: "opaque",
     kekSource: "opaque" as const,
     wrappedDek: JSON.stringify({ alg: "A256GCM", iv: "aa", ciphertext: "bb" }),
@@ -278,6 +288,64 @@ describe("secret blob uploads", () => {
     }
   );
 
+  it("retires an in-flight FHE registration after the vault resets", async () => {
+    const owner = await caller(userId);
+    const root = await newUpload(userId);
+    await owner.storeSecret({
+      ...root,
+      publicKeyFingerprint: crypto
+        .createHash("sha256")
+        .update(CIPHERTEXT)
+        .digest("hex"),
+    });
+
+    const started = Promise.withResolvers<string>();
+    const finish = Promise.withResolvers<void>();
+    vi.mocked(registerFheKey).mockImplementationOnce(async ({ keyId }) => {
+      started.resolve(keyId);
+      await finish.promise;
+      return { keyId };
+    });
+    const registration = registerKeys(
+      new Request(`${APP}/api/fhe/keys/register`, {
+        method: "POST",
+        headers: { "X-Test-User": userId },
+        body: encode({
+          secretId: root.secretId,
+          publicKey: CIPHERTEXT,
+          serverKey: CIPHERTEXT,
+        }),
+      })
+    );
+    const keyId = await Promise.race([
+      started.promise,
+      registration.then(({ status }) => {
+        throw new Error(`Registration ended early with ${status}.`);
+      }),
+    ]);
+    try {
+      await owner.resetVault();
+    } finally {
+      finish.resolve();
+    }
+    await expect(registration).resolves.toMatchObject({ status: 409 });
+
+    vi.mocked(retireFheKey).mockRejectedValueOnce(
+      new Error("Service unavailable")
+    );
+    await sweepFheKeyRetirements();
+    await expect(
+      db.select().from(fheKeyRetirements).get()
+    ).resolves.toMatchObject({ keyId });
+
+    vi.mocked(retireFheKey).mockResolvedValueOnce(undefined);
+    await sweepFheKeyRetirements();
+    expect(retireFheKey).toHaveBeenLastCalledWith(keyId);
+    await expect(db.select().from(fheKeyRetirements).all()).resolves.toEqual(
+      []
+    );
+  });
+
   it("clears FHE enrollment and encrypted attributes on reset", async () => {
     const owner = await caller(userId);
     const root = await newUpload(userId);
@@ -360,7 +428,14 @@ describe("secret blob uploads", () => {
       verificationTimeMs: 1,
     });
 
-    const enroll = async (secretId: string, fheKeyId: string) => {
+    const enroll = async (secretId: string) => {
+      const { secret } = await owner.getSecretBundle({
+        secretType: "fhe_keys",
+      });
+      const fheKeyId = secret?.fheRegistrationId;
+      if (!fheKeyId) {
+        throw new Error("Missing FHE registration ID.");
+      }
       await recordVaultFheRegistration({ userId, secretId, keyId: fheKeyId });
       await db.insert(credentialBindingCommitments).values({
         userId,
@@ -374,6 +449,7 @@ describe("secret blob uploads", () => {
         fheKeyId,
         fheStatus: "complete",
       });
+      return fheKeyId;
     };
     const submit = async () => {
       const session = await chip.createSession();
@@ -399,7 +475,7 @@ describe("secret blob uploads", () => {
 
     const root = await newUpload(userId);
     await owner.storeSecret(root);
-    await enroll(root.secretId, "old-key");
+    await enroll(root.secretId);
     const initial = await submit();
     await jobs.shift()?.();
     await storeProfile(root.secretId);
@@ -417,7 +493,7 @@ describe("secret blob uploads", () => {
       })?.step
     ).toBe("enrollment");
 
-    await enroll(replacement.secretId, "new-key");
+    const newKeyId = await enroll(replacement.secretId);
     const reenrolled = await getAccountAssurance(userId);
     expect(reenrolled.tier).toBe(1);
     expect(reenrolled.details.chipVerified).toBe(true);
@@ -437,7 +513,7 @@ describe("secret blob uploads", () => {
 
     expect(encryptBatchFhe).toHaveBeenLastCalledWith(
       expect.objectContaining({
-        keyId: "new-key",
+        keyId: newKeyId,
         dobDays: expect.any(Number),
         livenessScore: 1,
         complianceLevel: expect.any(Number),

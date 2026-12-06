@@ -7,7 +7,6 @@
 
 "use client";
 
-import type { ProofType } from "@/lib/privacy/zk/proof-types";
 import type { RouterOutputs } from "@/lib/trpc/client";
 
 import {
@@ -17,8 +16,13 @@ import {
 } from "@/lib/identity/verification/birth-year";
 import { recordClientMetric } from "@/lib/observability/client-metrics";
 import { bytesToBase64 } from "@/lib/privacy/primitives/symmetric";
+import { AuthMode, type ProofType } from "@/lib/privacy/zk/proof-types";
 import { trpc } from "@/lib/trpc/client";
 
+import {
+  deriveBindingSecret,
+  prepareBindingProofInputs,
+} from "./binding-secret";
 import {
   generateAgeProofNoir,
   generateBaseCommitmentNoir,
@@ -497,4 +501,21 @@ export async function getProofs(): Promise<ZkOutputs["getProofs"]> {
       error instanceof Error ? error.message : "Failed to get proofs"
     );
   }
+}
+
+export async function deriveVaultBindingCommitment(vaultKey: {
+  key: Uint8Array;
+  userId: string;
+}): Promise<string> {
+  const secret = await deriveBindingSecret({
+    authMode: AuthMode.VAULT,
+    vaultKey: vaultKey.key,
+    userId: vaultKey.userId,
+    documentHash: "0x00",
+  });
+  const inputs = prepareBindingProofInputs(secret);
+  return await generateBaseCommitment(
+    inputs.bindingSecretField,
+    inputs.userIdHashField
+  );
 }

@@ -42,12 +42,9 @@ import {
 } from "@/lib/privacy/secrets/vault";
 import { trpc } from "@/lib/trpc/client";
 
-import {
-  deriveBindingSecret,
-  prepareBindingProofInputs,
-} from "./binding-secret";
+import { deriveBindingSecret } from "./binding-secret";
 import { AuthMode } from "./proof-types";
-import { generateBaseCommitment } from "./prove";
+import { deriveVaultBindingCommitment } from "./prove";
 
 interface PasskeyCredentialSalt {
   credentialId: string;
@@ -246,22 +243,6 @@ export async function getBindingContext(
           : "Failed to prepare binding context",
     };
   }
-}
-
-export async function deriveVaultBindingCommitment(
-  vaultKey: VaultKey
-): Promise<string> {
-  const secret = await deriveBindingSecret({
-    authMode: AuthMode.VAULT,
-    vaultKey: vaultKey.key,
-    userId: vaultKey.userId,
-    documentHash: "0x00",
-  });
-  const inputs = prepareBindingProofInputs(secret);
-  return await generateBaseCommitment(
-    inputs.bindingSecretField,
-    inputs.userIdHashField
-  );
 }
 
 /**

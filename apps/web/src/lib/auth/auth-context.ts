@@ -14,7 +14,7 @@ import { and, desc, eq, notExists } from "drizzle-orm";
 
 import { loginMethodToAmr } from "@/lib/assurance/oidc-claims";
 import { deriveAuthStrength, isValidLoginMethod } from "@/lib/assurance/tier";
-import { db } from "@/lib/db/connection";
+import { type DbExecutor, db } from "@/lib/db/connection";
 import { agentSessions } from "@/lib/db/schema/agent";
 import { authenticationContexts, sessions } from "@/lib/db/schema/auth";
 import { cibaApprovals, cibaRequests } from "@/lib/db/schema/ciba";
@@ -258,13 +258,14 @@ export function replaceSessionAuthenticationContext(
 }
 
 async function getAuthenticationStateById(
-  authContextId: string | null | undefined
+  authContextId: string | null | undefined,
+  executor: DbExecutor = db
 ): Promise<AuthenticationState | null> {
   if (!authContextId) {
     return null;
   }
 
-  const row = await db
+  const row = await executor
     .select()
     .from(authenticationContexts)
     .where(eq(authenticationContexts.id, authContextId))
@@ -279,20 +280,21 @@ async function getAuthenticationStateById(
 }
 
 export async function getAuthenticationStateBySessionId(
-  sessionId: string | null | undefined
+  sessionId: string | null | undefined,
+  executor: DbExecutor = db
 ): Promise<AuthenticationState | null> {
   if (!sessionId) {
     return null;
   }
 
-  const session = await db
+  const session = await executor
     .select({ authContextId: sessions.authContextId })
     .from(sessions)
     .where(eq(sessions.id, sessionId))
     .limit(1)
     .get();
 
-  return getAuthenticationStateById(session?.authContextId ?? null);
+  return getAuthenticationStateById(session?.authContextId ?? null, executor);
 }
 
 async function getAuthenticationStateByCibaAuthReqId(

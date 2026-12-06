@@ -168,9 +168,7 @@ export function PasskeyManagementSection({
     });
     checkPrfSupport()
       .then((result) => setPrfSupported(result.supported))
-      .catch(() => {
-        // PRF is optional; absence handled gracefully
-      });
+      .catch(() => setPrfSupported(false));
   }, [loadPasskeys]);
 
   /**
@@ -564,7 +562,7 @@ export function PasskeyManagementSection({
         {/* Add passkey button */}
         <Button
           className="w-full"
-          disabled={isAdding || prfSupported === false}
+          disabled={isAdding || prfSupported !== true}
           onClick={asyncHandler(handleAddPasskey)}
           variant="outline"
         >

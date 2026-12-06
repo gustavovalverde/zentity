@@ -39,7 +39,8 @@ async function markEmailVerified(email: string) {
 async function storeVaultSecret(
   api: APIRequestContext,
   params: Parameters<typeof createE2EVaultSecret>[0] & {
-    metadata?: Record<string, unknown>;
+    publicKeyFingerprint?: string;
+    vaultRootId?: string;
   }
 ): Promise<Uint8Array> {
   const { dek, envelope, wrapper } = await createE2EVaultSecret(params);
@@ -61,6 +62,8 @@ async function storeVaultSecret(
       data: {
         secretId: params.secretId,
         secretType: params.secretType,
+        publicKeyFingerprint: params.publicKeyFingerprint,
+        vaultRootId: params.vaultRootId,
         blobRef: createHash("sha256").update(params.secretId).digest("hex"),
         blobHash: createHash("sha256")
           .update(envelope.encryptedBlob)
@@ -71,7 +74,6 @@ async function storeVaultSecret(
         kekSource: wrapper.kekSource,
         metadata: {
           envelopeFormat: envelope.envelopeFormat,
-          ...params.metadata,
         },
       },
     }),
@@ -124,14 +126,17 @@ export async function createPasswordVaultUser(
     throw new Error("Seeded user has no session.");
   }
 
+  const vaultRootId = randomUUID();
+  const publicKey = new Uint8Array(32);
   const vaultKey = await storeVaultSecret(api, {
-    secretId: randomUUID(),
+    secretId: vaultRootId,
+    publicKeyFingerprint: createHash("sha256").update(publicKey).digest("hex"),
     secretType: "fhe_keys",
     userId,
     envelopeFormat: "msgpack",
     plaintext: encode({
       clientKey: new Uint8Array(32),
-      publicKey: new Uint8Array(32),
+      publicKey,
       serverKey: new Uint8Array(32),
       createdAt: new Date().toISOString(),
     }),
@@ -141,6 +146,7 @@ export async function createPasswordVaultUser(
   await storeVaultSecret(api, {
     secretId: randomUUID(),
     secretType: "profile",
+    vaultRootId,
     userId,
     envelopeFormat: "json",
     plaintext: new TextEncoder().encode(

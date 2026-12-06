@@ -200,6 +200,8 @@ export const encryptedSecrets = sqliteTable(
     blobRef: text("blob_ref").notNull(),
     blobHash: text("blob_hash").notNull(),
     blobSize: integer("blob_size").notNull(),
+    fheRegistrationId: text("fhe_registration_id").unique(),
+    fhePublicKeyFingerprint: text("fhe_public_key_fingerprint"),
     registeredFheKeyId: text("registered_fhe_key_id"),
     metadata: text("metadata", { mode: "json" }).$type<
       Record<string, unknown>
@@ -220,6 +222,11 @@ export const encryptedSecrets = sqliteTable(
     ),
   ]
 );
+
+export const fheKeyRetirements = sqliteTable("fhe_key_retirements", {
+  keyId: text("key_id").primaryKey(),
+  createdAt: text("created_at").notNull().default(isoTimestampNow),
+});
 
 export const pendingSecretUploads = sqliteTable(
   "pending_secret_uploads",

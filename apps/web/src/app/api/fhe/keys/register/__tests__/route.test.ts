@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import { decode, encode } from "@msgpack/msgpack";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -7,6 +9,7 @@ vi.mock("@/lib/auth/resource-auth", () => ({
 
 const fheMocks = vi.hoisted(() => ({
   registerFheKey: vi.fn(),
+  retireFheKey: vi.fn(),
 }));
 
 vi.mock("@/lib/privacy/fhe/backend", () => fheMocks);
@@ -117,6 +120,58 @@ describe("fhe keys/register route", () => {
     expect(fheMocks.registerFheKey).not.toHaveBeenCalled();
   });
 
+  it("rejects public key bytes that differ from the fingerprint declared by the vault", async () => {
+    authenticate();
+    dbMocks.getVaultEnrollment.mockResolvedValue({
+      secretId: "root-1",
+      hasUnlockingWrapper: true,
+      keyId: null,
+      registrationId: "registration-1",
+      publicKeyFingerprint: "a".repeat(64),
+    });
+    fheMocks.registerFheKey.mockResolvedValue({ keyId: "service-key" });
+    dbMocks.recordVaultFheRegistration.mockResolvedValue("service-key");
+    const response = await POST(
+      makeRequest({
+        secretId: "root-1",
+        serverKey: new Uint8Array([9]),
+        publicKey: new Uint8Array([8]),
+      })
+    );
+
+    expect(response.status).toBe(409);
+    expect(fheMocks.registerFheKey).not.toHaveBeenCalled();
+  });
+
+  it("uses the same service registration ID for concurrent attempts on one root", async () => {
+    authenticate();
+    const publicKey = new Uint8Array([8]);
+    const registrationId = "9ac5b9c9-a73c-4501-ba1a-6994e83a2039";
+    dbMocks.getVaultEnrollment.mockResolvedValue({
+      secretId: "root-1",
+      hasUnlockingWrapper: true,
+      keyId: null,
+      registrationId,
+      publicKeyFingerprint: createHash("sha256")
+        .update(publicKey)
+        .digest("hex"),
+    });
+    fheMocks.registerFheKey.mockResolvedValue({ keyId: registrationId });
+    dbMocks.recordVaultFheRegistration.mockResolvedValue(registrationId);
+    const request = () =>
+      makeRequest({
+        secretId: "root-1",
+        serverKey: new Uint8Array([9]),
+        publicKey,
+      });
+    const results = await Promise.all([POST(request()), POST(request())]);
+
+    expect(results.map(({ status }) => status)).toEqual([200, 200]);
+    expect(
+      fheMocks.registerFheKey.mock.calls.map(([args]) => args.keyId)
+    ).toEqual([registrationId, registrationId]);
+  });
+
   it("reuses existing key id for authenticated users", async () => {
     vi.mocked(requireBrowserSession).mockResolvedValue({
       ok: true,
@@ -126,6 +181,10 @@ describe("fhe keys/register route", () => {
       secretId: "root-1",
       hasUnlockingWrapper: true,
       keyId: "existing-key",
+      registrationId: "existing-key",
+      publicKeyFingerprint: createHash("sha256")
+        .update(new Uint8Array([2]))
+        .digest("hex"),
     });
 
     const response = await POST(
@@ -187,6 +246,10 @@ describe("fhe keys/register route", () => {
       secretId: "root-1",
       hasUnlockingWrapper: true,
       keyId: null,
+      registrationId: "new-key",
+      publicKeyFingerprint: createHash("sha256")
+        .update(new Uint8Array([8]))
+        .digest("hex"),
       metadata: { keyId: "legacy-key" },
     });
     dbMocks.recordVaultFheRegistration.mockResolvedValue("new-key");

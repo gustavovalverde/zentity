@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import { decode } from "@msgpack/msgpack";
 import { z } from "zod";
 
@@ -54,7 +56,7 @@ export async function POST(req: Request) {
 
   const existingSecret = await getVaultEnrollment(userId);
   if (
-    !existingSecret?.hasUnlockingWrapper ||
+    !(existingSecret?.hasUnlockingWrapper && existingSecret.registrationId) ||
     existingSecret.secretId !== payload.secretId
   ) {
     return jsonError(
@@ -62,17 +64,30 @@ export async function POST(req: Request) {
       409
     );
   }
+  // The vault conceals the private key from the server. This binds registration
+  // to the public key the vault declared at creation.
+  const fingerprint = createHash("sha256")
+    .update(payload.publicKey)
+    .digest("hex");
+  if (fingerprint !== existingSecret.publicKeyFingerprint) {
+    return jsonError("Public key does not match the saved vault.", 409);
+  }
   if (existingSecret.keyId) {
     return msgpackResponse({ keyId: existingSecret.keyId });
   }
 
   try {
     const { keyId } = await registerFheKey({
+      keyId: existingSecret.registrationId,
       serverKey: payload.serverKey,
       publicKey: payload.publicKey,
       requestId: req.headers.get("x-request-id") ?? undefined,
       flowId: req.headers.get("x-zentity-flow-id") ?? undefined,
     });
+
+    if (keyId !== existingSecret.registrationId) {
+      throw new Error("FHE service returned a different registration ID.");
+    }
 
     const recordedKeyId = await recordVaultFheRegistration({
       userId,

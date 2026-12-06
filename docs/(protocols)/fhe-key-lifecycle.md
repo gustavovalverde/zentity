@@ -155,7 +155,7 @@ All three credential types use the same unified enrollment path during the defer
 
 ### Atomicity Requirement
 
-Before the verification flow continues, all of the following must hold: a stable key identifier exists (FHE service registration complete), the encrypted FHE key secret exists server-side, at least one valid wrapper exists for the FHE key secret, and the identity bundle references the correct key identifier. The registration endpoint records the key ID returned by the FHE service on the current vault root. Enrollment reads that record and disregards key IDs in client-editable metadata. If any step fails, the user retries preflight, and verification does not start.
+Before the verification flow continues, all of the following must hold: a stable key identifier exists (FHE service registration complete), the encrypted FHE key secret exists server-side, at least one valid wrapper exists for the FHE key secret, and the identity bundle references the correct key identifier. The first recovery-key vault write requires a fresh session and commits the vault root, recovery wrapper, and identity binding together. The server records the declared public key fingerprint at creation. The registration endpoint checks the submitted public key against that fingerprint and uses the ID assigned to the root. The FHE service uses the same ID on retries, and deleting the vault queues retirement of its service keys. If any step fails, the user retries preflight, and verification does not start.
 
 ## OAuth Flows
 
@@ -177,7 +177,7 @@ Every FHE ciphertext stored in encrypted attributes includes an HMAC-SHA256 tag 
 
 ### FHE Public Key Fingerprint
 
-The browser computes a SHA-256 fingerprint during key generation and saves it with the encrypted key bundle. On load, the browser checks the fingerprint before using the public key. See [Tamper Model](<../(architecture)/tamper-model.md#fhe-public-key-fingerprint>) for the threat model.
+The browser computes a SHA-256 fingerprint during key generation. The server records it on the vault root. The browser checks the fingerprint before using the decrypted public key. See [Tamper Model](<../(architecture)/tamper-model.md#fhe-public-key-fingerprint>) for the threat model.
 
 ### Server-Side FHE Input Validation
 

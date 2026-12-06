@@ -168,6 +168,7 @@ function opaqueMaterial() {
 async function createVault(credential: EnrollmentCredential) {
   await storeSecretWithCredential({
     secretType: "fhe_keys",
+    publicKeyFingerprint: "a".repeat(64),
     plaintext: new Uint8Array(crypto.randomBytes(64)),
     credential,
     envelopeFormat: "msgpack",
@@ -199,6 +200,7 @@ describe("vault recovery", () => {
     const lostPasskey = passkeyMaterial();
     await storeSecretWithCredential({
       secretType: "fhe_keys",
+      publicKeyFingerprint: "a".repeat(64),
       plaintext: new Uint8Array(crypto.randomBytes(64)),
       credential: {
         type: "passkey",
@@ -425,6 +427,7 @@ describe("vault recovery", () => {
     };
     const root = {
       secretType: "fhe_keys" as const,
+      publicKeyFingerprint: "a".repeat(64),
       plaintext: new Uint8Array(64),
       credential,
       envelopeFormat: "msgpack" as const,

@@ -26,7 +26,8 @@ All POST endpoints accept **MessagePack** payloads (`application/msgpack`), opti
 
 - `GET /health` - service health
 - `GET /build-info` - build metadata
-- `POST /keys/register` - register public + server keys
+- `POST /keys/register` registers public and server keys under the supplied UUID `keyId`. Retries with that ID return the first registration.
+- `POST /keys/retire` removes both keys for a `keyId` and prevents later registration under that ID.
 - `POST /encrypt-batch` - encrypt any non-empty subset of `dobDays`, `countryCode`, `complianceLevel`, and `livenessScore`
 - `POST /verify-age-from-dob` - check an encrypted `dobDays` against a minimum age
 - `POST /verify-liveness-threshold` - check an encrypted liveness score against a threshold

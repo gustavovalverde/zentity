@@ -8,9 +8,9 @@ import { SECRET_TYPES } from "@/lib/privacy/secrets/catalog";
 import {
   type EnrollmentCredential,
   loadSecret,
-  loadSecretWithCredential,
+  loadSecretWithVaultKey,
   storeSecretWithCredential,
-  type VaultCredentialMaterial,
+  type VaultKey,
 } from "@/lib/privacy/secrets/vault";
 
 import { computePublicKeyFingerprint } from "./keygen-client";
@@ -69,7 +69,7 @@ export async function storeFheKeysWithCredential(params: {
     plaintext: secretPayload,
     credential: params.credential,
     envelopeFormat: FHE_ENVELOPE_FORMAT,
-    metadata: { publicKeyFingerprint: params.publicKeyFingerprint },
+    publicKeyFingerprint: params.publicKeyFingerprint,
   });
 
   cacheKeys(result.secretId, params.keys);
@@ -97,13 +97,11 @@ export async function registerFheKeys(
   return keyId;
 }
 
-export async function getStoredFheKeys(confirmed?: {
-  credential: VaultCredentialMaterial;
-  userId: string;
-  secretId: string;
-}): Promise<StoredFheKeys | null> {
+export async function getStoredFheKeys(
+  vaultKey?: VaultKey
+): Promise<StoredFheKeys | null> {
   const cachedKeys =
-    !confirmed || confirmed.secretId === cached?.secretId
+    !vaultKey || vaultKey.secretId === cached?.secretId
       ? getCachedKeys()
       : null;
   if (cachedKeys) {
@@ -115,8 +113,8 @@ export async function getStoredFheKeys(confirmed?: {
     expectedEnvelopeFormat: FHE_ENVELOPE_FORMAT,
     secretLabel: "encryption keys",
   };
-  const result = confirmed
-    ? await loadSecretWithCredential({ ...options, ...confirmed })
+  const result = vaultKey
+    ? await loadSecretWithVaultKey(vaultKey, options)
     : await loadSecret(options);
 
   if (!result) {
@@ -125,7 +123,7 @@ export async function getStoredFheKeys(confirmed?: {
 
   const keys = decode(result.plaintext) as StoredFheKeys;
   const fingerprint = await computePublicKeyFingerprint(keys.publicKey);
-  if (fingerprint !== result.metadata?.publicKeyFingerprint) {
+  if (fingerprint !== result.publicKeyFingerprint) {
     throw new Error("FHE public key fingerprint mismatch.");
   }
 

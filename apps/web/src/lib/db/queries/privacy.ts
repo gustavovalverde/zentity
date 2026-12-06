@@ -39,6 +39,7 @@ import {
   credentialBindingCommitments,
   encryptedAttributes,
   encryptedSecrets,
+  fheKeyRetirements,
   pendingSecretUploads,
   proofArtifacts,
   proofSessions,
@@ -283,6 +284,21 @@ export function deleteVaultSecrets(
       .where(inArray(pendingSecretUploads.userId, userIds))
       .returning({ id: pendingSecretUploads.secretId });
     const filter = inArray(encryptedSecrets.userId, userIds);
+    await tx
+      .insert(fheKeyRetirements)
+      .select(
+        tx
+          .select({
+            keyId: sql<string>`${encryptedSecrets.fheRegistrationId}`.as(
+              "key_id"
+            ),
+            createdAt: sql<string>`${isoTimestampNow}`.as("created_at"),
+          })
+          .from(encryptedSecrets)
+          .where(and(filter, isNotNull(encryptedSecrets.fheRegistrationId)))
+      )
+      .onConflictDoNothing()
+      .run();
     const secretIds = await retireStoredSecretBlobs(tx, filter);
     await tx.delete(encryptedSecrets).where(filter).run();
     return {
@@ -588,26 +604,20 @@ export async function recordVaultFheRegistration(data: {
   secretId: string;
   keyId: string;
 }): Promise<string | null> {
-  const root = and(
-    eq(encryptedSecrets.userId, data.userId),
-    eq(encryptedSecrets.id, data.secretId),
-    eq(encryptedSecrets.secretType, VAULT_ROOT_SECRET_TYPE)
-  );
   const registered = await db
     .update(encryptedSecrets)
     .set({ registeredFheKeyId: data.keyId })
-    .where(and(root, isNull(encryptedSecrets.registeredFheKeyId)))
+    .where(
+      and(
+        eq(encryptedSecrets.userId, data.userId),
+        eq(encryptedSecrets.id, data.secretId),
+        eq(encryptedSecrets.secretType, VAULT_ROOT_SECRET_TYPE),
+        eq(encryptedSecrets.fheRegistrationId, data.keyId)
+      )
+    )
     .returning({ keyId: encryptedSecrets.registeredFheKeyId })
     .get();
-  if (registered) {
-    return registered.keyId;
-  }
-  const current = await db
-    .select({ keyId: encryptedSecrets.registeredFheKeyId })
-    .from(encryptedSecrets)
-    .where(root)
-    .get();
-  return current?.keyId ?? null;
+  return registered?.keyId ?? null;
 }
 
 export async function getVaultEnrollment(
@@ -618,6 +628,8 @@ export async function getVaultEnrollment(
     .select({
       secretId: encryptedSecrets.id,
       keyId: encryptedSecrets.registeredFheKeyId,
+      registrationId: encryptedSecrets.fheRegistrationId,
+      publicKeyFingerprint: encryptedSecrets.fhePublicKeyFingerprint,
       wrapperId: secretWrappers.id,
       commitment: credentialBindingCommitments.commitment,
     })
@@ -669,6 +681,8 @@ export async function getVaultEnrollment(
   return {
     secretId: root.secretId,
     keyId: root.keyId,
+    registrationId: root.registrationId,
+    publicKeyFingerprint: root.publicKeyFingerprint,
     hasUnlockingWrapper: rows.some((row) => row.wrapperId !== null),
     commitments: rows.flatMap((row) =>
       row.commitment ? [row.commitment] : []

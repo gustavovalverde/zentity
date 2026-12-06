@@ -179,7 +179,7 @@ The tag is verified with timing-safe comparison on every read. A tampered or sub
 
 **Threat:** A malicious server replaces the stored FHE public key with one it controls, so all subsequent FHE computations use the attacker's key.
 
-**Control:** A SHA-256 fingerprint of the public key is computed client-side at keygen time and stored in the secret's metadata. On every load, the fingerprint is recomputed and compared against the stored value. A mismatch throws before the key can be used. The public key itself lives inside the AES-GCM encrypted blob (tamper-proof via AAD), so the fingerprint is a second-layer check that catches metadata-level substitution.
+**Control:** The browser computes a SHA-256 fingerprint of the public key during key generation. The server records it on the vault root at creation. Key registration checks the submitted public key against that record, and the browser checks it again when it decrypts the saved key bundle.
 
 ### Secret Blob Client Hash
 

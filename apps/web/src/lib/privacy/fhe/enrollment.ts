@@ -24,6 +24,10 @@ import { generateFheKeyMaterialForStorage } from "./keygen-client";
 
 export class VaultEnrollmentConflictError extends Error {}
 
+type AdvanceEnrollmentStage = (
+  stage: "generating" | "encrypting" | "registering"
+) => void;
+
 async function completeFheEnrollment(secretId: string, fheKeyId: string) {
   await trpc.identity.setFheStatus.mutate({
     secretId,
@@ -41,13 +45,43 @@ export async function completeSavedFheEnrollment(): Promise<boolean> {
   return true;
 }
 
+async function finishFheEnrollment(
+  vaultKey: VaultKey,
+  registeredKeyId: string | null | undefined,
+  onStage: AdvanceEnrollmentStage
+) {
+  onStage("registering");
+  let keyId = registeredKeyId;
+  if (!keyId) {
+    const keys = await getStoredFheKeys(vaultKey);
+    if (!keys) {
+      throw new Error("Couldn't find your saved encryption keys.");
+    }
+    keyId = await registerFheKeys(vaultKey.secretId, keys);
+  }
+  await completeFheEnrollment(vaultKey.secretId, keyId);
+}
+
+export async function resumeFheEnrollment(
+  vaultKey: VaultKey,
+  onStage: AdvanceEnrollmentStage
+): Promise<void> {
+  const saved = await trpc.credentialBindings.enrollmentStatus.query();
+  if (saved?.secretId !== vaultKey.secretId || !saved.hasBinding) {
+    throw new VaultEnrollmentConflictError(
+      "Your vault changed. Continue with the credential that opens it."
+    );
+  }
+  await finishFheEnrollment(vaultKey, saved.keyId, onStage);
+}
+
 /**
  * Resume a saved vault with the same credential, or create one before binding
  * and registering its FHE keys.
  */
 export async function enrollFheKeys(params: {
   credential: EnrollmentCredential;
-  onStage: (stage: "generating" | "encrypting" | "registering") => void;
+  onStage: AdvanceEnrollmentStage;
 }): Promise<VaultKey> {
   const { credential, onStage } = params;
   const userId = credential.context.userId;
@@ -87,23 +121,11 @@ export async function enrollFheKeys(params: {
     throw new Error("Your encryption keys were not saved. Please try again.");
   }
   const current = existing?.secretId === vaultKey.secretId ? existing : null;
-  if (!current?.hasBinding) {
+  const boundDuringCreation = !existing && credential.type === "recovery_key";
+  if (!(current?.hasBinding || boundDuringCreation)) {
     await registerVaultBinding(vaultKey, vaultMaterial);
   }
 
-  onStage("registering");
-  let keyId = current?.keyId;
-  if (!keyId) {
-    const keys = await getStoredFheKeys({
-      credential: vaultMaterial,
-      userId,
-      secretId: vaultKey.secretId,
-    });
-    if (!keys) {
-      throw new Error("Couldn't find your saved encryption keys.");
-    }
-    keyId = await registerFheKeys(vaultKey.secretId, keys);
-  }
-  await completeFheEnrollment(vaultKey.secretId, keyId);
+  await finishFheEnrollment(vaultKey, current?.keyId, onStage);
   return vaultKey;
 }

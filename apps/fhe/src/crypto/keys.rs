@@ -4,7 +4,7 @@
 //! client-owned keypairs. Client keys never leave the browser.
 
 use once_cell::sync::OnceCell;
-use redb::{Database, ReadableDatabase, TableDefinition, TableHandle};
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, TableHandle};
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -13,7 +13,7 @@ use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
 use tfhe::named::Named;
 use tfhe::{set_server_key, CompressedPublicKey, CompressedServerKey, ServerKey, Unversionize};
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::error::FheError;
@@ -26,6 +26,14 @@ const KEYSTORE_FILE_NAME: &str = "keystore.redb";
 
 const PUBLIC_KEYS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("public_keys");
 const SERVER_KEYS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("server_keys");
+// Delayed retries must not recreate keys after their vault was deleted.
+const RETIRED_KEYS_TABLE: TableDefinition<&str, ()> = TableDefinition::new("retired_keys");
+
+enum KeyWrite {
+    Stored,
+    AlreadyStored,
+    Retired,
+}
 
 /// Global FHE server key storage with thread-safe access.
 ///
@@ -39,10 +47,11 @@ pub struct KeyStore {
     pub(crate) server_keys_compressed: RwLock<HashMap<String, CompressedServerKey>>,
     pub(crate) public_keys: RwLock<HashMap<String, CompressedPublicKey>>,
     pub(crate) db: Database,
+    // Keep cache population ordered with key retirement.
+    lifecycle: RwLock<()>,
 }
 
-/// Caches only ever gain entries, so a panic while one is locked cannot leave
-/// it inconsistent; keep serving from the inner state instead of failing.
+/// Use the inner state of a poisoned cache lock. Disk remains authoritative.
 fn read_cache<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
     lock.read().unwrap_or_else(|error| {
         warn!("Key cache lock poisoned; continuing with inner state");
@@ -109,6 +118,7 @@ impl KeyStore {
         let write_txn = db.begin_write()?;
         write_txn.open_table(PUBLIC_KEYS_TABLE)?;
         write_txn.open_table(SERVER_KEYS_TABLE)?;
+        write_txn.open_table(RETIRED_KEYS_TABLE)?;
         write_txn.commit()?;
         Ok(())
     }
@@ -119,6 +129,7 @@ impl KeyStore {
             server_keys_compressed: RwLock::default(),
             public_keys: RwLock::default(),
             db,
+            lifecycle: RwLock::default(),
         }
     }
 
@@ -149,8 +160,7 @@ impl KeyStore {
         key_id: &str,
         public_key: &CompressedPublicKey,
         server_key: &CompressedServerKey,
-    ) -> Result<u128, FheError> {
-        let start = Instant::now();
+    ) -> Result<KeyWrite, FheError> {
         let public_bytes = tracing::info_span!("fhe.serialize_public_key", key_id = %key_id)
             .in_scope(|| super::encode_tfhe_binary(public_key))?;
         let server_bytes = tracing::info_span!("fhe.serialize_server_key", key_id = %key_id)
@@ -159,9 +169,7 @@ impl KeyStore {
         self.write_key_rows(key_id, &public_bytes, &server_bytes)
             .map_err(|error| {
                 FheError::Internal(format!("Failed to persist FHE keys for {key_id}: {error}"))
-            })?;
-
-        Ok(start.elapsed().as_millis())
+            })
     }
 
     fn write_key_rows(
@@ -169,8 +177,22 @@ impl KeyStore {
         key_id: &str,
         public_bytes: &[u8],
         server_bytes: &[u8],
-    ) -> Result<(), redb::Error> {
+    ) -> Result<KeyWrite, redb::Error> {
         let write_txn = self.db.begin_write()?;
+        if write_txn
+            .open_table(RETIRED_KEYS_TABLE)?
+            .get(key_id)?
+            .is_some()
+        {
+            return Ok(KeyWrite::Retired);
+        }
+        if write_txn
+            .open_table(PUBLIC_KEYS_TABLE)?
+            .get(key_id)?
+            .is_some()
+        {
+            return Ok(KeyWrite::AlreadyStored);
+        }
         write_txn
             .open_table(PUBLIC_KEYS_TABLE)?
             .insert(key_id, public_bytes)?;
@@ -179,6 +201,17 @@ impl KeyStore {
             .insert(key_id, server_bytes)?;
         tracing::info_span!("fhe.persist_key.commit", key_id = %key_id)
             .in_scope(|| write_txn.commit())?;
+        Ok(KeyWrite::Stored)
+    }
+
+    fn retire_key_rows(&self, key_id: &str) -> Result<(), redb::Error> {
+        let write_txn = self.db.begin_write()?;
+        write_txn.open_table(PUBLIC_KEYS_TABLE)?.remove(key_id)?;
+        write_txn.open_table(SERVER_KEYS_TABLE)?.remove(key_id)?;
+        write_txn
+            .open_table(RETIRED_KEYS_TABLE)?
+            .insert(key_id, ())?;
+        write_txn.commit()?;
         Ok(())
     }
 
@@ -217,17 +250,19 @@ impl KeyStore {
     /// in the HTTP handler already rejects malformed bytes with 400.
     pub fn register_key(
         &self,
+        key_id: Uuid,
         public_key: CompressedPublicKey,
         server_key: CompressedServerKey,
     ) -> Result<String, FheError> {
-        let key_id = Uuid::new_v4().to_string();
-
-        let persist_ms = self
-            .persist_key(&key_id, &public_key, &server_key)
-            .map_err(|error| {
-                error!(key_id = %key_id, error = %error, "Failed to persist FHE keys");
-                error
-            })?;
+        let key_id = key_id.to_string();
+        let _lifecycle = write_cache(&self.lifecycle);
+        let start = Instant::now();
+        match self.persist_key(&key_id, &public_key, &server_key)? {
+            KeyWrite::AlreadyStored => return Ok(key_id),
+            KeyWrite::Retired => return Err(FheError::KeyNotFound(key_id)),
+            KeyWrite::Stored => {}
+        }
+        let persist_ms = start.elapsed().as_millis();
 
         let cache_start = Instant::now();
         write_cache(&self.public_keys).insert(key_id.clone(), public_key);
@@ -243,8 +278,21 @@ impl KeyStore {
         Ok(key_id)
     }
 
+    pub fn retire_key(&self, key_id: Uuid) -> Result<(), FheError> {
+        let key_id = key_id.to_string();
+        let _lifecycle = write_cache(&self.lifecycle);
+        self.retire_key_rows(&key_id).map_err(|error| {
+            FheError::Internal(format!("Failed to retire FHE key {key_id}: {error}"))
+        })?;
+        write_cache(&self.public_keys).remove(&key_id);
+        write_cache(&self.server_keys_compressed).remove(&key_id);
+        write_cache(&self.server_keys).remove(&key_id);
+        Ok(())
+    }
+
     /// Get a server key by ID (decompressed).
     pub fn get_server_key(&self, key_id: &str) -> Option<ServerKey> {
+        let _lifecycle = read_cache(&self.lifecycle);
         if let Some(key) = read_cache(&self.server_keys).get(key_id).cloned() {
             return Some(key);
         }
@@ -272,6 +320,7 @@ impl KeyStore {
 
     /// Get a public key by ID
     pub fn get_public_key(&self, key_id: &str) -> Option<CompressedPublicKey> {
+        let _lifecycle = read_cache(&self.lifecycle);
         if let Some(key) = read_cache(&self.public_keys).get(key_id).cloned() {
             return Some(key);
         }
@@ -323,6 +372,59 @@ mod tests {
     use tfhe::{ClientKey, ConfigBuilder};
 
     #[test]
+    fn retries_reuse_the_same_key_record() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = KeyStore::new_for_tests(dir.path().to_path_buf());
+        let client_key = ClientKey::generate(ConfigBuilder::default().build());
+        let public_key = CompressedPublicKey::new(&client_key);
+        let server_key = CompressedServerKey::new(&client_key);
+
+        let key_id = Uuid::new_v4();
+        let first = store
+            .register_key(key_id, public_key.clone(), server_key.clone())
+            .expect("register key");
+        let retry = store
+            .register_key(key_id, public_key, server_key)
+            .expect("retry");
+
+        assert_eq!(first, key_id.to_string());
+        assert_eq!(first, retry);
+        assert!(store.get_public_key(&first).is_some());
+    }
+
+    #[test]
+    fn retired_registrations_cannot_be_recreated_after_reopening_the_store() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let client_key = ClientKey::generate(ConfigBuilder::default().build());
+        let public_key = CompressedPublicKey::new(&client_key);
+        let server_key = CompressedServerKey::new(&client_key);
+        let registered_id = Uuid::new_v4();
+        let delayed_id = Uuid::new_v4();
+        {
+            let store = KeyStore::new_for_tests(dir.path().to_path_buf());
+            store
+                .register_key(registered_id, public_key.clone(), server_key.clone())
+                .expect("register");
+            assert!(store.get_server_key(&registered_id.to_string()).is_some());
+            for id in [registered_id, delayed_id] {
+                store.retire_key(id).expect("retire");
+                assert!(store.get_public_key(&id.to_string()).is_none());
+                assert!(store.get_server_key(&id.to_string()).is_none());
+            }
+        }
+
+        let store = KeyStore::new_for_tests(dir.path().to_path_buf());
+        for id in [registered_id, delayed_id] {
+            store.retire_key(id).expect("retry retirement");
+            assert!(matches!(
+                store.register_key(id, public_key.clone(), server_key.clone()),
+                Err(FheError::KeyNotFound(_))
+            ));
+            assert!(store.get_public_key(&id.to_string()).is_none());
+        }
+    }
+
+    #[test]
     fn register_key_defers_server_key_decompression() {
         let dir = tempfile::tempdir().expect("temp dir");
         let store = KeyStore::new_for_tests(dir.path().to_path_buf());
@@ -330,6 +432,7 @@ mod tests {
 
         let key_id = store
             .register_key(
+                Uuid::new_v4(),
                 CompressedPublicKey::new(&client_key),
                 CompressedServerKey::new(&client_key),
             )
@@ -361,6 +464,7 @@ mod tests {
 
         let key_id = store
             .register_key(
+                Uuid::new_v4(),
                 CompressedPublicKey::new(&client_key),
                 CompressedServerKey::new(&client_key),
             )

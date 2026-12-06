@@ -268,6 +268,7 @@ async fn auth_error_response_format() {
 async fn all_protected_endpoints_require_auth() {
     let protected_endpoints = [
         ("/keys/register", "POST"),
+        ("/keys/retire", "POST"),
         ("/encrypt-batch", "POST"),
         ("/verify-age-from-dob", "POST"),
         ("/verify-liveness-threshold", "POST"),

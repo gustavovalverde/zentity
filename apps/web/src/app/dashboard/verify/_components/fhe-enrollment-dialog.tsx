@@ -2,7 +2,9 @@
 
 import type { EnrollmentCredential } from "@/lib/privacy/secrets/catalog";
 import type { VaultKey } from "@/lib/privacy/secrets/vault";
+import type { VaultAccess } from "@/lib/privacy/secrets/vault-access";
 
+import { TRPCClientError } from "@trpc/client";
 import { FileKey, Fingerprint, KeyRound, Loader2 } from "lucide-react";
 import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
@@ -31,7 +33,10 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
-import { VaultUnlockOptions } from "@/components/vault-unlock";
+import {
+  VaultUnlockOptions,
+  vaultUnlockMethods,
+} from "@/components/vault-unlock";
 import { asyncHandler, reportRejection } from "@/lib/async-handler";
 import { authClient } from "@/lib/auth/auth-client";
 import {
@@ -48,6 +53,7 @@ import { startBackgroundKeygen } from "@/lib/privacy/fhe/background-keygen";
 import {
   completeSavedFheEnrollment,
   enrollFheKeys,
+  resumeFheEnrollment,
   VaultEnrollmentConflictError,
 } from "@/lib/privacy/fhe/enrollment";
 import { prewarmTfheWorker } from "@/lib/privacy/fhe/keygen-client";
@@ -124,7 +130,7 @@ interface FheEnrollmentDialogProps {
   onComplete?: () => void;
   onOpenChange?: (open: boolean) => void;
   open?: boolean;
-  pendingRecoveryKey: boolean;
+  vaultAccess: VaultAccess | null;
 }
 
 export function FheEnrollmentDialog({
@@ -134,9 +140,10 @@ export function FheEnrollmentDialog({
   onComplete,
   hasPasskeys,
   hasPassword,
-  pendingRecoveryKey,
+  vaultAccess,
 }: Readonly<FheEnrollmentDialogProps>) {
   const router = useRouter();
+  const pendingRecoveryKey = Boolean(vaultAccess?.recoveryKey);
   const [stage, setStage] = useState<EnrollmentStage>("idle");
   const [error, setError] = useState<string | null>(null);
   const [password, setPassword] = useState("");
@@ -521,6 +528,21 @@ export function FheEnrollmentDialog({
         }
         await runEnrollment("recovery-key", recoveryKey);
       } catch (err) {
+        if (err instanceof TRPCClientError && err.data?.code === "FORBIDDEN") {
+          const confirmation =
+            await trpc.credentialBindings.recoveryKeyConfirmation
+              .query()
+              .catch(() => null);
+          if (confirmation?.confirmed === false) {
+            setNeedsWalletConfirmation(true);
+            throw new Error(
+              "Confirm with your wallet, then save your recovery key.",
+              {
+                cause: err,
+              }
+            );
+          }
+        }
         if (
           creatingRecoveryKey &&
           (err instanceof VaultCredentialMismatchError ||
@@ -628,18 +650,31 @@ export function FheEnrollmentDialog({
         save={saveRecoveryKey}
       />
     );
-  } else if (pendingRecoveryKey) {
+  } else if (vaultAccess?.recoveryKey) {
     recoveryBody = (
       <VaultUnlockOptions
         disabled={isRunning}
-        methods={{
-          passkeyCredentialIds: [],
-          password: false,
-          recoveryKey: true,
-        }}
-        onUnlocked={async (_vaultKey, unlock) => {
-          if (unlock.type === "recovery_key") {
-            await saveRecoveryKey(unlock.recoveryKey);
+        methods={vaultUnlockMethods(vaultAccess)}
+        onUnlocked={async (vaultKey, unlock) => {
+          try {
+            await resumeFheEnrollment(vaultKey, advanceStage);
+            if (unlock.type === "recovery_key") {
+              setCachedBindingMaterial({
+                mode: "recovery_key",
+                recoveryKey: unlock.recoveryKey.slice(),
+              });
+            } else if (unlock.type === "opaque") {
+              setCachedBindingMaterial({
+                mode: "opaque",
+                exportKey: unlock.exportKey,
+              });
+            }
+            setStage("done");
+            toast.success("Encryption keys secured.");
+            completeEnrollment();
+          } catch (err) {
+            setStage("idle");
+            throw new Error(formatEnrollmentError(err), { cause: err });
           }
         }}
       />

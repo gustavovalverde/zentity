@@ -365,6 +365,7 @@ function newRoot() {
   return {
     secretId,
     secretType: "fhe_keys" as const,
+    publicKeyFingerprint: "a".repeat(64),
     blobRef: computeSecretBlobRef(secretId),
     blobHash: BLOB_HASH,
     blobSize: 1,
