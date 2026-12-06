@@ -208,6 +208,7 @@ test.describe("MetaMask wallet (Hardhat)", () => {
     });
 
     let reported = false;
+    let showConfirmed = false;
     const reportedHash = `0x${"a".repeat(64)}`;
     const reportedExplorerUrl = `https://explorer.example/tx/${reportedHash}`;
     await page.route(ATTESTATION_NETWORKS_REQUEST, async (route) => {
@@ -218,6 +219,14 @@ test.describe("MetaMask wallet (Hardhat)", () => {
           ({ id }) => id === "hardhat"
         );
         if (network?.attestation) {
+          if (showConfirmed) {
+            network.openPermit = {
+              id: "new-open",
+              submissionHash: reportedHash,
+              submissionExplorerUrl: reportedExplorerUrl,
+            };
+            continue;
+          }
           network.attestation.status = reported ? "submitted" : "pending";
           network.attestation.submissionHash = reported ? reportedHash : null;
           network.attestation.submissionExplorerUrl = reported
@@ -243,6 +252,15 @@ test.describe("MetaMask wallet (Hardhat)", () => {
       await expect(
         page.getByRole("button", { name: "Retry Attestation" })
       ).toHaveCount(0);
+      showConfirmed = true;
+      await page.reload();
+      await expect(page.getByText(ATTESTED_ON_TEXT)).toBeVisible();
+      await expect(
+        page.getByText("New submission waiting for finality")
+      ).toBeVisible();
+      await expect(
+        page.getByRole("link", { name: "View reported transaction" })
+      ).toHaveAttribute("href", reportedExplorerUrl);
     } finally {
       await page.unroute(ATTESTATION_NETWORKS_REQUEST);
     }

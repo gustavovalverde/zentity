@@ -180,7 +180,9 @@ export const usedIntentJtis = sqliteTable(
   "used_intent_jtis",
   {
     jti: text("jti").primaryKey(),
-    userId: text("user_id").notNull(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
     expiresAt: integer("expires_at").notNull(),
   },
   (table) => [index("idx_used_intent_jtis_expires_at").on(table.expiresAt)]

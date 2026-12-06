@@ -109,20 +109,12 @@ interface AttestationCall {
 }
 
 export function decodeAttestationCall(
-  tx: { to: string | null; from: string; input: `0x${string}` },
-  registry: string,
-  wallet: string
+  input: `0x${string}`
 ): AttestationCall | null {
-  if (
-    tx.to?.toLowerCase() !== registry.toLowerCase() ||
-    tx.from.toLowerCase() !== wallet.toLowerCase()
-  ) {
-    return null;
-  }
   try {
     const decoded = decodeFunctionData({
       abi: identityRegistryAbi,
-      data: tx.input,
+      data: input,
     });
     if (decoded.functionName !== "attestWithPermit") {
       return null;
@@ -136,7 +128,7 @@ export function decodeAttestationCall(
       consentDeadline,
     ] = decoded.args;
     return {
-      calldataDigest: keccak256(tx.input),
+      calldataDigest: keccak256(input),
       commitment: permit.proofSetHash,
       deadline: Number(permit.deadline),
       permitSignatureHash: hashPermitSignature(permit),
@@ -217,22 +209,22 @@ export async function readAttestationReceipt(
     }
 
     if (receipt.status === "success") {
-      const [event, ...otherEvents] = parseEventLogs({
+      const eventsInReceipt = parseEventLogs({
         abi: identityRegistryAbi,
         eventName: "IdentityAttested",
         logs: receipt.logs.filter(
           (log) => log.address.toLowerCase() === address.toLowerCase()
         ),
       });
+      const event = eventsInReceipt.find(
+        (entry) =>
+          (expectedLog === undefined ||
+            entry.logIndex === expectedLog.logIndex) &&
+          (userAddress === undefined ||
+            entry.args.user.toLowerCase() === userAddress.toLowerCase())
+      );
       let attestationId: bigint | undefined;
-      if (
-        event &&
-        otherEvents.length === 0 &&
-        event.args.user.toLowerCase() === receipt.from.toLowerCase() &&
-        (userAddress === undefined ||
-          event.args.user.toLowerCase() === userAddress.toLowerCase()) &&
-        (expectedLog === undefined || event.logIndex === expectedLog.logIndex)
-      ) {
+      if (event && (expectedLog || eventsInReceipt.length === 1)) {
         const registry = {
           address,
           abi: identityRegistryAbi,

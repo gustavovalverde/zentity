@@ -11,7 +11,8 @@ export async function compareMirrorState(
   registry: Address,
   wallet: Address,
   blockHash: `0x${string}`,
-  desiredLevel: number | null
+  desiredLevel: number | null,
+  recordedGeneration?: string | null
 ): Promise<RegistrarCall | null> {
   const read = {
     address: registry,
@@ -21,12 +22,13 @@ export async function compareMirrorState(
     requireCanonical: true,
   };
   if (desiredLevel !== null && desiredLevel > 0) {
-    const attested = await client.readContract({
+    const generation = await client.readContract({
       ...read,
-      functionName: "isAttested",
+      functionName: "currentComplianceGeneration",
     });
     if (
-      attested &&
+      generation !== 0n &&
+      String(generation) === recordedGeneration &&
       (await client.readContract({ ...read, functionName: "currentLevel" })) ===
         desiredLevel
     ) {

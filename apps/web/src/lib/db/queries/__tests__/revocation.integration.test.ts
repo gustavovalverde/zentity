@@ -257,6 +257,7 @@ describe("identity revocation cascade", () => {
         id: attestationId,
         userId,
         status: "confirmed",
+        permitSignatureHash: "0xfingerprint",
         registryAddress: "0x0000000000000000000000000000000000000001",
         issuedCommitment: "0xcommitment",
         permitDeadline: 1_800_000_000,

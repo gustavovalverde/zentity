@@ -192,7 +192,7 @@ export async function recordChainAttestationConfirmed(
   if (!(bound.userId && bound.issuedVerificationId)) {
     return { status: "revocation_pending", eventCreated: false } as const;
   }
-  if (bound.calldataDigest !== args.calldataDigest) {
+  if (!args.calldataDigest || bound.calldataDigest !== args.calldataDigest) {
     await tx
       .update(blockchainAttestations)
       .set({ status: "calldata_mismatch" })

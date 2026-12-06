@@ -321,6 +321,7 @@ describe("assurance data layer", () => {
         networkId: "sepolia",
         chainId: 11_155_111,
         status: "confirmed",
+        permitSignatureHash: "0xfingerprint",
         registryAddress: "0x0000000000000000000000000000000000000001",
         issuedCommitment: "0xcommitment",
         issuedVerificationId: crypto.randomUUID(),

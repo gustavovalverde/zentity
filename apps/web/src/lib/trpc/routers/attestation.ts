@@ -167,6 +167,16 @@ export const attestationRouter = router({
     return {
       networks: networks.map((network, index) => {
         const attestation = attestationMap.get(network.id);
+        const open = submitted[index];
+        const openPermit = open
+          ? {
+              id: open.id,
+              submissionHash: open.submissionHash,
+              submissionExplorerUrl: open.submissionHash
+                ? getExplorerTxUrl(network.id, open.submissionHash)
+                : undefined,
+            }
+          : null;
         const submissionExplorerUrl = attestation?.submissionHash
           ? getExplorerTxUrl(network.id, attestation.submissionHash)
           : undefined;
@@ -182,7 +192,8 @@ export const attestationRouter = router({
           features: network.features,
           explorer: network.explorer,
           identityRegistry: network.contracts.identityRegistry || null,
-          hasSubmittedAttestations: Boolean(submitted[index]),
+          hasSubmittedAttestations: Boolean(openPermit),
+          openPermit,
           complianceRules: network.contracts.complianceRules || null,
           attestation: attestation
             ? {

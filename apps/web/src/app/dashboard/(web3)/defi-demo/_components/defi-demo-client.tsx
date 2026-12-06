@@ -344,7 +344,7 @@ export function DefiDemoClient({
             <div className="grid gap-6 md:grid-cols-2">
               <div ref={mintFormRef}>
                 <MintForm
-                  explorerUrl={selectedNetworkData.explorerUrl}
+                  key={selectedNetworkData.id}
                   networkId={resolvedNetworkId}
                   walletAddress={address}
                 />

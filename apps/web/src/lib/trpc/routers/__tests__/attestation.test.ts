@@ -379,6 +379,35 @@ describe("attestation router", () => {
     expect(result.networks[0]?.id).toBe("confidential_sepolia");
   });
 
+  it("returns a newer open permit report alongside a confirmed issuance", async () => {
+    const id = "confidential_sepolia";
+    mockGetEnabledNetworks.mockReturnValue([
+      {
+        id,
+        chainId: 11_155_111,
+        contracts: { identityRegistry: IDENTITY_REGISTRY },
+      },
+    ]);
+    mockGetCurrentBlockchainAttestations.mockResolvedValue([
+      {
+        networkId: id,
+        status: "confirmed",
+        submissionHash: null,
+        txHash: TX_HASH,
+      },
+    ]);
+    const submitted = `0x${"b".repeat(64)}`;
+    mockGetOpenAttestationPermit.mockResolvedValue({
+      id: "open",
+      submissionHash: submitted,
+    });
+    const result = await (await createCaller(authedSession)).networks();
+    expect(result.networks[0]).toMatchObject({
+      attestation: { status: "confirmed", txHash: TX_HASH },
+      openPermit: { submissionHash: submitted },
+    });
+  });
+
   it("returns a labeled explorer target for the reported submission before finality", async () => {
     const id = "confidential_sepolia";
     mockGetEnabledNetworks.mockReturnValue([

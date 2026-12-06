@@ -579,6 +579,7 @@ const STATUS_VARIANT: Record<
   submitted: "info",
   confirmed: "success",
   revoked: "warning",
+  superseded: "warning",
   revocation_pending: "warning",
   calldata_mismatch: "destructive",
 };
@@ -600,6 +601,7 @@ interface ApiNetworkStatus {
       | "revoked"
       | "revocation_pending"
       | "calldata_mismatch"
+      | "superseded"
       | null;
     txHash: string | null;
     submissionHash: string | null;
@@ -618,6 +620,10 @@ interface ApiNetworkStatus {
   id: string;
   identityRegistry?: string | null;
   name: string;
+  openPermit?: {
+    submissionHash: string | null;
+    submissionExplorerUrl?: string;
+  } | null;
   type: "confidential" | "evm";
 }
 
@@ -958,6 +964,27 @@ const NetworkActions = memo(function NetworkActions({
             ) : null}
           </AlertDescription>
         </Alert>
+
+        {network.openPermit?.submissionHash ? (
+          <Alert variant="info">
+            <AlertTitle>New submission waiting for finality</AlertTitle>
+            <AlertDescription>
+              <span className="font-mono break-all">
+                {network.openPermit.submissionHash}
+              </span>
+              {network.openPermit.submissionExplorerUrl ? (
+                <a
+                  className="underline"
+                  href={network.openPermit.submissionExplorerUrl}
+                  rel="noopener noreferrer"
+                  target="_blank"
+                >
+                  View reported transaction
+                </a>
+              ) : null}
+            </AlertDescription>
+          </Alert>
+        ) : null}
 
         {/* Wallet display with Change option */}
         {attestedWalletAddress ? (

@@ -18,7 +18,8 @@ import {
   compliantErc20Abi,
   identityRegistryAbi,
 } from "@zentity/contracts";
-import { encodeFunctionData, maxUint64, parseAbiItem, parseUnits } from "viem";
+import { after } from "next/server";
+import { maxUint64, parseAbiItem, parseUnits } from "viem";
 import { z } from "zod";
 
 import {
@@ -26,26 +27,24 @@ import {
   createProvider,
 } from "@/lib/blockchain/attestation/providers";
 import {
-  createRegistrarClient,
-  submitRegistrarCall,
-} from "@/lib/blockchain/attestation/registrar-transaction";
-import {
   createNetworkPublicClient,
   getEnabledNetworks,
   getExplorerTxUrl,
   getNetworkById,
-  getViemChain,
 } from "@/lib/blockchain/networks";
-import { getBlockchainAttestationByUserAndNetwork } from "@/lib/db/queries/attestation";
-import { createRateLimiter } from "@/lib/http/rate-limit";
+import {
+  createMintReservation,
+  getBlockchainAttestationByUserAndNetwork,
+  getMintReservation,
+  getOpenMintReservation,
+} from "@/lib/db/queries/attestation";
+import { reconcileChainState } from "@/lib/identity/validity/chain-reconciliation";
 
 import { protectedProcedure, requireFeature, router } from "../server";
 
 // CompliantERC20 ABI (kept in sync with contracts package)
 const COMPLIANT_ERC20_ABI = compliantErc20Abi;
 
-// Rate limiting for mint requests: 3 per hour per user and network.
-const mintLimiter = createRateLimiter({ windowMs: 60 * 60 * 1000, max: 3 });
 // Note: Contract uses euint64 for balances with 18 decimals.
 // uint64.max = ~18.4 * 10^18, so max total supply is ~18 tokens.
 // We limit per-mint to 10 tokens to allow multiple mints before hitting cap.
@@ -59,6 +58,23 @@ function toRemainingTokens(remaining: bigint): number {
 
 // biome-ignore lint/suspicious/noBitwiseOperators: contract access is represented as a bitmask
 const REQUIRED_COMPLIANCE_ATTRIBUTES = ATTR.COMPLIANCE | ATTR.BLACKLIST;
+
+function mintView(mint: {
+  id: string;
+  networkId: string;
+  status: "pending" | "succeeded" | "reverted";
+  minedHash: string | null;
+}) {
+  return {
+    id: mint.id,
+    networkId: mint.networkId,
+    status: mint.status,
+    minedHash: mint.minedHash,
+    explorerUrl: mint.minedHash
+      ? getExplorerTxUrl(mint.networkId, mint.minedHash)
+      : undefined,
+  };
+}
 
 export const compliantTokenRouter = router({
   /**
@@ -143,7 +159,11 @@ export const compliantTokenRouter = router({
       })
     )
     .mutation(async ({ ctx, input }) => {
-      // Tier guard ensures user is verified (Tier 3 + AAL2)
+      const open = await getOpenMintReservation(ctx.userId);
+      if (open) {
+        after(reconcileChainState);
+        return mintView(open);
+      }
 
       // Check attestation on this network
       const attestation = await getBlockchainAttestationByUserAndNetwork(
@@ -165,14 +185,6 @@ export const compliantTokenRouter = router({
         throw new TRPCError({
           code: "BAD_REQUEST",
           message: "Wallet address does not match your attested wallet",
-        });
-      }
-
-      // Rate limit check
-      if (mintLimiter.check(`${ctx.userId}:${input.networkId}`).limited) {
-        throw new TRPCError({
-          code: "TOO_MANY_REQUESTS",
-          message: "Mint rate limit exceeded. Try again in an hour.",
         });
       }
 
@@ -233,53 +245,32 @@ export const compliantTokenRouter = router({
         });
       }
 
-      try {
-        const registrar = createRegistrarClient(
-          getViemChain(network.chainId),
-          network.rpcUrl,
-          network.registrarPrivateKey
-        );
-        const block = await registrar.getBlock({
-          blockTag: network.id === "hardhat" ? "latest" : "finalized",
-        });
-        const txHash = await submitRegistrarCall(
-          registrar,
-          input.walletAddress as `0x${string}`,
-          block.number,
-          {
-            to: contractAddress as `0x${string}`,
-            data: encodeFunctionData({
-              abi: COMPLIANT_ERC20_ABI,
-              functionName: "mint",
-              args: [input.walletAddress as `0x${string}`, amount],
-            }),
-          }
-        );
-        if (!txHash) {
-          throw new TRPCError({
-            code: "CONFLICT",
-            message:
-              "A registrar transaction for this wallet is still settling.",
-          });
-        }
-
-        const receipt = await publicClient.waitForTransactionReceipt({
-          hash: txHash,
-          confirmations: 1,
-        });
-        if (receipt.status !== "success") {
-          throw new Error("Transaction reverted");
-        }
-        return { success: true, txHash: receipt.transactionHash };
-      } catch (error) {
-        if (error instanceof TRPCError) {
-          throw error;
-        }
+      const mint = await createMintReservation({
+        userId: ctx.userId,
+        walletAddress: input.walletAddress.toLowerCase(),
+        networkId: network.id,
+        chainId: network.chainId,
+        tokenAddress: contractAddress as `0x${string}`,
+        amount: input.amount,
+      });
+      if (!mint) {
         throw new TRPCError({
-          code: "INTERNAL_SERVER_ERROR",
-          message: `Mint failed: ${error instanceof Error ? error.message : "Unknown error"}`,
+          code: "TOO_MANY_REQUESTS",
+          message: "Mint rate limit exceeded. Try again in an hour.",
         });
       }
+      after(reconcileChainState);
+      return mintView(mint);
+    }),
+
+  mintStatus: protectedProcedure
+    .input(z.object({ networkId: z.string(), id: z.string().optional() }))
+    .query(async ({ ctx, input }) => {
+      const mint = await getMintReservation(ctx.userId, input);
+      if (mint?.status === "pending") {
+        after(reconcileChainState);
+      }
+      return mint ? mintView(mint) : null;
     }),
 
   /**

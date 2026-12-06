@@ -19,8 +19,9 @@ import {
   deleteIdentityData,
   reconcileIdentityBundle,
 } from "@/lib/db/queries/identity";
-import { walletAddresses } from "@/lib/db/schema/auth";
+import { users, walletAddresses } from "@/lib/db/schema/auth";
 import { blockchainAttestations } from "@/lib/db/schema/identity";
+import { usedIntentJtis } from "@/lib/db/schema/privacy";
 import { createTestUser, resetDatabase } from "@/test-utils/db-test-utils";
 
 const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
@@ -45,6 +46,22 @@ describe("attestation queries", () => {
     await resetDatabase();
   });
 
+  it("deletes used intent IDs with their account", async () => {
+    const userId = await createTestUser();
+    await db
+      .insert(usedIntentJtis)
+      .values({ jti: "deleted-user", userId, expiresAt: Date.now() + 1000 })
+      .run();
+    await db.delete(users).where(eq(users.id, userId)).run();
+    await expect(
+      db
+        .select()
+        .from(usedIntentJtis)
+        .where(eq(usedIntentJtis.userId, userId))
+        .get()
+    ).resolves.toBeUndefined();
+  });
+
   it("creates and updates blockchain attestation lifecycle", async () => {
     const userId = await createTestUser();
     const attestation = await insertPendingPermit(userId, "0xabc");
@@ -65,6 +82,7 @@ describe("attestation queries", () => {
       .update(blockchainAttestations)
       .set({
         status: "confirmed",
+        permitSignatureHash: "0xfingerprint",
         registryAddress: REGISTRY,
         issuedCommitment: "0xcommitment",
         issuedVerificationId: crypto.randomUUID(),
@@ -139,6 +157,7 @@ describe("attestation queries", () => {
         {
           ...sepolia,
           status: "confirmed",
+          permitSignatureHash: "0xfingerprint",
           blockNumber: 123,
           confirmingBlockHash: "0xblock",
           calldataDigest: "0xdigest",

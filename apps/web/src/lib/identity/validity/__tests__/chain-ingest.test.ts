@@ -13,6 +13,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const {
   mockGetBlock,
+  mockGetCode,
+  mockRequest,
   mockGetBlockNumber,
   mockGetLogs,
   mockReadContract,
@@ -21,6 +23,8 @@ const {
   mockGetContractEvents,
 } = vi.hoisted(() => ({
   mockGetBlock: vi.fn(),
+  mockGetCode: vi.fn(),
+  mockRequest: vi.fn(),
   mockGetBlockNumber: vi.fn(),
   mockGetLogs: vi.fn(),
   mockReadContract: vi.fn(),
@@ -36,6 +40,8 @@ vi.mock("viem", async () => {
     ...actual,
     createPublicClient: vi.fn(() => ({
       getBlock: mockGetBlock,
+      getCode: mockGetCode,
+      request: mockRequest,
       getBlockNumber: mockGetBlockNumber,
       getLogs: mockGetLogs,
       readContract: mockReadContract,
@@ -233,6 +239,7 @@ beforeEach(async () => {
   vi.clearAllMocks();
   await resetDatabase();
   mockGetBlockNumber.mockResolvedValue(10n);
+  mockGetCode.mockResolvedValue(undefined);
   mockReadContract.mockImplementation(({ functionName }) => {
     if (functionName === "proofSetHashes") {
       return ISSUED_COMMITMENT;
@@ -426,7 +433,7 @@ describe("ingestChainValidityEvents", () => {
     ).resolves.toMatchObject({ transitionsCreated: 1 });
     expect(mockReadContract).toHaveBeenCalledWith(
       expect.objectContaining({
-        functionName: "proofSetHashes",
+        functionName: "currentAttestationId",
         blockHash: PARENT_HASH,
         requireCanonical: true,
       })
@@ -626,6 +633,119 @@ describe("ingestChainValidityEvents", () => {
       });
     }
   );
+
+  it("binds a wrapped consumption from the registry event and refuses its consent", async () => {
+    const userId = await createTestUser();
+    const issuance = await seedIssuance(
+      userId,
+      await seedIdentity(userId),
+      ISSUED_COMMITMENT
+    );
+    mockGetTransaction.mockResolvedValue({
+      from: "0x0000000000000000000000000000000000000010",
+      to: "0x0000000000000000000000000000000000000020",
+      input: "0x",
+    });
+    mockReadContract.mockImplementation(({ functionName }) =>
+      functionName === "proofSetHashes" ? ISSUED_COMMITMENT : 31n
+    );
+    mockGetLogs
+      .mockResolvedValueOnce([log(ATTESTATION_TX, 0)])
+      .mockResolvedValueOnce([]);
+    await expect(
+      ingestChainValidityEvents({ networkId: mockNetwork.id, fromBlock: 10 })
+    ).resolves.toMatchObject({ attestationsMarkedForRevocation: 1 });
+    await expect(
+      db
+        .select()
+        .from(blockchainAttestations)
+        .where(eq(blockchainAttestations.id, issuance.id))
+        .get()
+    ).resolves.toMatchObject({
+      status: "calldata_mismatch",
+      chainAttestationId: "31",
+      consentReceipt: null,
+    });
+  });
+
+  it("binds an earlier forwarded issuance overwritten within its transaction", async () => {
+    const userId = await createTestUser();
+    const issuance = await seedIssuance(
+      userId,
+      await seedIdentity(userId),
+      ISSUED_COMMITMENT
+    );
+    const events = [log(ATTESTATION_TX, 0), log(ATTESTATION_TX, 1)];
+    mockGetTransaction.mockResolvedValue({ input: "0x" });
+    mockReadContract.mockImplementation(({ functionName }) =>
+      functionName === "proofSetHashes" ? SECOND_COMMITMENT : 31n
+    );
+    mockGetLogs.mockResolvedValueOnce(events).mockResolvedValueOnce([]);
+    mockGetTransactionReceipt.mockResolvedValue({
+      ...events[0],
+      status: "success",
+      logs: events.map((event) => ({
+        ...event,
+        address: mockNetwork.contracts.identityRegistry,
+        topics: [
+          toEventSelector("IdentityAttested(address)"),
+          pad(WALLET_ADDRESS),
+        ],
+        data: "0x",
+      })),
+    });
+    mockRequest.mockResolvedValue({
+      from: "0x0000000000000000000000000000000000000100",
+      to: WALLET_ADDRESS,
+      input: "0x",
+      calls: [ISSUED_COMMITMENT, SECOND_COMMITMENT].map((commitment) => ({
+        from: WALLET_ADDRESS,
+        to: mockNetwork.contracts.identityRegistry,
+        input: attestationInput(commitment),
+      })),
+    });
+    await expect(
+      ingestChainValidityEvents({ networkId: mockNetwork.id, fromBlock: 10 })
+    ).resolves.toMatchObject({
+      attestationsMarkedForRevocation: 1,
+      skippedUnknownAttestation: 1,
+    });
+    await expect(
+      db
+        .select()
+        .from(blockchainAttestations)
+        .where(eq(blockchainAttestations.id, issuance.id))
+        .get()
+    ).resolves.toMatchObject({
+      status: "calldata_mismatch",
+      chainAttestationId: "30",
+    });
+  });
+
+  it("supersedes a confirmed issuance when a different registry ID becomes active", async () => {
+    const userId = await createTestUser();
+    const previous = await seedIssuance(
+      userId,
+      await seedIdentity(userId),
+      ISSUED_COMMITMENT,
+      "30"
+    );
+    setAttestationTransaction(SECOND_COMMITMENT);
+    mockGetLogs
+      .mockResolvedValueOnce([log(ATTESTATION_TX, 0)])
+      .mockResolvedValueOnce([]);
+    await ingestChainValidityEvents({
+      networkId: mockNetwork.id,
+      fromBlock: 10,
+    });
+    await expect(
+      db
+        .select()
+        .from(blockchainAttestations)
+        .where(eq(blockchainAttestations.id, previous.id))
+        .get()
+    ).resolves.toMatchObject({ status: "superseded" });
+  });
 
   it("binds a consumed permit with different consent and marks it for revocation", async () => {
     const userId = await createTestUser();
@@ -939,6 +1059,7 @@ describe("ingestChainValidityEvents", () => {
       status: "revocation_pending",
       chainAttestationId: "31",
       txHash: null,
+      blockNumber: 10,
       permitDeadline: null,
       permitSignatureHash: null,
       consentReceipt: null,
@@ -1038,6 +1159,7 @@ describe("ingestChainValidityEvents", () => {
     "issuedCommitment",
     "issuedVerificationId",
     "permitDeadline",
+    "permitSignatureHash",
   ] as const)("requires %s on a confirmed issuance", async (field) => {
     const userId = await createTestUser();
     const row = await seedIssuance(
@@ -1238,8 +1360,10 @@ describe("atomic chain confirmation", () => {
       commitment: ISSUED_COMMITMENT,
       blockHash: BLOCK_HASH,
       calldataDigest: keccak256(attestationInput(ISSUED_COMMITMENT)),
-      deadline: 1_800_000_000,
-      permitSignatureHash: permitSignatureHash(ISSUED_COMMITMENT),
+      permit: {
+        deadline: 1_800_000_000,
+        permitSignatureHash: permitSignatureHash(ISSUED_COMMITMENT),
+      },
       consent: null,
       chainAttestationId: "31",
       blockNumber: 10,
@@ -1302,8 +1426,10 @@ describe("atomic chain confirmation", () => {
       commitment: ISSUED_COMMITMENT,
       blockHash: BLOCK_HASH,
       calldataDigest: keccak256(attestationInput(ISSUED_COMMITMENT)),
-      deadline: 1_800_000_000,
-      permitSignatureHash: permitSignatureHash(ISSUED_COMMITMENT),
+      permit: {
+        deadline: 1_800_000_000,
+        permitSignatureHash: permitSignatureHash(ISSUED_COMMITMENT),
+      },
       consent: null,
       chainAttestationId: "31",
       blockNumber: 10,

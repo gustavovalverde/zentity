@@ -2,7 +2,8 @@ import "server-only";
 
 import type { Address, Chain, Hex } from "viem";
 
-import { and, eq, max } from "drizzle-orm";
+import { identityRegistryMirrorAbi } from "@zentity/contracts";
+import { and, eq, isNull, max } from "drizzle-orm";
 import {
   createWalletClient,
   http,
@@ -10,17 +11,26 @@ import {
   parseTransaction,
   publicActions,
   TransactionNotFoundError,
+  TransactionReceiptNotFoundError,
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 
 import { env } from "@/env";
 import { db } from "@/lib/db/connection";
-import { registrarTransactions } from "@/lib/db/schema/identity";
+import { isoTimestampNow } from "@/lib/db/schema/auth";
+import {
+  blockchainAttestations,
+  type RegistrarVariant,
+  registrarMintReservations,
+  registrarTransactions,
+} from "@/lib/db/schema/identity";
 import { logger } from "@/lib/logging/logger";
 
+import { assertFinalizedHead, observeFinalizedHead } from "./finalized-head";
 import { toHexPrefixed } from "./providers";
 
 const FEE_BUMP_INTERVAL_BLOCKS = 12n;
+const UNDERPRICED_TRANSACTION = /underpriced|replacement fee too low/i;
 
 export function createRegistrarClient(
   chain: Chain,
@@ -38,25 +48,26 @@ export type RegistrarClient = ReturnType<typeof createRegistrarClient>;
 
 export interface RegistrarCall {
   data: Hex;
+  mintReservationId?: string;
+  mirrorIssuanceId?: string;
   to: Address;
 }
 
 type Reservation = typeof registrarTransactions.$inferSelect;
-interface Fees {
-  maxFeePerGas: bigint;
-  maxPriorityFeePerGas: bigint;
-}
 
-function signRegistrarTransaction(
+async function signVariant(
   client: RegistrarClient,
   call: {
     to: Address | null | undefined;
     data: Hex | undefined;
     gas: bigint;
-  } & Fees,
-  nonce: number
-) {
-  return client.account.signTransaction({
+    maxFeePerGas: bigint;
+    maxPriorityFeePerGas: bigint;
+  },
+  nonce: number,
+  height: bigint
+): Promise<RegistrarVariant> {
+  const signedTransaction = await client.account.signTransaction({
     type: "eip1559",
     chainId: client.chain.id,
     to: call.to,
@@ -66,74 +77,135 @@ function signRegistrarTransaction(
     maxFeePerGas: call.maxFeePerGas,
     maxPriorityFeePerGas: call.maxPriorityFeePerGas,
   });
+  return {
+    hash: keccak256(signedTransaction),
+    signedTransaction,
+    feeSetAtBlock: Number(height),
+    status: "signed",
+  };
 }
 
 function feeCap() {
   return BigInt(env.REGISTRAR_MAX_FEE_PER_GAS_WEI);
 }
 
-function bumpedFee(previous: bigint, cap: bigint) {
-  const raised = (previous * 5n + 3n) / 4n;
-  const next = raised > previous ? raised : previous + 1n;
-  return next > cap ? cap : next;
+function bumpedFee(previous: bigint) {
+  const quarter = (previous * 5n + 3n) / 4n;
+  const replacementMinimum = (previous * 11n) / 10n + 1n;
+  return quarter > replacementMinimum ? quarter : replacementMinimum;
 }
 
-async function rebroadcastIfAbsent(
-  client: RegistrarClient,
-  pending: Reservation
+async function saveVariants(
+  reservation: Reservation,
+  variants: RegistrarVariant[]
 ) {
-  const address = pending.registrar as Address;
-  const pendingNonce = await client.getTransactionCount({
-    address,
-    blockTag: "pending",
-  });
-  if (pendingNonce > pending.nonce) {
-    // An older transaction may occupy the nonce while this signed replacement is still unsent.
-    const hash = keccak256(pending.signedTransaction);
-    try {
-      await client.getTransaction({ hash });
-      return;
-    } catch (error) {
-      if (!(error instanceof TransactionNotFoundError)) {
-        throw error;
-      }
-    }
-    const latestNonce = await client.getTransactionCount({
-      address,
-      blockTag: "latest",
+  return await db
+    .update(registrarTransactions)
+    .set({ variants, revision: reservation.revision + 1 })
+    .where(
+      and(
+        eq(registrarTransactions.id, reservation.id),
+        eq(registrarTransactions.revision, reservation.revision),
+        isNull(registrarTransactions.settledAt)
+      )
+    )
+    .returning()
+    .get();
+}
+
+async function markVariant(
+  reservation: Reservation,
+  variant: RegistrarVariant,
+  status: RegistrarVariant["status"]
+) {
+  if (variant.status !== status) {
+    await saveVariants(
+      reservation,
+      reservation.variants.map((attempt) =>
+        attempt.hash === variant.hash ? { ...attempt, status } : attempt
+      )
+    );
+  }
+}
+
+async function broadcastVariant(
+  client: RegistrarClient,
+  pending: Reservation,
+  variant: RegistrarVariant,
+  height: bigint
+) {
+  await assertFinalizedHead(client.chain.id, height);
+  try {
+    const hash = await client.sendRawTransaction({
+      serializedTransaction: variant.signedTransaction,
     });
-    if (latestNonce > pending.nonce) {
-      return;
+    await markVariant(pending, variant, "accepted");
+    return hash;
+  } catch (error) {
+    if (
+      !(error instanceof Error && UNDERPRICED_TRANSACTION.test(error.message))
+    ) {
+      throw error;
+    }
+    await markVariant(pending, variant, "rejected");
+    return null;
+  }
+}
+
+async function recoverVariant(
+  client: RegistrarClient,
+  pending: Reservation,
+  height: bigint
+) {
+  const variant = pending.variants.findLast(
+    (attempt) => attempt.status !== "rejected"
+  );
+  if (!variant) {
+    return;
+  }
+  try {
+    await client.getTransaction({ hash: variant.hash });
+    await markVariant(pending, variant, "accepted");
+    return;
+  } catch (error) {
+    if (!(error instanceof TransactionNotFoundError)) {
+      throw error;
     }
   }
-  await client.sendRawTransaction({
-    serializedTransaction: pending.signedTransaction,
-  });
+  const address = pending.registrar as Address;
+  if (
+    (await client.getTransactionCount({ address, blockTag: "latest" })) <=
+    pending.nonce
+  ) {
+    await broadcastVariant(client, pending, variant, height);
+  }
 }
 
 async function resumeReservation(
   client: RegistrarClient,
   pending: Reservation,
-  finalizedBlock: bigint
+  height: bigint
 ) {
-  const address = pending.registrar as Address;
+  const variant = pending.variants.at(-1);
+  if (!variant) {
+    throw new Error("Registrar reservation has no signed variant");
+  }
   if (
-    finalizedBlock < BigInt(pending.feeSetAtBlock) + FEE_BUMP_INTERVAL_BLOCKS ||
+    height < BigInt(variant.feeSetAtBlock) + FEE_BUMP_INTERVAL_BLOCKS ||
     client.account.address.toLowerCase() !== pending.registrar
   ) {
-    await rebroadcastIfAbsent(client, pending);
+    await recoverVariant(client, pending, height);
+    return;
+  }
+  const address = pending.registrar as Address;
+  if (
+    (await client.getTransactionCount({ address, blockTag: "latest" })) >
+    pending.nonce
+  ) {
     return;
   }
 
-  const latestNonce = await client.getTransactionCount({
-    address,
-    blockTag: "latest",
-  });
-  if (latestNonce > pending.nonce) {
-    return;
-  }
-
-  const previous = parseTransaction(pending.signedTransaction);
+  const previous = parseTransaction(variant.signedTransaction);
   if (
     previous.type !== "eip1559" ||
     previous.gas === undefined ||
@@ -142,13 +214,9 @@ async function resumeReservation(
   ) {
     throw new Error("Registrar reservation lacks EIP-1559 fees");
   }
-  const cap = feeCap();
-  const maxFeePerGas = bumpedFee(previous.maxFeePerGas, cap);
-  const maxPriorityFeePerGas = bumpedFee(previous.maxPriorityFeePerGas, cap);
-  if (
-    maxFeePerGas <= previous.maxFeePerGas ||
-    maxPriorityFeePerGas <= previous.maxPriorityFeePerGas
-  ) {
+  const maxFeePerGas = bumpedFee(previous.maxFeePerGas);
+  const maxPriorityFeePerGas = bumpedFee(previous.maxPriorityFeePerGas);
+  if (maxFeePerGas > feeCap() || maxPriorityFeePerGas > feeCap()) {
     logger.error(
       {
         chainId: pending.chainId,
@@ -158,11 +226,10 @@ async function resumeReservation(
       },
       "Registrar reservation reached its fee cap"
     );
-    await rebroadcastIfAbsent(client, pending);
+    await recoverVariant(client, pending, height);
     return;
   }
-
-  const signed = await signRegistrarTransaction(
+  const replacement = await signVariant(
     client,
     {
       to: previous.to,
@@ -171,33 +238,131 @@ async function resumeReservation(
       maxFeePerGas,
       maxPriorityFeePerGas,
     },
-    pending.nonce
+    pending.nonce,
+    height
   );
-  const updated = await db
-    .update(registrarTransactions)
-    .set({ signedTransaction: signed, feeSetAtBlock: Number(finalizedBlock) })
-    .where(
-      and(
-        eq(registrarTransactions.chainId, pending.chainId),
-        eq(registrarTransactions.registrar, pending.registrar),
-        eq(registrarTransactions.walletAddress, pending.walletAddress),
-        eq(registrarTransactions.nonce, pending.nonce),
-        eq(registrarTransactions.signedTransaction, pending.signedTransaction)
+  const updated = await saveVariants(pending, [
+    ...pending.variants,
+    replacement,
+  ]);
+  if (
+    updated &&
+    (await broadcastVariant(client, updated, replacement, height)) === null
+  ) {
+    const latest = await db
+      .select()
+      .from(registrarTransactions)
+      .where(
+        and(
+          eq(registrarTransactions.id, pending.id),
+          isNull(registrarTransactions.settledAt)
+        )
       )
-    )
-    .run();
-  if (updated.rowsAffected) {
-    await client.sendRawTransaction({ serializedTransaction: signed });
+      .get();
+    if (latest) {
+      await recoverVariant(client, latest, height);
+    }
   }
+}
+
+async function settledReceipt(
+  client: RegistrarClient,
+  pending: Reservation,
+  height: bigint
+) {
+  for (const variant of pending.variants.toReversed()) {
+    try {
+      const receipt = await client.getTransactionReceipt({
+        hash: variant.hash,
+      });
+      if (
+        receipt.blockNumber <= height &&
+        (await client.getBlock({ blockNumber: receipt.blockNumber })).hash ===
+          receipt.blockHash
+      ) {
+        return receipt;
+      }
+    } catch (error) {
+      if (!(error instanceof TransactionReceiptNotFoundError)) {
+        throw error;
+      }
+    }
+  }
+  throw new Error(
+    `Finalized receipt unavailable for registrar reservation ${pending.id}`
+  );
+}
+
+async function settleReservation(
+  client: RegistrarClient,
+  pending: Reservation,
+  height: bigint
+) {
+  const receipt =
+    pending.mintReservationId || pending.mirrorIssuanceId
+      ? await settledReceipt(client, pending, height)
+      : null;
+  let generation: string | null = null;
+  if (pending.mirrorIssuanceId && receipt?.status === "success") {
+    const original = pending.variants[0];
+    const to = original && parseTransaction(original.signedTransaction).to;
+    if (!to) {
+      throw new Error("Mirror registrar reservation has no destination");
+    }
+    generation = String(
+      await client.readContract({
+        address: to,
+        abi: identityRegistryMirrorAbi,
+        functionName: "currentComplianceGeneration",
+        args: [pending.walletAddress as Address],
+        blockHash: receipt.blockHash,
+        requireCanonical: true,
+      })
+    );
+  }
+  await db.transaction(async (tx) => {
+    await assertFinalizedHead(client.chain.id, height, tx);
+    const settled = await tx
+      .update(registrarTransactions)
+      .set({ settledAt: isoTimestampNow })
+      .where(
+        and(
+          eq(registrarTransactions.id, pending.id),
+          eq(registrarTransactions.revision, pending.revision),
+          isNull(registrarTransactions.settledAt)
+        )
+      )
+      .run();
+    if (!settled.rowsAffected) {
+      return;
+    }
+    if (pending.mintReservationId && receipt) {
+      await tx
+        .update(registrarMintReservations)
+        .set({
+          minedHash: receipt.transactionHash,
+          status: receipt.status === "success" ? "succeeded" : "reverted",
+        })
+        .where(eq(registrarMintReservations.id, pending.mintReservationId))
+        .run();
+    }
+    if (pending.mirrorIssuanceId && generation !== null) {
+      await tx
+        .update(blockchainAttestations)
+        .set({ mirrorGeneration: generation })
+        .where(eq(blockchainAttestations.id, pending.mirrorIssuanceId))
+        .run();
+    }
+  });
 }
 
 export function submitRegistrarCall(
   client: RegistrarClient,
   wallet: Address,
-  finalizedBlock: bigint,
+  height: bigint,
   call: RegistrarCall
 ) {
-  return reconcileRegistrarAccount(client, wallet, finalizedBlock, () =>
+  return reconcileRegistrarAccount(client, wallet, height, () =>
     Promise.resolve(call)
   );
 }
@@ -205,9 +370,10 @@ export function submitRegistrarCall(
 export async function reconcileRegistrarAccount(
   client: RegistrarClient,
   wallet: Address,
-  finalizedBlock: bigint,
+  height: bigint,
   compare: () => Promise<RegistrarCall | null>
 ) {
+  await observeFinalizedHead(client.chain.id, height);
   const registrar = client.account.address.toLowerCase();
   const walletAddress = wallet.toLowerCase();
   const signer = and(
@@ -216,7 +382,8 @@ export async function reconcileRegistrarAccount(
   );
   const target = and(
     eq(registrarTransactions.chainId, client.chain.id),
-    eq(registrarTransactions.walletAddress, walletAddress)
+    eq(registrarTransactions.walletAddress, walletAddress),
+    isNull(registrarTransactions.settledAt)
   );
   const pending = await db
     .select()
@@ -226,73 +393,75 @@ export async function reconcileRegistrarAccount(
   if (pending) {
     const finalizedNonce = await client.getTransactionCount({
       address: pending.registrar as Address,
-      blockNumber: finalizedBlock,
+      blockNumber: height,
     });
     if (finalizedNonce <= pending.nonce) {
-      await resumeReservation(client, pending, finalizedBlock);
+      await resumeReservation(client, pending, height);
       return null;
     }
+    await settleReservation(client, pending, height);
   }
 
   const call = await compare();
-  const request = call
-    ? await client.prepareTransactionRequest({
-        ...call,
-        account: client.account,
-        type: "eip1559",
-      })
-    : null;
-  if (request && request.maxFeePerGas > feeCap()) {
+  if (!call) {
+    return null;
+  }
+  const request = await client.prepareTransactionRequest({
+    ...call,
+    account: client.account,
+    type: "eip1559",
+  });
+  if (request.maxFeePerGas > feeCap()) {
     throw new Error("Estimated registrar fee exceeds its configured cap");
   }
-
-  const signedTransaction = await db.transaction(async (tx) => {
-    const current = await tx
-      .select()
-      .from(registrarTransactions)
-      .where(target)
-      .get();
-    if (
-      current?.nonce !== pending?.nonce ||
-      current?.registrar !== pending?.registrar
-    ) {
+  const reserved = await db.transaction(async (tx) => {
+    await assertFinalizedHead(client.chain.id, height, tx);
+    if (await tx.select().from(registrarTransactions).where(target).get()) {
       return null;
     }
-    if (pending) {
-      await tx.delete(registrarTransactions).where(target).run();
+    if (call.mintReservationId) {
+      const open = await tx
+        .select({ id: registrarMintReservations.id })
+        .from(registrarMintReservations)
+        .where(
+          and(
+            eq(registrarMintReservations.id, call.mintReservationId),
+            eq(registrarMintReservations.status, "pending")
+          )
+        )
+        .get();
+      if (!open) {
+        return null;
+      }
     }
-    if (!(request && call)) {
-      return null;
-    }
-
-    const reserved = await tx
+    const last = await tx
       .select({ nonce: max(registrarTransactions.nonce) })
       .from(registrarTransactions)
       .where(signer)
       .get();
-    const nonce = Math.max(request.nonce, (reserved?.nonce ?? -1) + 1);
-    const signed = await signRegistrarTransaction(
+    const nonce = Math.max(request.nonce, (last?.nonce ?? -1) + 1);
+    const variant = await signVariant(
       client,
       { ...request, ...call },
-      nonce
+      nonce,
+      height
     );
-    await tx
+    const reservation = await tx
       .insert(registrarTransactions)
       .values({
         chainId: client.chain.id,
         registrar,
         walletAddress,
         nonce,
-        feeSetAtBlock: Number(finalizedBlock),
-        signedTransaction: signed,
+        variants: [variant],
+        mintReservationId: call.mintReservationId,
+        mirrorIssuanceId: call.mirrorIssuanceId,
       })
-      .run();
-    return signed;
+      .returning()
+      .get();
+    return { reservation, variant };
   });
-
-  return signedTransaction
-    ? await client.sendRawTransaction({
-        serializedTransaction: signedTransaction,
-      })
+  return reserved
+    ? broadcastVariant(client, reserved.reservation, reserved.variant, height)
     : null;
 }

@@ -613,7 +613,8 @@ export type AttestationStatus =
   | "expired"
   | "revoked"
   | "revocation_pending"
-  | "calldata_mismatch";
+  | "calldata_mismatch"
+  | "superseded";
 
 export function attestationDisplayOrder(
   status: SQLWrapper,
@@ -646,6 +647,7 @@ export const blockchainAttestations = sqliteTable(
         "revoked",
         "revocation_pending",
         "calldata_mismatch",
+        "superseded",
       ],
     }).default("pending"),
     issuedCommitment: text("issued_commitment"),
@@ -655,6 +657,7 @@ export const blockchainAttestations = sqliteTable(
     permitDeadline: integer("permit_deadline"),
     chainAttestationId: text("chain_attestation_id"),
     submissionHash: text("submission_hash"),
+    mirrorGeneration: text("mirror_generation"),
     calldataDigest: text("calldata_digest"),
     consentReceipt: text("consent_receipt"),
     consentScope: text("consent_scope"),
@@ -679,6 +682,7 @@ export const blockchainAttestations = sqliteTable(
           and ${table.calldataDigest} is not null and ${table.chainAttestationId} is not null
           and ${table.registryAddress} is not null and ${table.issuedCommitment} is not null
           and ${table.issuedVerificationId} is not null and ${table.permitDeadline} is not null
+          and ${table.permitSignatureHash} is not null
         ))`
     ),
     index("idx_attestations_user_status").on(table.userId, table.status),
@@ -709,17 +713,69 @@ export const blockchainAttestations = sqliteTable(
   ]
 );
 
+export const finalizedNetworkHeads = sqliteTable("finalized_network_heads", {
+  chainId: integer("chain_id").primaryKey(),
+  blockNumber: integer("block_number").notNull(),
+});
+
+export const registrarMintReservations = sqliteTable(
+  "registrar_mint_reservations",
+  {
+    id: text("id")
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    walletAddress: text("wallet_address").notNull(),
+    networkId: text("network_id").notNull(),
+    chainId: integer("chain_id").notNull(),
+    tokenAddress: text("token_address").notNull().$type<`0x${string}`>(),
+    amount: text("amount").notNull(),
+    status: text("status", { enum: ["pending", "succeeded", "reverted"] })
+      .notNull()
+      .default("pending"),
+    minedHash: text("mined_hash").$type<`0x${string}`>(),
+    createdAt: text("created_at").notNull().default(isoTimestampNow),
+  },
+  (table) => [
+    uniqueIndex("registrar_mint_open_user")
+      .on(table.userId)
+      .where(sql`${table.status} = 'pending'`),
+    index("registrar_mint_user_created").on(table.userId, table.createdAt),
+  ]
+);
+
+export interface RegistrarVariant {
+  feeSetAtBlock: number;
+  hash: `0x${string}`;
+  signedTransaction: `0x${string}`;
+  status: "signed" | "accepted" | "rejected";
+}
+
 export const registrarTransactions = sqliteTable(
   "registrar_transactions",
   {
+    id: text("id")
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
     chainId: integer("chain_id").notNull(),
     registrar: text("registrar").notNull(),
     walletAddress: text("wallet_address").notNull(),
     nonce: integer("nonce").notNull(),
-    feeSetAtBlock: integer("fee_set_at_block").notNull(),
-    signedTransaction: text("signed_transaction")
-      .$type<`0x${string}`>()
+    revision: integer("revision").notNull().default(0),
+    variants: text("variants", { mode: "json" })
+      .$type<RegistrarVariant[]>()
       .notNull(),
+    settledAt: text("settled_at"),
+    mintReservationId: text("mint_reservation_id").references(
+      () => registrarMintReservations.id,
+      { onDelete: "set null" }
+    ),
+    mirrorIssuanceId: text("mirror_issuance_id").references(
+      () => blockchainAttestations.id,
+      { onDelete: "set null" }
+    ),
   },
   (table) => [
     uniqueIndex("registrar_transactions_signer_nonce").on(
@@ -727,10 +783,9 @@ export const registrarTransactions = sqliteTable(
       table.registrar,
       table.nonce
     ),
-    uniqueIndex("registrar_transactions_chain_wallet").on(
-      table.chainId,
-      table.walletAddress
-    ),
+    uniqueIndex("registrar_transactions_chain_wallet")
+      .on(table.chainId, table.walletAddress)
+      .where(sql`${table.settledAt} is null`),
   ]
 );
 
