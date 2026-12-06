@@ -1,8 +1,16 @@
+import type { Session } from "@/lib/auth/auth-config";
+
 import { inflateSync } from "node:zlib";
 
 import { makeSignature } from "better-auth/crypto";
 import { eq } from "drizzle-orm";
-import { decodeJwt, exportJWK, generateKeyPair, SignJWT } from "jose";
+import {
+  decodeJwt,
+  exportJWK,
+  generateKeyPair,
+  type JWTPayload,
+  SignJWT,
+} from "jose";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { env } from "@/env";
@@ -14,13 +22,18 @@ import {
 import { db } from "@/lib/db/connection";
 import {
   createVerification,
+  getIdentityBundleByUserId,
   upsertIdentityBundle,
 } from "@/lib/db/queries/identity";
 import { insertSignedClaim } from "@/lib/db/queries/privacy";
+import { identityValidityEvents } from "@/lib/db/schema/identity";
 import { oauthClients } from "@/lib/db/schema/oauth-provider";
 import { oidc4vciIssuedCredentials } from "@/lib/db/schema/oidc-credentials";
 import { markDueIdentitiesStale } from "@/lib/identity/validity/freshness";
 import { materializeVerificationChecks } from "@/lib/identity/verification/materialize";
+import { recordProofVerification } from "@/lib/privacy/zk/verification-evidence";
+import { verifyZkPassportProofs } from "@/lib/privacy/zk/zkpassport-verifier";
+import { passportChipRouter } from "@/lib/trpc/routers/passport-chip";
 import {
   createTestSession,
   createTestUser,
@@ -32,6 +45,13 @@ import {
   type DpopKeyPair,
   postTokenWithDpop,
 } from "@/test-utils/dpop-test-utils";
+
+vi.mock("@/lib/privacy/zk/zkpassport-verifier", () => ({
+  verifyZkPassportProofs: vi.fn(),
+}));
+vi.mock("@/lib/privacy/fhe/encryption", () => ({
+  scheduleFheEncryption: vi.fn(),
+}));
 
 const APP_URL = "http://localhost:3000";
 const AUTH_URL = `${APP_URL}/api/auth`;
@@ -186,7 +206,7 @@ describe("OIDC4VCI wallet subjects", () => {
     return await ensureWalletClientExists();
   }
 
-  it("publishes a newly issued credential as revoked once its evidence expires", async () => {
+  async function issueBeforeChipExpiry() {
     const verifiedAt = new Date().toISOString();
     const expiresAt = new Date(Date.now() + 30_000).toISOString();
     const verificationId = crypto.randomUUID();
@@ -211,38 +231,104 @@ describe("OIDC4VCI wallet subjects", () => {
     await upsertIdentityBundle({
       userId,
       effectiveVerificationId: verificationId,
+      fheKeyId: "test-key",
       validityStatus: "verified",
       verificationExpiresAt: expiresAt,
     });
     await materializeVerificationChecks(userId, verificationId);
-    const issued = await issueToWallet(await builtInWallet());
+    const wallet = await builtInWallet();
+    const issued = await issueToWallet(wallet);
+    return { expiresAt, issued, verificationId, wallet };
+  }
+
+  async function publishedStatus(credentialClaims: JWTPayload) {
     const { idx, uri } = (
-      issued.credentialClaims.status as {
+      credentialClaims.status as {
         status_list: { idx: number; uri: string };
       }
     ).status_list;
-
-    async function publishedStatus() {
-      const response = await auth.handler(new Request(uri));
-      expect(response.status).toBe(200);
-      const { bits, lst } = decodeJwt(await response.text()).status_list as {
-        bits: number;
-        lst: string;
-      };
-      expect(bits).toBe(1);
-      const bytes = inflateSync(Buffer.from(lst, "base64url"));
-      const byte = bytes.readUInt8(Math.floor(idx / 8));
-      return Math.floor(byte / 2 ** (idx % 8)) % 2;
+    const response = await auth.handler(new Request(uri));
+    if (!response.ok) {
+      throw new Error(`Status list request returned ${response.status}`);
     }
+    const { bits, lst } = decodeJwt(await response.text()).status_list as {
+      bits: number;
+      lst: string;
+    };
+    if (bits !== 1) {
+      throw new Error(`Expected one bit per status entry, got ${bits}`);
+    }
+    const bytes = inflateSync(Buffer.from(lst, "base64url"));
+    const byte = bytes.readUInt8(Math.floor(idx / 8));
+    return Math.floor(byte / 2 ** (idx % 8)) % 2;
+  }
 
-    expect(await publishedStatus()).toBe(0);
+  it("publishes the issued credential as revoked after the freshness sweep", async () => {
+    const { expiresAt, issued } = await issueBeforeChipExpiry();
+    expect(await publishedStatus(issued.credentialClaims)).toBe(0);
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
       vi.setSystemTime(new Date(expiresAt));
       expect(await markDueIdentitiesStale()).toMatchObject({
         staleTransitionsCreated: 1,
       });
-      expect(await publishedStatus()).toBe(1);
+      expect(await publishedStatus(issued.credentialClaims)).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("revokes the prior credential on chip renewal before the freshness sweep", async () => {
+    const { expiresAt, issued, verificationId, wallet } =
+      await issueBeforeChipExpiry();
+    expect(await publishedStatus(issued.credentialClaims)).toBe(0);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date(expiresAt));
+      expect((await getIdentityBundleByUserId(userId))?.validityStatus).toBe(
+        "verified"
+      );
+      const caller = passportChipRouter.createCaller({
+        req: new Request("http://localhost/api/trpc"),
+        session: {
+          user: { id: userId },
+          session: { id: "test-session" },
+        } as Session,
+        requestId: "test-request",
+        flowId: null,
+        flowIdSource: "none",
+      });
+      const session = await caller.createSession();
+      vi.mocked(verifyZkPassportProofs).mockResolvedValueOnce({
+        verified: true,
+        evidence: recordProofVerification(
+          { library: "@aztec-foundation/bb.js", version: "6.0.0" },
+          []
+        ),
+        chipNullifier: "test-wallet-chip",
+        chipNullifierType: undefined,
+        queryResultErrors: undefined,
+        verificationTimeMs: 1,
+      });
+      const renewed = await caller.submitResult({
+        verificationSessionId: session.verificationSessionId,
+        requestId: "renewal-request",
+        proofs: [{ proof: "test-proof" }],
+        result: {
+          bind: { custom_data: session.proofBinding },
+          nationality: { disclose: { result: "USA" } },
+        },
+      });
+      expect(renewed.verificationId).not.toBe(verificationId);
+      const events = await db
+        .select({ kind: identityValidityEvents.eventKind })
+        .from(identityValidityEvents)
+        .where(eq(identityValidityEvents.userId, userId))
+        .all();
+      expect(events).toEqual([{ kind: "superseded" }]);
+      expect(await publishedStatus(issued.credentialClaims)).toBe(1);
+      const replacement = await issueToWallet(wallet);
+      expect(await publishedStatus(replacement.credentialClaims)).toBe(0);
     } finally {
       vi.useRealTimers();
     }

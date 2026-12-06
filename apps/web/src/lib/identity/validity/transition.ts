@@ -134,7 +134,10 @@ async function writeValidityTransition(
     );
   }
 
-  if (event && args.eventKind === "stale" && validityStatus === "stale") {
+  const invalidatesIssuedCredentials =
+    args.eventKind === "superseded" ||
+    (args.eventKind === "stale" && validityStatus === "stale");
+  if (event && invalidatesIssuedCredentials) {
     await executor
       .update(oidc4vciIssuedCredentials)
       .set({ status: 1, revokedAt: new Date(event.createdAt) })

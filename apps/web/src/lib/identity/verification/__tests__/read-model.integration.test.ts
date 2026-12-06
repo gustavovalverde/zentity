@@ -349,10 +349,15 @@ describe("verification read model", () => {
 
   it.each([
     ["legacy expired", "2000-01-01T00:00:00.000Z", null, "stale"],
-    ["legacy fresh", new Date().toISOString(), null, "verified"],
+    ["legacy fresh", "2026-12-01T00:00:00.000Z", null, "verified"],
+    ["legacy whole-second timestamp", "2026-12-01T00:00:00Z", null, "verified"],
     ["missing timestamps", null, null, "stale"],
-    ["invalid deadline", new Date().toISOString(), "invalid", "stale"],
+    ["invalid deadline", "2026-12-01T00:00:00.000Z", "invalid", "stale"],
     ["invalid legacy timestamp", "invalid", null, "stale"],
+    ["duplicate time separator", null, "2027-01-01TT00:00:00Z", "stale"],
+    ["nonexistent leap day", null, "2027-02-29T00:00:00.000Z", "stale"],
+    ["nonexistent legacy leap day", "2027-02-29", null, "stale"],
+    ["valid canonical leap day", null, "2028-02-29T00:00:00.000Z", "verified"],
   ] as const)(
     "reports and processes %s chip evidence",
     async (_case, verifiedAt, verificationExpiresAt, expected) => {
@@ -373,27 +378,33 @@ describe("verification read model", () => {
         verificationExpiresAt,
       });
       await materializeVerificationChecks(userId, verificationId);
-      const isCurrent = expected === "verified";
-      const claims = filterProofClaimsByScopes(
-        await buildProofClaims(userId),
-        ["proof:chip"],
-        "userinfo"
-      );
-      const mirrorTier = await getCurrentMirrorComplianceLevel(userId);
-      const transition = await markDueIdentitiesStale();
-      const storedStatus = (await getIdentityBundleByUserId(userId))
-        ?.validityStatus;
-      expect({
-        claim: claims.chip_verified,
-        mirrorTier,
-        transitions: transition.staleTransitionsCreated,
-        storedStatus,
-      }).toEqual({
-        claim: isCurrent,
-        mirrorTier: isCurrent ? 3 : 0,
-        transitions: isCurrent ? 0 : 1,
-        storedStatus: expected,
-      });
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        vi.setSystemTime(new Date("2026-12-01T00:00:00.000Z"));
+        const isCurrent = expected === "verified";
+        const claims = filterProofClaimsByScopes(
+          await buildProofClaims(userId),
+          ["proof:chip"],
+          "userinfo"
+        );
+        const mirrorTier = await getCurrentMirrorComplianceLevel(userId);
+        const transition = await markDueIdentitiesStale();
+        const storedStatus = (await getIdentityBundleByUserId(userId))
+          ?.validityStatus;
+        expect({
+          claim: claims.chip_verified,
+          mirrorTier,
+          transitions: transition.staleTransitionsCreated,
+          storedStatus,
+        }).toEqual({
+          claim: isCurrent,
+          mirrorTier: isCurrent ? 3 : 0,
+          transitions: isCurrent ? 0 : 1,
+          storedStatus: expected,
+        });
+      } finally {
+        vi.useRealTimers();
+      }
     }
   );
 

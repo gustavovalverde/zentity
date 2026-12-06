@@ -2,8 +2,8 @@ import type { ValidityStatus } from "@/lib/db/schema/identity";
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 export const VERIFICATION_FRESHNESS_DAYS = 365;
-export const ISO_DATE_GLOB = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*";
-const ISO_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}/;
+const CANONICAL_TIMESTAMP_LENGTH = 24;
+export const LEGACY_SECOND_TIMESTAMP_LENGTH = 20;
 
 interface VerificationDates {
   lastVerifiedAt?: string | null | undefined;
@@ -12,7 +12,14 @@ interface VerificationDates {
 }
 
 function parseStoredDate(value: string | null | undefined): number {
-  return value && ISO_DATE_PATTERN.test(value) ? Date.parse(value) : Number.NaN;
+  if (value?.length !== CANONICAL_TIMESTAMP_LENGTH) {
+    return Number.NaN;
+  }
+  const timestamp = new Date(value);
+  return Number.isFinite(timestamp.getTime()) &&
+    timestamp.toISOString() === value
+    ? timestamp.getTime()
+    : Number.NaN;
 }
 
 const VERIFICATION_FRESHNESS_MS = VERIFICATION_FRESHNESS_DAYS * MS_PER_DAY;
@@ -27,15 +34,22 @@ export function resolveVerificationExpiry(
   dates: VerificationDates | null | undefined
 ): string | null {
   const deadline = dates?.verificationExpiresAt;
-  const storedDate = parseStoredDate(
-    deadline ?? dates?.verifiedAt ?? dates?.lastVerifiedAt
-  );
+  const date = deadline ?? dates?.verifiedAt ?? dates?.lastVerifiedAt;
+  // Legacy verification timestamps may omit the zero milliseconds.
+  const canonicalDate =
+    deadline == null &&
+    date?.length === LEGACY_SECOND_TIMESTAMP_LENGTH &&
+    date.endsWith("Z")
+      ? `${date.slice(0, -1)}.000Z`
+      : date;
+  const storedDate = parseStoredDate(canonicalDate);
   if (!Number.isFinite(storedDate)) {
     return null;
   }
-  return new Date(
+  const expiry = new Date(
     storedDate + (deadline == null ? VERIFICATION_FRESHNESS_MS : 0)
   ).toISOString();
+  return expiry.length === CANONICAL_TIMESTAMP_LENGTH ? expiry : null;
 }
 
 export function currentVerificationStatus(

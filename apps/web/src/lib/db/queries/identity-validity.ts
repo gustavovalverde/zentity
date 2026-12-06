@@ -14,7 +14,7 @@ import type {
 import { and, asc, desc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
 
 import {
-  ISO_DATE_GLOB,
+  LEGACY_SECOND_TIMESTAMP_LENGTH,
   VERIFICATION_FRESHNESS_DAYS,
 } from "@/lib/identity/validity/freshness-deadline";
 
@@ -189,8 +189,12 @@ export async function listExpiredIdentityBundles(
 ): Promise<Array<{ userId: string }>> {
   const now = args.now ?? new Date().toISOString();
   const storedDate = sql`coalesce(${identityBundles.verificationExpiresAt}, ${identityVerifications.verifiedAt}, ${identityBundles.lastVerifiedAt})`;
-  const deadline = sql`case when ${storedDate} glob ${ISO_DATE_GLOB} then
-    julianday(${storedDate}) + case when ${identityBundles.verificationExpiresAt} is null then ${VERIFICATION_FRESHNESS_DAYS} else 0 end
+  const legacy = sql`${identityBundles.verificationExpiresAt} is null`;
+  const canonicalDate = sql`case when ${legacy} and length(${storedDate}) = ${LEGACY_SECOND_TIMESTAMP_LENGTH} and substr(${storedDate}, -1) = 'Z'
+    then substr(${storedDate}, 1, ${LEGACY_SECOND_TIMESTAMP_LENGTH - 1}) || '.000Z' else ${storedDate} end`;
+  // Applying a modifier makes SQLite normalize calendar overflow before comparison.
+  const deadline = sql`case when ${canonicalDate} = strftime('%Y-%m-%dT%H:%M:%fZ', ${canonicalDate}, '+0 days') then
+    julianday(${canonicalDate}, case when ${legacy} then ${`+${VERIFICATION_FRESHNESS_DAYS} days`} else '+0 days' end)
   end`;
 
   return await db
