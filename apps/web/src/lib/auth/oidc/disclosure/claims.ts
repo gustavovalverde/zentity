@@ -34,6 +34,8 @@ import {
 } from "@/lib/identity/verification/read-model";
 import { encodeAad } from "@/lib/privacy/primitives/symmetric";
 
+import { floorCredentialExpiry } from "../credential-expiry";
+
 // ---------------------------------------------------------------------------
 // Proof claims construction
 // ---------------------------------------------------------------------------
@@ -355,15 +357,11 @@ export async function resolveCredentialExpiry({
     return new Date(0);
   }
 
-  const humanityExpiry = context.humanityEvidence?.expiresAt ?? null;
-  return new Date(
-    Math.min(
-      Date.parse(evidence.expiresAt),
-      humanityExpiry === null
-        ? Number.POSITIVE_INFINITY
-        : Date.parse(humanityExpiry)
-    )
+  const expiryCap = floorCredentialExpiry(
+    evidence.expiresAt,
+    context.humanityEvidence?.expiresAt
   );
+  return new Date(expiryCap * 1000);
 }
 
 export async function buildOidcVerifiedClaims(userId: string): Promise<{

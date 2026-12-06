@@ -66,3 +66,7 @@ overrides:
   'esbuild@>=0.27.3 <0.28.1': 0.28.2
   '@openzeppelin/confidential-contracts@>=0.3.0 <0.3.2': 0.3.2
   'uuid@<11.1.1': 11.1.1
+
+patchedDependencies:
+  # Apply the evidence cap with the vendored signer's iat sample. Remove when replacing this tarball with F-vci.
+  '@better-auth/oidc4vci': apps/web/vendor/patches/@better-auth__oidc4vci.patch

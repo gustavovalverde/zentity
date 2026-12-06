@@ -415,7 +415,9 @@ describe("OIDC4VCI wallet subjects", () => {
         statusListId: status.statusListId,
         statusListIndex: status.statusListIndex,
       });
-    await expect(check()).resolves.toEqual(new Date(expiresAt));
+    await expect(check()).resolves.toEqual(
+      new Date(new Date(expiresAt).setUTCHours(0, 0, 0, 0))
+    );
 
     await db
       .update(verificationChecks)
@@ -571,6 +573,68 @@ describe("OIDC4VCI wallet subjects", () => {
       Number(credentialClaims.iat) + (365 * MS_PER_DAY) / 1000
     );
   });
+
+  it.each([false, true])(
+    "keeps capped expiry at UTC midnight across a signing clock boundary (deferred=%s)",
+    { skip: supportsIssuanceContext },
+    async (deferred) => {
+      const { expiresAt } = await seedChipEvidence();
+      const configurationId = deferred
+        ? DEFERRED_CONFIGURATION_ID
+        : CREDENTIAL_CONFIGURATION_ID;
+      const keyPair = await createTestDpopKeyPair();
+      const accessToken = await walletToken(
+        await builtInWallet(),
+        keyPair,
+        undefined,
+        configurationId
+      );
+      const pendingResponse = deferred
+        ? await requestCredential(accessToken, keyPair, configurationId)
+        : null;
+      const transaction = pendingResponse
+        ? ((await pendingResponse.json()) as { transaction_id: string })
+        : null;
+      if (pendingResponse) {
+        expect(pendingResponse.status).toBe(202);
+      }
+
+      const lastMillisecond = Math.floor(Date.now() / 1000) * 1000 + 999;
+      let advanced = false;
+      vi.spyOn(Date, "now").mockImplementation(() => {
+        if (advanced) {
+          return lastMillisecond + 1;
+        }
+        const stack = new Error("Locate the signer's clock read").stack;
+        if (stack?.includes("at signCredential ")) {
+          advanced = true;
+        }
+        return lastMillisecond;
+      });
+
+      const response = transaction
+        ? await pollDeferredCredential(
+            accessToken,
+            keyPair,
+            transaction.transaction_id
+          )
+        : await requestCredential(accessToken, keyPair, configurationId);
+      expect(advanced).toBe(true);
+      expect(response.status).toBe(200);
+      const { credentials } = (await response.json()) as {
+        credentials: { credential: string }[];
+      };
+      expect(
+        decodeJwt(credentials[0]?.credential.split("~")[0] ?? "")
+      ).toMatchObject({
+        iat: Math.floor(lastMillisecond / 1000),
+        exp: new Date(expiresAt).setUTCHours(0, 0, 0, 0) / 1000,
+      });
+      expect(
+        await db.select().from(oidc4vciIssuedCredentials).all()
+      ).toMatchObject([{ status: 0 }]);
+    }
+  );
 
   it("refuses issuance in the final partial UTC day of the evidence", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
@@ -850,11 +914,9 @@ describe("OIDC4VCI wallet subjects", () => {
     await seedHumanity(expiresAt);
     const issued = await issueToWallet(await builtInWallet());
     expect(disclosedClaims(issued.credential).humanity_proven).toBe(true);
-    if (supportsIssuanceContext) {
-      expect(issued.credentialClaims.exp).toBe(
-        Math.floor(Date.parse(expiresAt) / 1000)
-      );
-    }
+    expect(issued.credentialClaims.exp).toBe(
+      new Date(expiresAt).setUTCHours(0, 0, 0, 0) / 1000
+    );
     expect(await publishedStatus(issued.credentialClaims)).toBe(0);
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
@@ -882,11 +944,9 @@ describe("OIDC4VCI wallet subjects", () => {
     expect(disclosedClaims(withoutHumanity.credential)).toEqual({
       chip_verified: true,
     });
-    if (supportsIssuanceContext) {
-      expect(withoutHumanity.credentialClaims.exp).toBe(
-        Math.floor(Date.parse(expiresAt) / 1000)
-      );
-    }
+    expect(withoutHumanity.credentialClaims.exp).toBe(
+      new Date(expiresAt).setUTCHours(0, 0, 0, 0) / 1000
+    );
     expect((await detachWorldId()).status).toBe(200);
     expect(await publishedStatus(withHumanity.credentialClaims)).toBe(1);
     expect(await publishedStatus(withoutHumanity.credentialClaims)).toBe(0);
@@ -917,7 +977,7 @@ describe("OIDC4VCI wallet subjects", () => {
       userId,
       effectiveVerificationId: verificationId,
       validityStatus: "verified",
-      verificationExpiresAt: new Date(Date.now() + 30_000).toISOString(),
+      verificationExpiresAt: new Date(Date.now() + MS_PER_DAY).toISOString(),
     });
     await db.insert(verificationChecks).values(
       VERIFICATION_CHECK_TYPES.map((checkType) => ({

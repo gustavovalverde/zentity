@@ -1,29 +1,22 @@
 import type { DBAdapter } from "@better-auth/core/db/adapter";
 import type { ResolveClaimsInput } from "@better-auth/oidc4vci";
 
-import {
-  defineRequestState,
-  getRequestStateAsyncLocalStorage,
-  type RequestStateWeakMap,
-} from "@better-auth/core/context";
-import { APIError } from "better-auth";
-import { isAPIError } from "better-auth/api";
-import { sql } from "drizzle-orm";
-import { decodeJwt } from "jose";
+import { defineRequestState } from "@better-auth/core/context";
 import { z } from "zod";
 
-import { db } from "@/lib/db/connection";
 import {
   bindCredentialEvidence,
   type CredentialDocumentEvidence,
   type CredentialHumanityEvidence,
 } from "@/lib/db/queries/humanity";
-import { isoTimestampNow } from "@/lib/db/schema/auth";
 
+import {
+  credentialEvidenceChanged,
+  floorCredentialExpiry,
+  recordCredentialExpiryCap,
+} from "./credential-expiry";
 import { loadCredentialClaimsAndHumanity } from "./disclosure/claims";
 
-const secondsPerDay = 24 * 60 * 60;
-const defaultCredentialLifetimeSeconds = 365 * secondsPerDay;
 const issuedCredentialModel = "oidc4vciIssuedCredential";
 const statusEntry = z.object({
   id: z.string(),
@@ -36,34 +29,6 @@ const credentialEvidence = defineRequestState<{
   humanityEvidence: CredentialHumanityEvidence | null;
   userId: string;
 } | null>(() => null);
-
-const credentialResponse = z.object({
-  credentials: z.tuple([z.object({ credential: z.string() })]),
-});
-const boundEvidence = new WeakMap<
-  RequestStateWeakMap,
-  { expiryCap: number; statusEntryId: string }
->();
-let requestStateStorage:
-  | Awaited<ReturnType<typeof getRequestStateAsyncLocalStorage>>
-  | undefined;
-
-function getBoundEvidence() {
-  const request = requestStateStorage?.getStore();
-  return request && boundEvidence.get(request);
-}
-
-function credentialEvidenceChanged() {
-  return new APIError(
-    "BAD_REQUEST",
-    {
-      error: "credential_request_denied",
-      error_description:
-        "Credential evidence changed. Request a new credential.",
-    },
-    { "Cache-Control": "no-store", Pragma: "no-cache" }
-  );
-}
 
 export async function resolveVendoredCredentialClaims({
   user,
@@ -87,56 +52,6 @@ export async function resolveVendoredCredentialClaims({
     userId: user.id,
   });
   return claims;
-}
-
-// The signer samples iat before reading the lifetime. The response check
-// rejects a signature if those samples straddle a second and shift expiry.
-export function vendoredCredentialLifetimeSeconds(): number | undefined {
-  const evidence = getBoundEvidence();
-  if (!evidence) {
-    return;
-  }
-  const remaining = evidence.expiryCap - Math.floor(Date.now() / 1000);
-  if (remaining <= 0) {
-    throw credentialEvidenceChanged();
-  }
-  return Math.min(defaultCredentialLifetimeSeconds, remaining);
-}
-
-export async function checkVendoredCredentialResponse(
-  returned: unknown,
-  adapter: DBAdapter
-): Promise<void> {
-  const evidence = getBoundEvidence();
-  if (!evidence || isAPIError(returned)) {
-    return;
-  }
-  try {
-    const response = credentialResponse.safeParse(returned);
-    if (response.success) {
-      const [jwt] = response.data.credentials[0].credential.split("~", 1);
-      const { iat, exp } = decodeJwt(jwt ?? "");
-      if (
-        iat !== undefined &&
-        exp ===
-          Math.min(iat + defaultCredentialLifetimeSeconds, evidence.expiryCap)
-      ) {
-        const { now } = await db.get<{ now: string }>(
-          sql`select ${isoTimestampNow} as now`
-        );
-        if (exp * 1000 > Date.parse(now)) {
-          return;
-        }
-      }
-    }
-    throw credentialEvidenceChanged();
-  } catch (error) {
-    await adapter.delete({
-      model: issuedCredentialModel,
-      where: [{ field: "id", value: evidence.statusEntryId }],
-    });
-    throw error;
-  }
 }
 
 // The vendored issuer awaits the status entry before signing in both flows.
@@ -170,24 +85,10 @@ export function bindVendoredCredentialStatus(adapter: DBAdapter): DBAdapter {
       const documentDeadline = dependency.documentEvidence?.expiresAt;
       const humanityDeadline = dependency.humanityEvidence?.expiresAt;
       if (documentDeadline || humanityDeadline) {
-        const expiryCap =
-          Math.floor(
-            Math.min(
-              documentDeadline
-                ? Date.parse(documentDeadline)
-                : Number.POSITIVE_INFINITY,
-              humanityDeadline
-                ? Date.parse(humanityDeadline)
-                : Number.POSITIVE_INFINITY
-            ) /
-              (secondsPerDay * 1000)
-          ) * secondsPerDay;
-        requestStateStorage ??= await getRequestStateAsyncLocalStorage();
-        const request = requestStateStorage.getStore();
-        if (!(request && Number.isFinite(expiryCap))) {
-          throw credentialEvidenceChanged();
-        }
-        boundEvidence.set(request, { expiryCap, statusEntryId: id });
+        await recordCredentialExpiryCap(
+          floorCredentialExpiry(documentDeadline, humanityDeadline),
+          { userId, statusListId, statusListIndex }
+        );
       }
     } catch (error) {
       await adapter.delete({

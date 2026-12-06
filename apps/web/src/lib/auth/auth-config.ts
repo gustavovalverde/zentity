@@ -98,6 +98,11 @@ import {
 } from "@/lib/auth/oidc/ciba";
 import { clientMetadataExtension } from "@/lib/auth/oidc/client-metadata";
 import {
+  checkCredentialResponse,
+  getCredentialExpiryCap,
+  recordCredentialExpiryCap,
+} from "@/lib/auth/oidc/credential-expiry";
+import {
   buildProofClaims,
   computeConsentHmac,
   computeConsentReferenceId,
@@ -196,9 +201,7 @@ import { tokenExchangePlugin } from "@/lib/auth/oidc/token-exchange";
 import { recordRevokedAccessToken } from "@/lib/auth/oidc/token-revocation";
 import {
   bindVendoredCredentialStatus,
-  checkVendoredCredentialResponse,
   resolveVendoredCredentialClaims,
-  vendoredCredentialLifetimeSeconds,
 } from "@/lib/auth/oidc/vendored-credential-issuance";
 import { BUILT_IN_WALLET_CLIENT_ID } from "@/lib/auth/oidc/wallet-dcr";
 import {
@@ -564,10 +567,21 @@ const oidc4vciEvidenceOptions =
             await resolveCredentialClaimEvidence(user.id, requestedClaims);
           return { ...claims, [credentialIssuanceContext]: issuanceContext };
         },
-        resolveCredentialExpiry,
+        resolveCredentialExpiry: async (
+          input: Parameters<typeof resolveCredentialExpiry>[0]
+        ) => {
+          const expiry = await resolveCredentialExpiry(input);
+          if (expiry.getTime() !== 0) {
+            await recordCredentialExpiryCap(expiry.getTime() / 1000, input);
+          }
+          return expiry;
+        },
         resolvePublishedJwks: getPublishedJwks,
       }
-    : { resolveClaims: resolveVendoredCredentialClaims };
+    : {
+        resolveClaims: resolveVendoredCredentialClaims,
+        resolveCredentialExpiryCap: getCredentialExpiryCap,
+      };
 
 const oidc4vciDeferredIssuance = isOidcE2e
   ? {
@@ -2430,7 +2444,7 @@ export const auth = betterAuth({
         ctx.path === "/oidc4vci/credential" ||
         ctx.path === "/oidc4vci/credential/deferred"
       ) {
-        await checkVendoredCredentialResponse(
+        await checkCredentialResponse(
           ctx.context.returned,
           ctx.context.adapter
         );
@@ -2797,9 +2811,6 @@ export const auth = betterAuth({
         ? { resolveCredentialHeaders: createX5cHeaders(x5cChain) }
         : {}),
       statusList: { ttlSeconds: 300 },
-      get credentialExpiresInSeconds() {
-        return vendoredCredentialLifetimeSeconds();
-      },
       ...oidc4vciEvidenceOptions,
       ...(oidc4vciDeferredIssuance
         ? { deferredIssuance: oidc4vciDeferredIssuance }
