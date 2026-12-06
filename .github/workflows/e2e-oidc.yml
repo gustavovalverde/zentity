@@ -42,6 +42,10 @@ jobs:
         run: pnpm run setup
         working-directory: apps/web
 
+      - name: Headless OAuth and credential journey
+        run: pnpm test:e2e:journey
+        working-directory: apps/web
+
       - name: Install Chromium
         run: pnpm exec playwright install --with-deps --only-shell chromium
         working-directory: apps/web

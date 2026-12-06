@@ -58,6 +58,7 @@ interface BootstrapOptions {
   beforeSpawn?: () => void;
   dbResetFallback?: string;
   env: NodeJS.ProcessEnv;
+  hostname?: string;
   onShutdown?: () => void;
   resetDb: boolean;
 }
@@ -84,7 +85,11 @@ export function bootstrapDevServer(options: BootstrapOptions) {
     }
   }
 
-  const dev: ChildProcess = spawn("pnpm", ["run", "dev"], {
+  const args = ["run", "dev"];
+  if (options.hostname) {
+    args.push("--hostname", options.hostname);
+  }
+  const dev: ChildProcess = spawn("pnpm", args, {
     cwd: webRoot,
     stdio: "inherit",
     env: options.env,

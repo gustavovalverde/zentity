@@ -136,7 +136,10 @@ export default defineConfig({
     // OIDC protocol tests
     {
       name: "oidc",
-      testMatch: /e2e\/oidc\/.*\.spec\.ts/,
+      testMatch:
+        process.env.E2E_OIDC_JOURNEY === "true"
+          ? /e2e\/oidc\/pqc-technical-journey\.ts$/
+          : /e2e\/oidc\/.*\.spec\.ts/,
       use: chromeOptions,
     },
   ],
