@@ -51,6 +51,7 @@ export const oidc4vciIssuedCredentials = sqliteTable(
     statusListIndex: integer("status_list_index").notNull(),
     status: integer("status").notNull().default(0),
     humanityEvidenceId: text("humanity_evidence_id"),
+    humanityIndependent: integer("humanity_independent", { mode: "boolean" }),
     revokedAt: integer("revoked_at", { mode: "timestamp_ms" }),
     createdAt: integer("created_at", { mode: "timestamp_ms" })
       .notNull()

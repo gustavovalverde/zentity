@@ -27,7 +27,10 @@ import {
   ensureWalletClientExists,
 } from "@/lib/auth/oidc/wallet-dcr";
 import { db } from "@/lib/db/connection";
-import { attachHumanityCredential } from "@/lib/db/queries/humanity";
+import {
+  attachHumanityCredential,
+  detachHumanityCredential,
+} from "@/lib/db/queries/humanity";
 import {
   createVerification,
   getIdentityBundleByUserId,
@@ -44,6 +47,7 @@ import { oidc4vciIssuedCredentials } from "@/lib/db/schema/oidc-credentials";
 import { verificationChecks } from "@/lib/db/schema/privacy";
 import { markDueIdentitiesStale } from "@/lib/identity/validity/freshness";
 import { recordValidityTransition } from "@/lib/identity/validity/transition";
+import { VERIFICATION_CHECK_TYPES } from "@/lib/identity/verification/compliance";
 import { materializeVerificationChecks } from "@/lib/identity/verification/materialize";
 // biome-ignore lint/performance/noNamespaceImport: Spy on the claims read before the issuer allocates status.
 import * as verificationReadModel from "@/lib/identity/verification/read-model";
@@ -286,6 +290,21 @@ describe("OIDC4VCI wallet subjects", () => {
     });
   }
 
+  async function seedLegacyStatus(createdAt = new Date(), statusListIndex = 0) {
+    return await db
+      .insert(oidc4vciIssuedCredentials)
+      .values({
+        userId,
+        credentialConfigurationId: CREDENTIAL_CONFIGURATION_ID,
+        format: "dc+sd-jwt",
+        statusListId: "legacy",
+        statusListIndex,
+        createdAt,
+      })
+      .returning()
+      .get();
+  }
+
   function disclosedClaims(credential: string): Record<string, unknown> {
     return Object.fromEntries(
       credential
@@ -346,12 +365,13 @@ describe("OIDC4VCI wallet subjects", () => {
       await resolveCredentialClaimEvidence(userId);
     expect(claims).toMatchObject({ chip_verified: true, verified: true });
     expect(issuanceContext).toMatchObject({ verificationId });
+    const status = await seedLegacyStatus();
     const check = () =>
       resolveCredentialExpiry({
         userId,
         issuanceContext,
-        statusListId: "unused",
-        statusListIndex: 0,
+        statusListId: status.statusListId,
+        statusListIndex: status.statusListIndex,
       });
     await expect(check()).resolves.toEqual(new Date(expiresAt));
 
@@ -362,6 +382,68 @@ describe("OIDC4VCI wallet subjects", () => {
       .run();
 
     await expect(check()).resolves.toEqual(new Date(0));
+  });
+
+  it("revokes a legacy status when humanity is detached and preserves the revocation on retry", async () => {
+    await seedHumanity();
+    const status = await seedLegacyStatus();
+    const loadStatus = () =>
+      db.query.oidc4vciIssuedCredentials.findFirst({
+        where: eq(oidc4vciIssuedCredentials.id, status.id),
+      });
+
+    expect(await (await detachWorldId()).json()).toMatchObject({
+      detached: true,
+    });
+    const revoked = await loadStatus();
+    expect(revoked).toMatchObject({ status: 1, revokedAt: expect.any(Date) });
+    expect(await (await detachWorldId()).json()).toMatchObject({
+      detached: false,
+    });
+    expect(await loadStatus()).toEqual(revoked);
+  });
+
+  it("revokes pre-expiry legacy statuses once when humanity evidence expires", async () => {
+    const expiry = new Date(Date.now() + 15_000);
+    await seedHumanity(expiry.toISOString());
+    const status = await seedLegacyStatus();
+    const laterStatus = await seedLegacyStatus(
+      new Date(expiry.getTime() + 1),
+      1
+    );
+    const loadStatus = (id: string) =>
+      db.query.oidc4vciIssuedCredentials.findFirst({
+        where: eq(oidc4vciIssuedCredentials.id, id),
+      });
+
+    await markDueIdentitiesStale({ now: expiry.toISOString() });
+    expect(await loadStatus(status.id)).toMatchObject({
+      status: 1,
+      revokedAt: expiry,
+    });
+    await markDueIdentitiesStale({
+      now: new Date(expiry.getTime() + 1000).toISOString(),
+    });
+    expect(await loadStatus(status.id)).toMatchObject({
+      status: 1,
+      revokedAt: expiry,
+    });
+    expect(await loadStatus(laterStatus.id)).toMatchObject({
+      status: 0,
+      revokedAt: null,
+    });
+  });
+
+  it("revokes a credential from the vendored issuer when humanity is detached", {
+    skip: supportsIssuanceContext,
+  }, async () => {
+    await seedChipEvidence();
+    await seedHumanity();
+    const issued = await issueToWallet(await builtInWallet());
+    expect(disclosedClaims(issued.credential).humanity_proven).toBe(true);
+
+    expect((await detachWorldId()).status).toBe(200);
+    expect(await publishedStatus(issued.credentialClaims)).toBe(1);
   });
 
   it("caps the signed expiry at the evidence deadline before any sweep", async ({
@@ -535,6 +617,7 @@ describe("OIDC4VCI wallet subjects", () => {
     }
     const { expiresAt } = await seedChipEvidence();
     await seedHumanity(new Date(Date.now() + 15_000).toISOString());
+    const legacy = await seedLegacyStatus();
     const wallet = await builtInWallet();
     const withHumanity = await issueToWallet(wallet);
     const withoutHumanity = await issueToWallet(wallet, ["chip_verified"]);
@@ -548,6 +631,66 @@ describe("OIDC4VCI wallet subjects", () => {
     expect((await detachWorldId()).status).toBe(200);
     expect(await publishedStatus(withHumanity.credentialClaims)).toBe(1);
     expect(await publishedStatus(withoutHumanity.credentialClaims)).toBe(0);
+    expect(
+      await db.query.oidc4vciIssuedCredentials.findFirst({
+        where: eq(oidc4vciIssuedCredentials.id, legacy.id),
+      })
+    ).toMatchObject({ status: 1 });
+  });
+
+  it("preserves documentary strength and revokes a verification result that relied on humanity", async ({
+    skip,
+  }) => {
+    if (!supportsIssuanceContext) {
+      skip();
+      return;
+    }
+    const { id: humanityId } = await seedHumanity();
+    const verificationId = crypto.randomUUID();
+    await createVerification({
+      id: verificationId,
+      userId,
+      method: "ocr",
+      status: "verified",
+      verifiedAt: new Date().toISOString(),
+    });
+    await upsertIdentityBundle({
+      userId,
+      effectiveVerificationId: verificationId,
+      validityStatus: "verified",
+      verificationExpiresAt: new Date(Date.now() + 30_000).toISOString(),
+    });
+    await db.insert(verificationChecks).values(
+      VERIFICATION_CHECK_TYPES.map((checkType) => ({
+        userId,
+        verificationId,
+        checkType,
+        passed: true,
+        source: checkType === "sybil_resistant" ? "humanity_signal" : "proof",
+        evidenceRef:
+          checkType === "sybil_resistant" ? humanityId : verificationId,
+      }))
+    );
+
+    const wallet = await builtInWallet();
+    const strength = await issueToWallet(wallet, ["verification_level"]);
+    const verification = await issueToWallet(wallet, ["verified"]);
+    expect(disclosedClaims(strength.credential)).toEqual({
+      verification_level: "documentary_full",
+    });
+    expect(disclosedClaims(verification.credential)).toEqual({
+      verified: true,
+    });
+
+    await detachHumanityCredential({ userId, provider: "world_id_orb" });
+    const { compliance } =
+      await verificationReadModel.loadVerificationReadModel(userId);
+    expect(compliance.identity).toMatchObject({
+      strength: "documentary_full",
+      verified: false,
+    });
+    expect(await publishedStatus(strength.credentialClaims)).toBe(0);
+    expect(await publishedStatus(verification.credentialClaims)).toBe(1);
   });
 
   it("revokes a humanity-backed credential as part of identity revocation", async ({
@@ -559,12 +702,18 @@ describe("OIDC4VCI wallet subjects", () => {
     }
     await seedChipEvidence();
     await seedHumanity();
+    const legacy = await seedLegacyStatus();
     const issued = await issueToWallet(await builtInWallet());
     expect(await publishedStatus(issued.credentialClaims)).toBe(0);
 
     const result = await revokeIdentity(userId, "admin", "fraud", "admin");
     expect(result.scheduledDeliveries).toBe(0);
     expect(await publishedStatus(issued.credentialClaims)).toBe(1);
+    expect(
+      await db.query.oidc4vciIssuedCredentials.findFirst({
+        where: eq(oidc4vciIssuedCredentials.id, legacy.id),
+      })
+    ).toMatchObject({ status: 1 });
   });
 
   it("publishes the issued credential as revoked after the freshness sweep", async () => {

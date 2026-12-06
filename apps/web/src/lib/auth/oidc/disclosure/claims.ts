@@ -24,9 +24,10 @@ import { z } from "zod";
 import { NATIONALITY_GROUP } from "@/lib/blockchain/attestation/policy";
 import { db } from "@/lib/db/connection";
 import {
-  bindCredentialStatusToHumanityEvidence,
   listActiveHumanityCredentials,
+  recordCredentialHumanityDependency,
 } from "@/lib/db/queries/humanity";
+import { deriveComplianceFromChecks } from "@/lib/identity/verification/compliance";
 import {
   getVerificationReadModel,
   loadVerificationReadModel,
@@ -253,21 +254,9 @@ export async function resolveCredentialClaimEvidence(
     return { claims, issuanceContext: null };
   }
 
-  const includesClaim = (name: string) =>
-    !requestedClaims || requestedClaims.some((claim) => claim.name === name);
-  const hasDocumentSybilSignal = model.checks.some(
-    (check) =>
-      check.checkType === "sybil_resistant" &&
-      (check.source === "document_signal" ||
-        check.source === "document_and_humanity")
-  );
   const needsHumanity =
     claims.humanity_proven &&
-    (includesClaim("humanity_proven") ||
-      (!hasDocumentSybilSignal &&
-        (includesClaim("sybil_resistant") ||
-          includesClaim("verification_level") ||
-          includesClaim("verified"))));
+    requestedClaimsRelyOnHumanity(model, claims, requestedClaims);
   if (!needsHumanity) {
     return {
       claims,
@@ -300,6 +289,29 @@ export async function resolveCredentialClaimEvidence(
   };
 }
 
+function requestedClaimsRelyOnHumanity(
+  model: VerificationReadModel,
+  claims: VerificationClaims,
+  requestedClaims: ResolveClaimsInput["requestedClaims"]
+): boolean {
+  const documentCompliance = deriveComplianceFromChecks(
+    model.checks.filter(
+      (check) =>
+        check.checkType !== "sybil_resistant" ||
+        check.source !== "humanity_signal"
+    ),
+    model.compliance.identity.method,
+    model.compliance.policy.birthYearOffset,
+    false
+  );
+  const documentClaims = mapComplianceToClaims(documentCompliance);
+  return Object.entries(documentClaims).some(
+    ([name, value]) =>
+      claims[name] !== value &&
+      (!requestedClaims || requestedClaims.some((claim) => claim.name === name))
+  );
+}
+
 export async function resolveCredentialExpiry({
   userId,
   issuanceContext,
@@ -327,21 +339,17 @@ export async function resolveCredentialExpiry({
   ) {
     return new Date(0);
   }
-  if (!context.humanityEvidence) {
-    return new Date(evidence.expiresAt);
-  }
-
-  const isBound = await bindCredentialStatusToHumanityEvidence({
+  const dependencyRecorded = await recordCredentialHumanityDependency({
     userId,
     evidence: context.humanityEvidence,
     statusListId,
     statusListIndex,
   });
-  if (!isBound) {
+  if (!dependencyRecorded) {
     return new Date(0);
   }
 
-  const humanityExpiry = context.humanityEvidence.expiresAt;
+  const humanityExpiry = context.humanityEvidence?.expiresAt ?? null;
   return new Date(
     Math.min(
       Date.parse(evidence.expiresAt),

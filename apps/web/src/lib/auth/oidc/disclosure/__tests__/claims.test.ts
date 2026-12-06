@@ -3,9 +3,16 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 vi.resetModules();
 
 const mockGetVerificationReadModel = vi.fn();
+const mockLoadVerificationReadModel = vi.fn();
+const mockListActiveHumanityCredentials = vi.fn();
 
 vi.doMock("@/lib/identity/verification/read-model", () => ({
   getVerificationReadModel: mockGetVerificationReadModel,
+  loadVerificationReadModel: mockLoadVerificationReadModel,
+}));
+
+vi.doMock("@/lib/db/queries/humanity", () => ({
+  listActiveHumanityCredentials: mockListActiveHumanityCredentials,
 }));
 
 const {
@@ -14,6 +21,7 @@ const {
   buildProofClaims,
   consentScopesMatchApproved,
   computeConsentReferenceId,
+  resolveCredentialClaimEvidence,
 } = await import("../claims");
 
 function makeModel(overrides: Record<string, unknown> = {}) {
@@ -97,6 +105,45 @@ describe("oidc claim mapping", () => {
       attestation_expires_at: "2030-01-01T00:00:00.000Z",
     });
     expect(claims).not.toHaveProperty("issuer_id");
+  });
+
+  it("binds the level claim if the read model reports a higher level with humanity", async () => {
+    const model = makeModel();
+    const evidence = {
+      id: "humanity-1",
+      updatedAt: "2026-01-02T00:00:00.000Z",
+      expiresAt: null,
+    };
+    mockListActiveHumanityCredentials.mockResolvedValueOnce([evidence]);
+    mockLoadVerificationReadModel.mockResolvedValueOnce({
+      ...model,
+      bundle: {
+        ...model.bundle,
+        validityStatus: "verified",
+        verificationExpiresAt: "2030-01-01T00:00:00.000Z",
+      },
+      compliance: {
+        ...model.compliance,
+        humanity: { proven: true },
+      },
+      checks: [
+        {
+          checkType: "document",
+          passed: true,
+          source: "proof",
+          evidenceRef: "document-1",
+        },
+      ],
+    });
+
+    expect(
+      await resolveCredentialClaimEvidence("user-1", [
+        { name: "verification_level", mandatory: false },
+      ])
+    ).toMatchObject({
+      claims: { verification_level: "documentary_full" },
+      issuanceContext: { humanityEvidence: evidence },
+    });
   });
 
   it("rounds a credential's timestamps down to the start of the UTC day", async () => {

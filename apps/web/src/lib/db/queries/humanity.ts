@@ -7,10 +7,12 @@ import {
   gt,
   isNotNull,
   isNull,
+  lte,
   notExists,
   or,
   type SQL,
   type SQLWrapper,
+  sql,
 } from "drizzle-orm";
 import { cache } from "react";
 
@@ -255,7 +257,23 @@ export async function revokeUnsupportedHumanityCredentialStatuses(
     .where(
       and(
         eq(humanityCredentials.id, credential.humanityEvidenceId),
+        eq(humanityCredentials.userId, credential.userId),
         activeHumanityEvidence(now)
+      )
+    );
+  const identityRevoked = exists(revokedIdentity(credential.userId, executor));
+  // Compare the status allocation time to the loss of evidence so later
+  // sweeps do not revoke new credentials over a past loss.
+  const issuedAt = sql`strftime('%Y-%m-%dT%H:%M:%fZ', ${credential.createdAt} / 1000.0, 'unixepoch')`;
+  const { expiresAt, revokedAt } = humanityCredentials;
+  const lostAt = sql`coalesce(min(${expiresAt}, ${revokedAt}), ${expiresAt}, ${revokedAt})`;
+  const lostEvidence = executor
+    .select({ id: humanityCredentials.id })
+    .from(humanityCredentials)
+    .where(
+      and(
+        eq(humanityCredentials.userId, credential.userId),
+        or(identityRevoked, and(lte(lostAt, now), lte(issuedAt, lostAt)))
       )
     );
 
@@ -265,51 +283,62 @@ export async function revokeUnsupportedHumanityCredentialStatuses(
     .where(
       and(
         eq(credential.status, 0),
-        isNotNull(credential.humanityEvidenceId),
         userId === undefined ? undefined : eq(credential.userId, userId),
         or(
-          notExists(activeEvidence),
-          exists(revokedIdentity(credential.userId, executor))
+          and(
+            isNotNull(credential.humanityEvidenceId),
+            or(notExists(activeEvidence), identityRevoked)
+          ),
+          and(
+            isNull(credential.humanityEvidenceId),
+            isNull(credential.humanityIndependent),
+            exists(lostEvidence)
+          )
         )
       )
     )
     .run();
 }
 
-export async function bindCredentialStatusToHumanityEvidence(args: {
-  evidence: Pick<HumanityCredential, "id" | "updatedAt" | "expiresAt">;
+export async function recordCredentialHumanityDependency(args: {
+  evidence: Pick<HumanityCredential, "id" | "updatedAt" | "expiresAt"> | null;
   statusListId: string;
   statusListIndex: number;
   userId: string;
 }): Promise<boolean> {
   const { evidence, userId, statusListId, statusListIndex } = args;
   const credential = oidc4vciIssuedCredentials;
-  const currentEvidence = db
-    .select({ id: humanityCredentials.id })
-    .from(humanityCredentials)
-    .where(
-      and(
-        eq(humanityCredentials.id, evidence.id),
-        eq(humanityCredentials.updatedAt, evidence.updatedAt),
-        evidence.expiresAt === null
-          ? isNull(humanityCredentials.expiresAt)
-          : eq(humanityCredentials.expiresAt, evidence.expiresAt),
-        activeHumanityCredentialsFilter(userId, new Date().toISOString())
-      )
-    );
+  const currentEvidence =
+    evidence &&
+    db
+      .select({ id: humanityCredentials.id })
+      .from(humanityCredentials)
+      .where(
+        and(
+          eq(humanityCredentials.id, evidence.id),
+          eq(humanityCredentials.updatedAt, evidence.updatedAt),
+          evidence.expiresAt === null
+            ? isNull(humanityCredentials.expiresAt)
+            : eq(humanityCredentials.expiresAt, evidence.expiresAt),
+          activeHumanityCredentialsFilter(userId, new Date().toISOString())
+        )
+      );
 
   // Recheck the revision and bind the status in one write so a concurrent
   // detach either denies issuance or revokes the already-linked entry.
   const result = await db
     .update(credential)
-    .set({ humanityEvidenceId: evidence.id })
+    .set({
+      humanityEvidenceId: evidence?.id ?? null,
+      humanityIndependent: evidence === null ? true : null,
+    })
     .where(
       and(
         eq(credential.userId, userId),
         eq(credential.statusListId, statusListId),
         eq(credential.statusListIndex, statusListIndex),
         eq(credential.status, 0),
-        exists(currentEvidence),
+        currentEvidence ? exists(currentEvidence) : undefined,
         notExists(revokedIdentity(userId, db))
       )
     )

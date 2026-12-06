@@ -107,6 +107,7 @@ describe("revoke procedures", () => {
       groupedCredentials: [],
     });
     mockGetVerificationReadModel.mockResolvedValue({
+      bundle: { validityStatus: "stale" },
       verificationId: "ver-1",
       method: "ocr",
       verifiedAt: "2026-04-20T12:00:00.000Z",
@@ -277,7 +278,7 @@ describe("revoke procedures", () => {
   });
 
   describe("getOverview (admin-only)", () => {
-    it("returns grouped identity, bundle state, and latest validity event for admins", async () => {
+    it("returns the effective bundle status, grouped identity, and latest event for admins", async () => {
       const caller = await createIdentityCaller(
         createSession({ role: "admin" })
       );
@@ -287,7 +288,7 @@ describe("revoke procedures", () => {
       expect(result).toEqual({
         userId: "target-user",
         bundle: {
-          validityStatus: "verified",
+          validityStatus: "stale",
           effectiveVerificationId: "ver-1",
           walletAddress: null,
           policyVersion: "policy-v1",
