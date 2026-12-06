@@ -107,6 +107,7 @@ import {
   type OcrClaimData,
   parseFieldToBigInt,
 } from "@/lib/privacy/zk/proof-verification";
+import { recordProofVerification } from "@/lib/privacy/zk/verification-evidence";
 
 import { protectedProcedure, publicProcedure, router } from "../server";
 
@@ -504,6 +505,7 @@ async function verifyProofInternal(args: {
       noirVersion: circuitMeta.noirVersion,
       circuitHash: circuitMeta.circuitHash,
       circuitId: null,
+      bytecodeHash: null,
       verificationKeyHash: null,
       verificationKeyPoseidonHash: null,
       bbVersion,
@@ -1025,6 +1027,36 @@ const storeProofProcedure = protectedProcedure
       });
     }
 
+    if (
+      !(
+        result.bbVersion &&
+        result.verificationKeyHash &&
+        result.bytecodeHash &&
+        result.circuitId
+      )
+    ) {
+      throw new TRPCError({
+        code: "INTERNAL_SERVER_ERROR",
+        message: "Missing verifier provenance for the verified proof",
+      });
+    }
+    const proofHash = computeProofHash({
+      proof: input.proof,
+      publicInputs: input.publicSignals,
+      policyVersion: POLICY_VERSION,
+    });
+    const verificationEvidence = recordProofVerification(
+      { library: "@aztec-foundation/bb.js", version: result.bbVersion },
+      [
+        {
+          circuitId: result.circuitId,
+          circuitVersion: result.bytecodeHash,
+          proofHash,
+          verificationKeyHash: result.verificationKeyHash,
+        },
+      ]
+    );
+
     const challenge = await consumeChallenge(nonceHex, input.circuitType, {
       userId: ctx.userId,
       msgSender: ctx.userId,
@@ -1039,12 +1071,6 @@ const storeProofProcedure = protectedProcedure
     }
 
     const proofId = crypto.randomUUID();
-    const proofHash = computeProofHash({
-      proof: input.proof,
-      publicInputs: input.publicSignals,
-      policyVersion: POLICY_VERSION,
-    });
-
     await db.transaction(async (tx) => {
       await withSpan(
         "db.insert_proof_artifact",
@@ -1060,6 +1086,7 @@ const storeProofProcedure = protectedProcedure
               proofType: input.circuitType,
               proofHash,
               proofPayload: input.proof,
+              verificationEvidence,
               publicInputs: JSON.stringify(input.publicSignals),
               generationTimeMs: input.generationTimeMs,
               nonce: nonceHex,

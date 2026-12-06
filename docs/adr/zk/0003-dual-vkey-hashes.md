@@ -24,6 +24,8 @@ Chosen option: compute and persist both Poseidon2 and SHA-256 vkey hashes.
 
 We store `verificationKeyPoseidonHash` as the canonical registry-compatible identity and keep `verificationKeyHash` (SHA-256) for ops and auditability.
 
+Verification records bind each accepted key to the circuit revision, verifier implementation, verification time, and freshness deadline. This allows operators to find identities that relied on a retired verifier. The verifier records the key it actually used. For a ZKPassport Solidity verification, the contract selects the key by hash and the record identifies the chain state used for that call. See [Verification evidence and retirement](<../../(protocols)/zk-architecture.md#verification-evidence-and-retirement>).
+
 ### Expected Consequences
 
 * Slightly more compute at vkey derivation time and a small storage increase.
@@ -39,3 +41,7 @@ We store `verificationKeyPoseidonHash` as the canonical registry-compatible iden
 ## More Information
 
 * Related changes: server verifier returns and persists both hashes.
+
+## Revision history
+
+* 2026-12-06. Record versioned Noir and NFC evidence and define when verifier retirement requires fresh proof.

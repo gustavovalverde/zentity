@@ -1,3 +1,5 @@
+import type { ProofVerificationEvidence } from "@/lib/privacy/zk/verification-evidence";
+
 import { sql } from "drizzle-orm";
 import {
   foreignKey,
@@ -445,6 +447,9 @@ export const identityVerificationSessions = sqliteTable(
     proofScope: text("proof_scope").notNull(),
     proofBinding: text("proof_binding").notNull(),
     queryHash: text("query_hash").notNull(),
+    verificationEvidence: text("verification_evidence", {
+      mode: "json",
+    }).$type<ProofVerificationEvidence>(),
     createdAt: integer("created_at").notNull(),
     expiresAt: integer("expires_at").notNull(),
     consumedAt: integer("consumed_at"),

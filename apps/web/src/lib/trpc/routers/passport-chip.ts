@@ -298,7 +298,7 @@ export const passportChipRouter = router({
         NULLIFIER_SEED_SOURCE.NFC
       );
 
-      const now = new Date().toISOString();
+      const now = verifyResult.evidence.verifiedAt;
 
       // Re-verify for vault: reuse existing verification, skip creation
       const verificationId = isReVerifyForVault
@@ -386,8 +386,7 @@ export const passportChipRouter = router({
                 verified: true,
                 policyVersion: POLICY_VERSION,
                 metadata: JSON.stringify({
-                  vkeyHash: proofResult.vkeyHash,
-                  version: proofResult.version,
+                  verificationSessionId: verificationSession.id,
                   requestId: input.requestId,
                 }),
               },
@@ -416,6 +415,7 @@ export const passportChipRouter = router({
           await consumeIdentityVerificationSession(
             {
               id: verificationSession.id,
+              verificationEvidence: verifyResult.evidence,
               requestId: input.requestId,
               verificationId,
             },
@@ -452,6 +452,7 @@ export const passportChipRouter = router({
       if (isReVerifyForVault) {
         await consumeIdentityVerificationSession({
           id: verificationSession.id,
+          verificationEvidence: verifyResult.evidence,
           requestId: input.requestId,
           verificationId,
         });

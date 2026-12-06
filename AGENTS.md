@@ -353,6 +353,8 @@ NFC chip path: `documentVerified` always true; `livenessVerified`/`ageVerified`/
 4. **Nullifier check** → `chipNullifier` (translated at the ZKPassport SDK boundary from the SDK-external `uniqueIdentifier`) prevents duplicate passport registrations across accounts
 5. **FHE Encryption** → Same as OCR path; synthetic liveness score (1.0) from physical chip possession
 
+Stored Noir proof artifacts and consumed NFC sessions record the circuit revisions, verification keys, verifier, verification time, and expiry. See [Verification evidence and retirement](<docs/(protocols)/zk-architecture.md#verification-evidence-and-retirement>).
+
 **Blockchain (optional)** → After verification, users can attest on-chain via `trpc.attestation.*`
 
 All API calls from the client use tRPC (`trpc.zk.*`, `trpc.liveness.*`, `trpc.attestation.*`, etc.).

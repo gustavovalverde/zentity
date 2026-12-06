@@ -1,5 +1,7 @@
 import type { ProofResult, QueryResult } from "@zkpassport/utils";
 
+import { createHash } from "node:crypto";
+
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import fixture from "./fixtures/zkpassport-outer-count-5-v0.22.0.json" with {
@@ -74,6 +76,29 @@ describe("ZKPassport verifier with a real outer proof", () => {
       expect(result.queryResultErrors).toBeUndefined();
       expect(result.verified).toBe(true);
       expect(result.chipNullifier).toBe(FIXTURE_NULLIFIER);
+      expect(result).toMatchObject({
+        evidence: {
+          version: 1,
+          proofSystem: "UltraHonk",
+          verifier: { library: "@aztec-foundation/bb.js", version: "6.0.0" },
+          verifiedAt: new Date(fixture.nowTimestamp * 1000).toISOString(),
+          expiresAt: new Date(
+            (fixture.nowTimestamp + 365 * 86_400) * 1000
+          ).toISOString(),
+          circuits: [
+            {
+              circuitId: fixture.proof.name,
+              circuitVersion: "0.22.0",
+              verificationKeyHash: createHash("sha256")
+                .update(Buffer.from(fixture.vkey, "base64"))
+                .digest("hex"),
+              proofHash: createHash("sha256")
+                .update(fixture.proof.proof)
+                .digest("hex"),
+            },
+          ],
+        },
+      });
     },
     BB_TIMEOUT_MS
   );
@@ -86,6 +111,7 @@ describe("ZKPassport verifier with a real outer proof", () => {
       const result = await verify(fixture.proof as ProofResult);
 
       expect(result.verified).toBe(false);
+      expect(result).not.toHaveProperty("evidence");
       expect(result.queryResultErrors).toHaveProperty(
         "outer.date.message",
         "Proof date is in the future"
@@ -106,6 +132,7 @@ describe("ZKPassport verifier with a real outer proof", () => {
 
       expect(result.queryResultErrors).toBeUndefined();
       expect(result.verified).toBe(false);
+      expect(result).not.toHaveProperty("evidence");
       expect(result.chipNullifier).toBeUndefined();
     },
     BB_TIMEOUT_MS

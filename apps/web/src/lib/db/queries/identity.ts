@@ -18,7 +18,7 @@ import { and, desc, eq, isNull, ne } from "drizzle-orm";
 import { cache } from "react";
 
 import { POLICY_VERSION } from "@/lib/blockchain/attestation/policy";
-import { computeFreshnessDeadline } from "@/lib/identity/validity/freshness";
+import { computeFreshnessDeadline } from "@/lib/identity/validity/freshness-deadline";
 import { recordValidityTransition } from "@/lib/identity/validity/transition";
 import { computeDedupKey } from "@/lib/identity/verification/dedup";
 import {
@@ -90,20 +90,33 @@ export async function consumeIdentityVerificationSession(
   params: {
     id: string;
     requestId: string;
+    verificationEvidence: NonNullable<
+      IdentityVerificationSession["verificationEvidence"]
+    >;
     verificationId: string;
   },
   executor: DbExecutor = db
 ): Promise<void> {
-  await executor
+  const row = await executor
     .update(identityVerificationSessions)
     .set({
       requestId: params.requestId,
+      verificationEvidence: params.verificationEvidence,
       status: "verified",
       consumedAt: Date.now(),
       verificationId: params.verificationId,
     })
-    .where(eq(identityVerificationSessions.id, params.id))
-    .run();
+    .where(
+      and(
+        eq(identityVerificationSessions.id, params.id),
+        isNull(identityVerificationSessions.consumedAt)
+      )
+    )
+    .returning({ id: identityVerificationSessions.id })
+    .get();
+  if (!row) {
+    throw new Error("Passport chip verification session already used");
+  }
 }
 
 function deriveBundleValidityStatusFromVerifications(

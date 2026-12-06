@@ -88,6 +88,7 @@ vi.mock("@/lib/privacy/primitives/barretenberg", () => ({
 vi.mock("viem", () => ({
   createPublicClient: vi.fn(() => ({
     readContract: mockReadContract,
+    getBlock: async () => ({ hash: "0xblock" }),
   })),
   http: vi.fn((url: string) => url),
 }));
@@ -124,7 +125,7 @@ interface VerifierTestApi {
     scope?: string;
     validity?: number;
     devMode?: boolean;
-  }) => Promise<boolean>;
+  }) => Promise<unknown>;
 }
 
 async function getVerifierModule() {
@@ -219,7 +220,8 @@ describe("zkpassport-verifier root validation", () => {
       abi: [],
       functionName: "verify",
     });
-    mockGetSolidityVerifierParameters.mockReturnValue({ proof: "payload" });
+    const params = { proofVerificationData: { vkeyHash: "0xabc" } };
+    mockGetSolidityVerifierParameters.mockReturnValue(params);
     mockReadContract.mockResolvedValue([true]);
 
     const testApi = await getTestApi();
@@ -239,7 +241,20 @@ describe("zkpassport-verifier root validation", () => {
         validity: 600,
         devMode: true,
       })
-    ).resolves.toBe(true);
+    ).resolves.toMatchObject({
+      verifier: {
+        chainId: 11_155_111,
+        blockHash: "0xblock",
+        contract: "0x1D000001000EFD9a6371f4d90bB8920D5431c0D8",
+      },
+      circuits: [
+        {
+          circuitVersion: "1.0.0",
+          verificationKeyHash: "0xabc",
+          circuitId: "outer_evm:0xabc",
+        },
+      ],
+    });
 
     expect(mockGetSolidityVerifierParameters).toHaveBeenCalledWith({
       proof,
@@ -252,7 +267,9 @@ describe("zkpassport-verifier root validation", () => {
       address: "0x1D000001000EFD9a6371f4d90bB8920D5431c0D8",
       abi: [],
       functionName: "verify",
-      args: [{ proof: "payload" }],
+      args: [params],
+      blockHash: "0xblock",
+      requireCanonical: true,
     });
   });
 });
@@ -522,6 +539,9 @@ describe("zkpassport-verifier proof sets", () => {
     expect(result.queryResultErrors).toBeUndefined();
     expect(result.verified).toBe(true);
     expect(result.chipNullifier).toBe(NULLIFIER.toString(10));
+    expect(result).toMatchObject({
+      evidence: { verifier: { library: "@aztec/bb.js", version: "5.3.0" } },
+    });
     expect(mockVerifyProofV5).toHaveBeenCalledTimes(proofs.length);
     expect(mockVerifyProofV6).not.toHaveBeenCalled();
   });

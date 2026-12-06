@@ -24,6 +24,8 @@ import type {
   QueryResult,
 } from "@zkpassport/utils";
 
+import { createHash } from "node:crypto";
+
 import {
   BackendType as BackendTypeV5,
   Barretenberg as BarretenbergV5,
@@ -93,6 +95,13 @@ import { env } from "@/env";
 import { logger } from "@/lib/logging/logger";
 import { getBarretenberg } from "@/lib/privacy/primitives/barretenberg";
 
+import {
+  type ProofVerificationEvidence,
+  recordProofVerification,
+  type VerifiedCircuit,
+} from "./verification-evidence";
+import { readInstalledVersion } from "./version-check";
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -107,13 +116,15 @@ interface VerifyParams {
   validity?: number;
 }
 
-interface VerifyResult {
+type VerifyResult = (
+  | { verified: true; evidence: ProofVerificationEvidence }
+  | { verified: false }
+) & {
   chipNullifier: string | undefined;
   chipNullifierType: NullifierType | undefined;
   queryResultErrors: Record<string, unknown> | undefined;
   verificationTimeMs: number;
-  verified: boolean;
-}
+};
 
 interface RootCacheEntry {
   expiresAt: number;
@@ -2670,7 +2681,7 @@ async function verifyProofCryptographic(
   backend: ProofVerifier,
   circuitVersion: string,
   chainId: number
-): Promise<boolean> {
+): Promise<VerifiedCircuit | null> {
   const name = proof.name ?? "";
   const proofHex = proof.proof ?? "";
   try {
@@ -2680,11 +2691,19 @@ async function verifyProofCryptographic(
     );
     const vk = await getCachedVk(name, manifest, chainId);
     const proofBytes = Buffer.from(proofData.proof.join(""), "hex");
-    return await backend.verifyProof({
+    const valid = await backend.verifyProof({
       proof: proofBytes,
       publicInputs: proofData.publicInputs,
       verificationKey: new Uint8Array(vk),
     });
+    return valid
+      ? {
+          circuitId: name,
+          circuitVersion,
+          proofHash: createHash("sha256").update(proofHex).digest("hex"),
+          verificationKeyHash: createHash("sha256").update(vk).digest("hex"),
+        }
+      : null;
   } catch (error) {
     logger.warn(
       {
@@ -2693,7 +2712,7 @@ async function verifyProofCryptographic(
       },
       "ZKPassport proof verification threw for a circuit"
     );
-    return false;
+    return null;
   }
 }
 
@@ -2703,7 +2722,7 @@ async function verifyOuterEvmProofOnChain(params: {
   proof: ProofResult;
   scope?: string;
   validity?: number;
-}): Promise<boolean> {
+}): Promise<ProofVerificationEvidence | null> {
   try {
     const [{ ZKPassport }, { createPublicClient, http }, { mainnet, sepolia }] =
       await Promise.all([
@@ -2743,13 +2762,43 @@ async function verifyOuterEvmProofOnChain(params: {
       solidityParams.devMode = params.devMode;
     }
     const verifierParams = sdk.getSolidityVerifierParameters(solidityParams);
+    const block = await client.getBlock({ blockTag: "latest" });
     const result = await client.readContract({
+      blockHash: block.hash,
+      requireCanonical: true,
       address,
       abi,
       functionName,
       args: [verifierParams],
     });
-    return Array.isArray(result) ? Boolean(result[0]) : false;
+    if (
+      !(
+        Array.isArray(result) &&
+        result[0] === true &&
+        params.proof.version &&
+        params.proof.proof
+      )
+    ) {
+      return null;
+    }
+    const verificationKeyHash = verifierParams.proofVerificationData.vkeyHash;
+    return recordProofVerification(
+      {
+        contract: address,
+        chainId: chainIdForDevMode(isDev),
+        blockHash: block.hash,
+      },
+      [
+        {
+          circuitId: `outer_evm:${verificationKeyHash}`,
+          circuitVersion: params.proof.version,
+          proofHash: createHash("sha256")
+            .update(params.proof.proof)
+            .digest("hex"),
+          verificationKeyHash,
+        },
+      ]
+    );
   } catch (error) {
     logger.warn(
       {
@@ -2758,7 +2807,7 @@ async function verifyOuterEvmProofOnChain(params: {
       },
       "ZKPassport outer_evm proof verification threw"
     );
-    return false;
+    return null;
   }
 }
 
@@ -2771,7 +2820,7 @@ async function verifyProofsCryptographic(params: {
   scope?: string;
   signal: AbortSignal;
   validity?: number;
-}): Promise<boolean> {
+}): Promise<ProofVerificationEvidence | null> {
   const { chainId, circuitVersion, proofs, signal } = params;
   // An outer_evm proof always comes alone and is verified on-chain
   const [onlyProof] = proofs;
@@ -2786,32 +2835,37 @@ async function verifyProofsCryptographic(params: {
   }
 
   const manifest = await getCachedManifest(circuitVersion, chainId);
-  return withVerifierBackend(
-    getBarretenbergGeneration(circuitVersion),
-    signal,
-    async (backend) => {
-      for (const proof of proofs) {
-        if (signal.aborted) {
-          throw new Error(VERIFICATION_TIMEOUT_MESSAGE);
-        }
-        const proofValid = await verifyProofCryptographic(
-          proof,
-          manifest,
-          backend,
-          circuitVersion,
-          chainId
-        );
-        if (!proofValid) {
-          logger.warn(
-            { proofName: proof.name ?? "" },
-            "ZKPassport cryptographic verification failed for a proof"
-          );
-          return false;
-        }
+  const generation = getBarretenbergGeneration(circuitVersion);
+  const library =
+    generation === "v6" ? "@aztec-foundation/bb.js" : "@aztec/bb.js";
+  const version = readInstalledVersion(library);
+  if (!version) {
+    throw new Error(`Cannot resolve verifier version for ${library}`);
+  }
+  return withVerifierBackend(generation, signal, async (backend) => {
+    const circuits: VerifiedCircuit[] = [];
+    for (const proof of proofs) {
+      if (signal.aborted) {
+        throw new Error(VERIFICATION_TIMEOUT_MESSAGE);
       }
-      return true;
+      const circuit = await verifyProofCryptographic(
+        proof,
+        manifest,
+        backend,
+        circuitVersion,
+        chainId
+      );
+      if (!circuit) {
+        logger.warn(
+          { proofName: proof.name ?? "" },
+          "ZKPassport cryptographic verification failed for a proof"
+        );
+        return null;
+      }
+      circuits.push(circuit);
     }
-  );
+    return recordProofVerification({ library, version }, circuits);
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -2949,8 +3003,9 @@ export async function verifyZkPassportProofs(
         );
       }
     }
+    let evidence: ProofVerificationEvidence | null = null;
     if (verified) {
-      verified = await verifyProofsCryptographic({
+      evidence = await verifyProofsCryptographic({
         chainId,
         circuitVersion,
         devMode,
@@ -2961,6 +3016,7 @@ export async function verifyZkPassportProofs(
         ...(validity === undefined ? {} : { validity }),
       });
     }
+    verified = evidence !== null;
     const queryResultErrors =
       Object.keys(errors).length > 0 ? errors : undefined;
 
@@ -2976,7 +3032,9 @@ export async function verifyZkPassportProofs(
     );
 
     return {
-      verified,
+      ...(evidence
+        ? { verified: true as const, evidence }
+        : { verified: false as const }),
       chipNullifier: verified ? nullifier : undefined,
       chipNullifierType: verified ? nullifierType : undefined,
       queryResultErrors,

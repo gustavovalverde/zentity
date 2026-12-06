@@ -147,6 +147,19 @@ const mockProofs = [
   { proof: "0xproof2", vkeyHash: "0xvkey2", index: 1, total: 2 },
 ];
 
+const chipEvidence = {
+  version: 1,
+  proofSystem: "UltraHonk",
+  verifiedAt: new Date().toISOString(),
+  expiresAt: new Date(Date.now() + 365 * 86_400_000).toISOString(),
+  verifier: { library: "@aztec-foundation/bb.js", version: "6.0.0" },
+  circuits: mockProofs.map((_, index) => ({
+    circuitId: `circuit-${index}`,
+    circuitVersion: "0.23.0",
+    verificationKeyHash: `key-hash-${index}`,
+    proofHash: `proof-hash-${index}`,
+  })),
+};
 const bundleWithFhe = { fheKeyId: "fhe-key-123", fheStatus: "complete" };
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
 
@@ -189,6 +202,7 @@ describe("passportChip.submitResult", () => {
     mockVerify.mockResolvedValue({
       verified: true,
       chipNullifier: verifiedNullifier,
+      evidence: chipEvidence,
     });
     mockCreateIdentityVerificationSession.mockImplementation(
       async (data) => data
@@ -556,6 +570,13 @@ describe("passportChip.submitResult", () => {
       expect.anything()
     );
 
+    expect(mockConsumeIdentityVerificationSession).toHaveBeenCalledWith(
+      expect.objectContaining({
+        verificationEvidence: chipEvidence,
+        verificationId: result.verificationId,
+      }),
+      expect.anything()
+    );
     // Commitments are SHA-256 hashes, not raw PII
     const call = mockCreateVerification.mock.calls[0]?.[0];
     expect(call.nameCommitment).toMatch(SHA256_HEX_RE);
@@ -820,6 +841,12 @@ describe("passportChip.submitResult", () => {
 
     expect(result.chipVerified).toBe(true);
     expect(result.verificationId).toBe("existing-verification-id");
+    expect(mockConsumeIdentityVerificationSession).toHaveBeenCalledWith(
+      expect.objectContaining({
+        verificationEvidence: chipEvidence,
+        verificationId: result.verificationId,
+      })
+    );
     // Should NOT create a new verification or signed claim
     expect(mockCreateVerification).not.toHaveBeenCalled();
     expect(mockInsertSignedClaim).not.toHaveBeenCalled();

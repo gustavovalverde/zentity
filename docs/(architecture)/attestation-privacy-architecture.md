@@ -274,7 +274,7 @@ The diagram above shows cardinality only. The Drizzle schema is the authoritativ
 Two tables carry security-critical binding state:
 
 - `credential_binding_commitments` stores credential-confirmed identity-binding commitments for FHE key secrets. These rows are consulted by identity proof verification; `secret_wrappers` are not.
-- `identity_verification_sessions` stores short-lived NFC proof sessions. Each row carries the expected provider/method, stable proof scope, one-time proof binding, query-profile hash, expiry, and consumption metadata.
+- `identity_verification_sessions` stores short-lived NFC proof sessions. Each row carries the expected provider/method, stable proof scope, one-time proof binding, query-profile hash, expiry, and consumption metadata. A consumed session keeps the verifier, circuit and key revisions, proof hashes, verification time, and evidence expiry.
 
 ---
 

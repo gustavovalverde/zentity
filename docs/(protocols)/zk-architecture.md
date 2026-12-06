@@ -117,6 +117,22 @@ The re-auth dialog blocks proof generation until credential material is availabl
 
 See [Tamper Model](<../(architecture)/tamper-model.md>) for integrity rules and [Attestation & Privacy Architecture](<../(architecture)/attestation-privacy-architecture.md>) for data classification.
 
+### Verification evidence and retirement
+
+A stored Noir proof carries a version 1 `verification_evidence` record in `proof_artifacts`. A successful NFC chip session carries one record for its entire proof set in `identity_verification_sessions`, linked to the identity by `verification_id`. Each circuit entry includes the hash used by its proof artifact. A repeat chip read to recover the profile vault records the new check on its own session and preserves the identity's original verification date.
+
+Each record identifies the proof system, the server verification time in UTC, the evidence expiry, and the verifier that accepted the proof. The circuit and key identifiers depend on the verification path.
+
+| Path | Circuit and key | Verifier |
+|------|-----------------|----------|
+| Browser Noir | The circuit ID is `ultrahonk:<key SHA-256>`. The circuit revision is the SHA-256 of the compiled artifact's base64 bytecode string. | Installed `@aztec-foundation/bb.js` version |
+| ZKPassport with bb.js | Registry circuit name, circuit release, and SHA-256 of the verification key bytes used | Installed `@aztec/bb.js` or `@aztec-foundation/bb.js` version |
+| ZKPassport `outer_evm` | Circuit release and the key hash accepted by the Solidity verifier. The circuit ID is `outer_evm:<key hash>`. | Chain ID, wrapper contract address, and canonical block hash used for the call |
+
+Evidence expires 365 days after the server verifies the proof, using the identity freshness interval. The identity freshness job marks due bundles stale using their own verification deadlines. Replaying a historical proof or reopening the vault does not renew an identity. Renewal requires a fresh identity verification.
+
+Before replacing a verifier, identify affected verification IDs in both tables by verifier, circuit revision, and key hash. Recheck retained Noir proof bytes and public inputs with a trusted compatible verifier. For NFC sessions, request a new chip read when the original disclosures and request context are needed. If a verifier or key loses trust, revoke each affected current identity through the existing admin revocation flow and require fresh proof before restoring it. Apply the same rule to legacy records with missing provenance. Preserve historical timestamps and evidence when replacing a verification.
+
 ## Performance & UX Notes
 
 - Proof generation runs in a **Web Worker** to avoid UI blocking.

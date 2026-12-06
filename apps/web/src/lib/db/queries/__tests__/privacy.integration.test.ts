@@ -25,6 +25,7 @@ import {
 } from "@/lib/db/schema/privacy";
 import { getCiphertextHmacKey } from "@/lib/privacy/primitives/derived-keys";
 import { encodeAad } from "@/lib/privacy/primitives/symmetric";
+import { recordProofVerification } from "@/lib/privacy/zk/verification-evidence";
 import { createTestUser, resetDatabase } from "@/test-utils/db-test-utils";
 
 function expectedHash(
@@ -186,6 +187,36 @@ describe("crypto queries", () => {
       proofPayload: null,
       nonce: null,
     });
+  });
+
+  it("round-trips the verifier and circuit revision of a stored Noir proof", async () => {
+    const userId = await createTestUser();
+    const verificationEvidence = recordProofVerification(
+      { library: "@aztec-foundation/bb.js", version: "6.0.0" },
+      [
+        {
+          circuitId: "ultrahonk:key",
+          circuitVersion: "bytecode",
+          verificationKeyHash: "key",
+          proofHash: "proof",
+        },
+      ]
+    );
+    await insertProofArtifact({
+      id: "verified-proof",
+      userId,
+      verified: true,
+      proofType: "doc_validity",
+      proofSystem: "noir_ultrahonk",
+      proofHash: "proof",
+      verificationEvidence,
+    });
+    const artifact = await db
+      .select()
+      .from(proofArtifacts)
+      .where(eq(proofArtifacts.id, "verified-proof"))
+      .get();
+    expect(artifact?.verificationEvidence).toEqual(verificationEvidence);
   });
 
   it("returns the wrapper row from an upsert, inserted or updated", async () => {

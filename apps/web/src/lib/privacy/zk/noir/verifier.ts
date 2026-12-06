@@ -62,6 +62,7 @@ interface NoirVerifyInput {
 
 interface NoirVerifyResult {
   bbVersion: string | null;
+  bytecodeHash: string | null;
   circuitHash: string | null;
   circuitId: string | null;
   circuitType: ProofType;
@@ -421,6 +422,7 @@ export async function verifyNoirProof(
         noirVersion: identity.noirVersion,
         circuitHash: identity.circuitHash,
         circuitId: identity.circuitId,
+        bytecodeHash: identity.bytecodeHash,
         verificationKeyHash: identity.verificationKeyHash,
         verificationKeyPoseidonHash: identity.verificationKeyPoseidonHash,
         bbVersion,
@@ -461,6 +463,7 @@ export async function verifyNoirProof(
       noirVersion: identity.noirVersion,
       circuitHash: identity.circuitHash,
       circuitId: identity.circuitId,
+      bytecodeHash: identity.bytecodeHash,
       verificationKeyHash: identity.verificationKeyHash,
       verificationKeyPoseidonHash: identity.verificationKeyPoseidonHash,
       bbVersion,

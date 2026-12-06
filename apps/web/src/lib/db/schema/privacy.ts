@@ -1,3 +1,5 @@
+import type { ProofVerificationEvidence } from "@/lib/privacy/zk/verification-evidence";
+
 import {
   blob,
   index,
@@ -53,6 +55,9 @@ export const proofArtifacts = sqliteTable(
     proofType: text("proof_type").notNull(),
     proofHash: text("proof_hash").notNull(),
     proofPayload: text("proof_payload"),
+    verificationEvidence: text("verification_evidence", {
+      mode: "json",
+    }).$type<ProofVerificationEvidence>(),
     publicInputs: text("public_inputs"),
     verified: integer("verified", { mode: "boolean" }).default(false),
     generationTimeMs: integer("generation_time_ms"),

@@ -264,10 +264,11 @@ describe("proof router replay and context binding", () => {
       circuitType: "identity_binding",
       noirVersion: null,
       circuitHash: null,
-      circuitId: null,
-      verificationKeyHash: null,
+      circuitId: "ultrahonk:vk",
+      bytecodeHash: "bytecode",
+      verificationKeyHash: "vk",
       verificationKeyPoseidonHash: null,
-      bbVersion: null,
+      bbVersion: "6.0.0",
     });
     mockGetProofSessionById.mockResolvedValue({
       id: proofSessionId,
@@ -744,6 +745,26 @@ describe("proof router replay and context binding", () => {
       verificationId: "ver-2",
     });
 
+    expect(mockInsertProofArtifact).toHaveBeenCalledWith(
+      expect.objectContaining({
+        verificationEvidence: {
+          version: 1,
+          proofSystem: "UltraHonk",
+          verifiedAt: expect.any(String),
+          expiresAt: expect.any(String),
+          verifier: { library: "@aztec-foundation/bb.js", version: "6.0.0" },
+          circuits: [
+            {
+              circuitId: "ultrahonk:vk",
+              circuitVersion: "bytecode",
+              verificationKeyHash: "vk",
+              proofHash: expect.any(String),
+            },
+          ],
+        },
+      }),
+      expect.anything()
+    );
     expect(mockMaterializeVerificationChecks).toHaveBeenCalledWith(
       "user-123",
       "ver-2",
