@@ -20,6 +20,11 @@ import {
   encryptedSecrets,
 } from "@/lib/db/schema/privacy";
 import { generateRecoveryKey } from "@/lib/privacy/credentials/recovery-key";
+import {
+  computeSecretBlobRef,
+  readSecretBlob,
+} from "@/lib/privacy/secrets/storage.server";
+import { receiveSecretBlob } from "@/lib/privacy/secrets/uploads.server";
 import { secretsRouter } from "@/lib/trpc/routers/secrets";
 import {
   createTestSession,
@@ -31,7 +36,6 @@ import { TestAuthenticator } from "@/test-utils/webauthn-test-utils";
 const state = vi.hoisted(() => ({
   userId: "",
   sessionId: "",
-  blobs: new Map<string, Uint8Array>(),
   signInPasskey: vi.fn(),
 }));
 
@@ -96,25 +100,31 @@ vi.mock("@/lib/auth/auth-client", () => ({
 }));
 
 vi.mock("@/lib/privacy/secrets/storage", () => ({
-  uploadSecretBlob: (params: { secretId: string; payload: Uint8Array }) => {
-    state.blobs.set(params.secretId, params.payload);
-    return Promise.resolve({
-      blobRef: crypto
-        .createHash("sha256")
-        .update(params.secretId)
-        .digest("hex"),
-      blobHash: crypto
-        .createHash("sha256")
-        .update(params.payload)
-        .digest("hex"),
-      blobSize: params.payload.byteLength,
+  uploadSecretBlob: async ({
+    secretId,
+    payload,
+  }: {
+    secretId: string;
+    payload: Uint8Array<ArrayBuffer>;
+  }) => {
+    const upload = await receiveSecretBlob({
+      secretId,
+      userId: state.userId,
+      body: new Blob([payload]).stream(),
     });
+    if (!upload) {
+      throw new Error("Vault upload failed.");
+    }
+    return upload;
   },
-  downloadSecretBlob: (secretId: string) => {
-    const blob = state.blobs.get(secretId);
-    return blob
-      ? Promise.resolve(blob)
-      : Promise.reject(new Error("Encrypted secret blob is missing."));
+  downloadSecretBlob: async (secretId: string) => {
+    const blob = await readSecretBlob({
+      blobRef: computeSecretBlobRef(secretId),
+    });
+    if (!blob) {
+      throw new Error("Encrypted secret blob is missing.");
+    }
+    return new Response(blob).bytes();
   },
 }));
 
@@ -173,7 +183,6 @@ async function unlockOrThrow(material: Parameters<typeof unlockVaultKey>[0]) {
 describe("vault recovery", () => {
   beforeEach(async () => {
     await resetDatabase();
-    state.blobs.clear();
     state.userId = await createTestUser();
     state.sessionId = (await createTestSession(state.userId)).sessionId;
   });

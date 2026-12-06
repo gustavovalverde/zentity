@@ -22,7 +22,7 @@ import {
   bytesToBase64Url,
   sha256Hex,
 } from "@/lib/privacy/primitives/symmetric";
-import { computeSecretBlobRef } from "@/lib/privacy/secrets/storage.server";
+import { receiveSecretBlob } from "@/lib/privacy/secrets/uploads.server";
 import {
   deriveBindingSecret,
   prepareBindingProofInputs,
@@ -131,12 +131,18 @@ async function enrollWithRecoveryKey(
 ): Promise<string> {
   const secretId = crypto.randomUUID();
   const verifier = await deriveRecoveryKeyVerifier(ORIGINAL_KEY, userId);
+  const upload = await receiveSecretBlob({
+    secretId,
+    userId,
+    body: new Blob(["encrypted"]).stream(),
+  });
+  if (!upload) {
+    throw new Error("Vault upload failed.");
+  }
   await secretsRouter.createCaller(context(userId, sessionId)).storeSecret({
     secretId,
     secretType: "fhe_keys",
-    blobRef: computeSecretBlobRef(secretId),
-    blobHash: "a".repeat(64),
-    blobSize: 1,
+    ...upload,
     wrappedDek: WRAPPED_DEK,
     credentialId: RECOVERY_KEY,
     kekSource: "recovery_key",

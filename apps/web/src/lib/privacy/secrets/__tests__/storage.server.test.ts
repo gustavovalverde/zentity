@@ -11,7 +11,11 @@ const blobDir = vi.hoisted(() => {
 
 vi.mock("@/env", () => ({ env: { SECRET_BLOB_DIR: blobDir } }));
 
-import { writeSecretBlob } from "../storage.server";
+import {
+  computeSecretBlobRef,
+  openSecretBlobForWrite,
+  writeSecretBlob,
+} from "../storage.server";
 
 function body(text: string): ReadableStream<Uint8Array> {
   return new Response(text).body as ReadableStream<Uint8Array>;
@@ -25,14 +29,17 @@ describe("writeSecretBlob", () => {
   it("replaces an existing blob for the same secret", async () => {
     const secretId = crypto.randomUUID();
 
-    const first = await writeSecretBlob({ secretId, body: body("first") });
-    const second = await writeSecretBlob({ secretId, body: body("second") });
+    const blobRef = computeSecretBlobRef(secretId);
+    await writeSecretBlob(await openSecretBlobForWrite(blobRef), body("first"));
+    const second = await writeSecretBlob(
+      await openSecretBlobForWrite(blobRef),
+      body("second")
+    );
 
-    expect(second.blobRef).toBe(first.blobRef);
     expect(second.blobSize).toBe(6);
-    await expect(
-      readFile(`${blobDir}/${second.blobRef}.bin`, "utf8")
-    ).resolves.toBe("second");
-    await expect(readdir(blobDir)).resolves.toEqual([`${second.blobRef}.bin`]);
+    await expect(readFile(`${blobDir}/${blobRef}.bin`, "utf8")).resolves.toBe(
+      "second"
+    );
+    await expect(readdir(blobDir)).resolves.toEqual([`${blobRef}.bin`]);
   });
 });

@@ -18,7 +18,6 @@ import {
   notifyRecoveryFactorChange,
   type RecoveryFactorChange,
 } from "@/lib/auth/recovery-factors";
-import { db } from "@/lib/db/connection";
 import { clearIdentityBundleFheKey } from "@/lib/db/queries/identity";
 import {
   deleteVaultSecrets,
@@ -49,10 +48,15 @@ import {
 } from "@/lib/privacy/secrets/catalog";
 import {
   computeSecretBlobRef,
-  deleteSecretBlob,
   getSecretBlobMaxBytes,
   isValidSecretBlobRef,
 } from "@/lib/privacy/secrets/storage.server";
+import {
+  claimSecretUpload,
+  deleteRetiredSecretBlob,
+  discardPendingSecretUpload,
+  runSecretBlobTransaction,
+} from "@/lib/privacy/secrets/uploads.server";
 import { getVaultAccess } from "@/lib/privacy/secrets/vault-access";
 
 import {
@@ -247,6 +251,7 @@ export const secretsRouter = router({
         await requireRecoveryFactorChange(ctx, "recovery_key");
       }
       const isRoot = input.secretType === VAULT_ROOT_SECRET_TYPE;
+      const upload = { secretId: input.secretId, userId: ctx.userId };
       const { replaceVaultRootId } = input;
       if (replaceVaultRootId) {
         if (!isRoot) {
@@ -256,6 +261,9 @@ export const secretsRouter = router({
           });
         }
         if (replaceVaultRootId === input.secretId) {
+          await runSecretBlobTransaction((tx) =>
+            discardPendingSecretUpload(tx, upload)
+          );
           throw new TRPCError({
             code: "CONFLICT",
             message: "A replacement vault needs a new secret ID.",
@@ -267,10 +275,16 @@ export const secretsRouter = router({
       }
 
       const metadata = input.metadata ?? null;
+      const blobHash = input.blobHash.toLowerCase();
 
-      const replacedSecretIds = await db.transaction(async (tx) => {
+      const replacedSecretIds = await runSecretBlobTransaction(async (tx) => {
         const existing = await tx
-          .select({ id: encryptedSecrets.id })
+          .select({
+            id: encryptedSecrets.id,
+            blobRef: encryptedSecrets.blobRef,
+            blobHash: encryptedSecrets.blobHash,
+            blobSize: encryptedSecrets.blobSize,
+          })
           .from(encryptedSecrets)
           .where(
             and(
@@ -281,13 +295,32 @@ export const secretsRouter = router({
           .limit(1)
           .get();
 
-        let replaced: string[] = [];
         if (isRoot && existing?.id !== replaceVaultRootId) {
+          await discardPendingSecretUpload(tx, upload);
+          return null;
+        }
+        const repeatsClaim =
+          existing?.id === input.secretId &&
+          existing.blobRef === expectedBlobRef &&
+          existing.blobHash === blobHash &&
+          existing.blobSize === input.blobSize;
+        if (
+          !(
+            repeatsClaim ||
+            (await claimSecretUpload(tx, {
+              ...upload,
+              blobHash,
+              blobSize: input.blobSize,
+            }))
+          )
+        ) {
           throw new TRPCError({
-            code: "CONFLICT",
-            message: "Your vault changed. Continue with the current vault.",
+            code: "BAD_REQUEST",
+            message: "Upload the encrypted blob before storing this secret.",
           });
         }
+
+        let replaced: string[] = [];
         if (existing && existing.id !== input.secretId) {
           if (isRoot) {
             // A new vault key orphans every secret wrapped under the old one.
@@ -313,7 +346,7 @@ export const secretsRouter = router({
             secretType: input.secretType,
             encryptedBlob: "",
             blobRef: expectedBlobRef,
-            blobHash: input.blobHash.toLowerCase(),
+            blobHash,
             blobSize: input.blobSize,
             metadata,
           })
@@ -322,7 +355,7 @@ export const secretsRouter = router({
             set: {
               encryptedBlob: "",
               blobRef: expectedBlobRef,
-              blobHash: input.blobHash.toLowerCase(),
+              blobHash,
               blobSize: input.blobSize,
               metadata,
             },
@@ -354,11 +387,15 @@ export const secretsRouter = router({
         return replaced;
       });
 
-      await Promise.all(
-        replacedSecretIds
-          .filter((id) => id !== input.secretId)
-          .map((id) => deleteSecretBlob(computeSecretBlobRef(id)))
-      );
+      if (!replacedSecretIds) {
+        throw new TRPCError({
+          code: "CONFLICT",
+          message: "Your vault changed. Continue with the current vault.",
+        });
+      }
+      for (const id of replacedSecretIds) {
+        await deleteRetiredSecretBlob(id);
+      }
       if (replaceVaultRootId) {
         await notifyRecoveryFactorChange({
           notice: "vault_root_replaced",
@@ -425,7 +462,7 @@ export const secretsRouter = router({
         : null;
 
       const verifierHash = input.verifierHash?.toLowerCase();
-      const { wrapper, notice } = await db.transaction(async (tx) => {
+      const { wrapper, notice } = await runSecretBlobTransaction(async (tx) => {
         const enrollment = await getVaultEnrollment(ctx.userId, tx);
         if (enrollment?.secretId !== input.secretId) {
           throw new TRPCError({
@@ -559,11 +596,13 @@ export const secretsRouter = router({
     }
     await requireRecoveryFactorChange(ctx, "vault_reset");
 
-    const deletedSecretIds = await deleteVaultSecrets(ctx.userId);
-    await clearIdentityBundleFheKey(ctx.userId);
-    await Promise.all(
-      deletedSecretIds.map((id) => deleteSecretBlob(computeSecretBlobRef(id)))
+    const deletedSecretIds = await runSecretBlobTransaction((tx) =>
+      deleteVaultSecrets(ctx.userId, tx)
     );
+    await clearIdentityBundleFheKey(ctx.userId);
+    for (const id of deletedSecretIds) {
+      await deleteRetiredSecretBlob(id);
+    }
     if (deletedSecretIds.length > 0) {
       await notifyRecoveryFactorChange({
         notice: "vault_reset",

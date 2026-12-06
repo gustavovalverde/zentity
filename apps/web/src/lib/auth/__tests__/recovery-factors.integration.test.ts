@@ -31,6 +31,7 @@ import {
 } from "@/lib/db/schema/auth";
 import { encryptedSecrets, secretWrappers } from "@/lib/db/schema/privacy";
 import { computeSecretBlobRef } from "@/lib/privacy/secrets/storage.server";
+import { receiveSecretBlob } from "@/lib/privacy/secrets/uploads.server";
 import { accountRouter } from "@/lib/trpc/routers/account";
 import { secretsRouter } from "@/lib/trpc/routers/secrets";
 import { createTestUser, resetDatabase } from "@/test-utils/db-test-utils";
@@ -368,6 +369,19 @@ function newRoot() {
   };
 }
 
+async function uploadNewRoot(userId: string) {
+  const root = newRoot();
+  const upload = await receiveSecretBlob({
+    secretId: root.secretId,
+    userId,
+    body: new Blob(["encrypted"]).stream(),
+  });
+  if (!upload) {
+    throw new Error("Vault upload failed.");
+  }
+  return { ...root, ...upload };
+}
+
 const RECOVERY_KEY_WRAPPER = {
   credentialId: "recovery_key",
   wrappedDek: WRAPPED_DEK,
@@ -650,7 +664,10 @@ describe("recovery factor changes on a passkey account", () => {
 
       await caller.addWrapper({ secretId: rootId, ...RECOVERY_KEY_WRAPPER });
       await caller.removeCredential({ credentialId: "recovery_key" });
-      await caller.storeSecret({ ...newRoot(), replaceVaultRootId: rootId });
+      await caller.storeSecret({
+        ...(await uploadNewRoot(userId)),
+        replaceVaultRootId: rootId,
+      });
       await caller.resetVault();
 
       expect(await vaultRootId(userId)).toBeUndefined();
@@ -1126,7 +1143,10 @@ describe("recovery factor notices", () => {
     };
     const rotated = await caller.addWrapper(replacement);
     await expect(caller.addWrapper(replacement)).resolves.toEqual(rotated);
-    await caller.storeSecret({ ...newRoot(), replaceVaultRootId: rootId });
+    await caller.storeSecret({
+      ...(await uploadNewRoot(userId)),
+      replaceVaultRootId: rootId,
+    });
     await caller.resetVault();
 
     expect(notices()).toEqual([

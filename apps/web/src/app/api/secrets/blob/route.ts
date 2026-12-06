@@ -4,7 +4,6 @@ import { requireBrowserSession } from "@/lib/auth/resource-auth";
 import {
   getEncryptedSecretById,
   getEncryptedSecretByUserAndType,
-  isSecretIdStored,
 } from "@/lib/db/queries/privacy";
 import { rateLimitResponse, secretsBlobLimiter } from "@/lib/http/rate-limit";
 import { sanitizeAndLogApiError } from "@/lib/http/route-responses";
@@ -14,8 +13,8 @@ import {
   getSecretBlobMaxBytes,
   readSecretBlob,
   SecretBlobTooLargeError,
-  writeSecretBlob,
 } from "@/lib/privacy/secrets/storage.server";
+import { receiveSecretBlob } from "@/lib/privacy/secrets/uploads.server";
 
 export const runtime = "nodejs";
 
@@ -48,15 +47,6 @@ export async function POST(request: Request): Promise<NextResponse> {
       );
     }
 
-    // A stored secret's blob never changes: a new value is stored under a new
-    // id. Overwriting it would break its hash check, for any account.
-    if (await isSecretIdStored(secretId)) {
-      return NextResponse.json(
-        { error: "This secret is already stored." },
-        { status: 409 }
-      );
-    }
-
     const body = request.body;
     if (!body) {
       return NextResponse.json({ error: "Missing body" }, { status: 400 });
@@ -82,12 +72,18 @@ export async function POST(request: Request): Promise<NextResponse> {
         "blob.content_length": contentLength ?? undefined,
       },
       async () => {
-        const blobMeta = await writeSecretBlob({
+        const blobMeta = await receiveSecretBlob({
           secretId,
+          userId: authResult.session.user.id,
           body,
         });
 
-        return NextResponse.json(blobMeta, { status: 201 });
+        return blobMeta
+          ? NextResponse.json(blobMeta, { status: 201 })
+          : NextResponse.json(
+              { error: "This secret ID is unavailable." },
+              { status: 409 }
+            );
       }
     );
   } catch (error) {

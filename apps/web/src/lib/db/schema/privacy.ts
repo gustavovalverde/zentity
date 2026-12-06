@@ -212,11 +212,26 @@ export const encryptedSecrets = sqliteTable(
   (table) => [
     index("idx_encrypted_secrets_user_id").on(table.userId),
     index("idx_encrypted_secrets_type").on(table.secretType),
+    index("idx_encrypted_secrets_blob_ref").on(table.blobRef),
     uniqueIndex("encrypted_secrets_user_secret_type_unique").on(
       table.userId,
       table.secretType
     ),
   ]
+);
+
+export const pendingSecretUploads = sqliteTable(
+  "pending_secret_uploads",
+  {
+    secretId: text("secret_id").primaryKey(),
+    // Account deletion leaves the upload for the sweeper to remove from disk.
+    userId: text("user_id").notNull(),
+    uploadId: text("upload_id").notNull(),
+    uploadedAt: integer("uploaded_at").notNull(),
+    blobHash: text("blob_hash"),
+    blobSize: integer("blob_size"),
+  },
+  (table) => [index("idx_pending_secret_uploads_age").on(table.uploadedAt)]
 );
 
 export const secretWrappers = sqliteTable(

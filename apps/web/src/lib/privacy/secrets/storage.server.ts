@@ -7,11 +7,12 @@ import "server-only";
  * Uses SHA-256 hash of secretId as the filename.
  */
 
+import type { FileHandle } from "node:fs/promises";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 
-import { createHash, randomUUID } from "node:crypto";
-import { constants, createReadStream, createWriteStream } from "node:fs";
-import { access, mkdir, rename, unlink } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { constants, createReadStream } from "node:fs";
+import { access, mkdir, open, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -57,28 +58,23 @@ function resolveBlobPath(dir: string, blobRef: string): string {
   return join(dir, `${normalized}.bin`);
 }
 
-/**
- * Write an encrypted blob to the file system.
- *
- * @returns Blob reference (hash of secretId), content hash, and size
- */
-export async function writeSecretBlob(params: {
-  secretId: string;
-  body: ReadableStream<Uint8Array>;
-}): Promise<{ blobRef: string; blobHash: string; blobSize: number }> {
+export async function openSecretBlobForWrite(
+  blobRef: string
+): Promise<FileHandle> {
   const dir = await ensureBlobDir();
-  const blobRef = computeSecretBlobRef(params.secretId);
-  const filePath = resolveBlobPath(dir, blobRef);
-  const tmpPath = join(dir, `${blobRef}.tmp-${randomUUID()}`);
+  return open(resolveBlobPath(dir, blobRef), "w", 0o600);
+}
 
+export async function writeSecretBlob(
+  file: FileHandle,
+  body: ReadableStream<Uint8Array>
+): Promise<{ blobHash: string; blobSize: number }> {
   const hash = createHash("sha256");
   let size = 0;
   const maxBytes = getSecretBlobMaxBytes();
 
-  const readable = Readable.fromWeb(
-    params.body as unknown as NodeReadableStream
-  );
-  const writable = createWriteStream(tmpPath);
+  const readable = Readable.fromWeb(body as unknown as NodeReadableStream);
+  const writable = file.createWriteStream();
 
   const meter = new Transform({
     transform(chunk, _encoding, callback) {
@@ -93,22 +89,8 @@ export async function writeSecretBlob(params: {
     },
   });
 
-  try {
-    await pipeline(readable, meter, writable);
-  } catch (error) {
-    await unlink(tmpPath).catch(() => undefined);
-    throw error;
-  }
-
-  try {
-    await rename(tmpPath, filePath);
-  } catch (error) {
-    await unlink(tmpPath).catch(() => undefined);
-    throw error;
-  }
-
+  await pipeline(readable, meter, writable);
   return {
-    blobRef,
     blobHash: hash.digest("hex"),
     blobSize: size,
   };
@@ -156,5 +138,5 @@ export async function deleteSecretBlob(blobRef: string): Promise<void> {
     return;
   }
   const dir = await ensureBlobDir();
-  await unlink(resolveBlobPath(dir, blobRef)).catch(() => undefined);
+  await rm(resolveBlobPath(dir, blobRef), { force: true });
 }

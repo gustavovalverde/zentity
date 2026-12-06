@@ -52,6 +52,7 @@ import {
   credentialBindingCommitments,
   encryptedAttributes,
   encryptedSecrets,
+  pendingSecretUploads,
   proofArtifacts,
   secretWrappers,
   signedClaims,
@@ -84,6 +85,7 @@ export async function resetDatabase(): Promise<void> {
     await tx.delete(credentialBindingCommitments).run();
     await tx.delete(secretWrappers).run();
     await tx.delete(encryptedSecrets).run();
+    await tx.delete(pendingSecretUploads).run();
     await tx.delete(verificationChecks).run();
     await tx.delete(proofArtifacts).run();
     await tx.delete(identityVerificationJobs).run();
