@@ -5,6 +5,7 @@ import { db } from "@/lib/db/connection";
 import {
   createBlockchainAttestation,
   deleteBlockchainAttestationsByUserId,
+  getAttestationEvidenceByUserAndVerification,
   getBlockchainAttestationByUserAndNetwork,
   getBlockchainAttestationsByUserId,
   resetBlockchainAttestation,
@@ -12,6 +13,7 @@ import {
   updateBlockchainAttestationFailed,
   updateBlockchainAttestationSubmitted,
   updateBlockchainAttestationWallet,
+  upsertAttestationEvidence,
 } from "@/lib/db/queries/attestation";
 import { blockchainAttestations } from "@/lib/db/schema/identity";
 import { createTestUser, resetDatabase } from "@/test-utils/db-test-utils";
@@ -40,7 +42,12 @@ describe("attestation queries", () => {
     expect(row?.status).toBe("submitted");
     expect(row?.txHash).toBe("0xtx");
 
-    await updateBlockchainAttestationFailed(attestation.id, "boom");
+    await updateBlockchainAttestationFailed(attestation.id, "0xtx", "boom");
+    await updateBlockchainAttestationFailed(
+      attestation.id,
+      "0xtx",
+      "duplicate refresh"
+    );
     row = await getBlockchainAttestationByUserAndNetwork(userId, "sepolia");
     expect(row?.status).toBe("failed");
     expect(row?.errorMessage).toBe("boom");
@@ -73,6 +80,67 @@ describe("attestation queries", () => {
     await expect(
       getBlockchainAttestationsByUserId(userId)
     ).resolves.toHaveLength(0);
+  });
+
+  it("preserves evidence on consent-only and partial policy updates", async () => {
+    const userId = await createTestUser();
+    const subject = { userId, verificationId: crypto.randomUUID() };
+    await upsertAttestationEvidence({
+      ...subject,
+      policyVersion: "v1",
+      policyHash: "hash-1",
+      proofSetHash: "proof-1",
+    });
+    await upsertAttestationEvidence({
+      ...subject,
+      consentReceipt: "0xreceipt",
+      consentScope: "0x0c",
+    });
+    await upsertAttestationEvidence({
+      ...subject,
+      policyVersion: "v2",
+      policyHash: null,
+      proofSetHash: null,
+    });
+    await expect(
+      getAttestationEvidenceByUserAndVerification(
+        userId,
+        subject.verificationId
+      )
+    ).resolves.toMatchObject({
+      policyVersion: "v1",
+      policyHash: "hash-1",
+      proofSetHash: "proof-1",
+      consentReceipt: "0xreceipt",
+      consentScope: "0x0c",
+    });
+  });
+
+  it("replaces both policy fields when supplied together", async () => {
+    const userId = await createTestUser();
+    const subject = { userId, verificationId: crypto.randomUUID() };
+    await upsertAttestationEvidence({
+      ...subject,
+      policyVersion: "v1",
+      policyHash: "hash-1",
+      proofSetHash: "proof-1",
+    });
+    await upsertAttestationEvidence({
+      ...subject,
+      policyVersion: "v2",
+      policyHash: "hash-2",
+      proofSetHash: "proof-2",
+    });
+    await expect(
+      getAttestationEvidenceByUserAndVerification(
+        userId,
+        subject.verificationId
+      )
+    ).resolves.toMatchObject({
+      policyVersion: "v2",
+      policyHash: "hash-2",
+      proofSetHash: "proof-2",
+    });
   });
 
   it("refreshes updatedAt on updates that do not set it", async () => {

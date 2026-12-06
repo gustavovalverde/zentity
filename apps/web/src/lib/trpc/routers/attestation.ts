@@ -382,9 +382,6 @@ export const attestationRouter = router({
       await upsertAttestationEvidence({
         userId: ctx.userId,
         verificationId: model.verificationId,
-        policyVersion: null,
-        policyHash: null,
-        proofSetHash: undefined,
         consentReceipt: input.consentReceipt,
         consentScope,
       });
@@ -440,6 +437,16 @@ export const attestationRouter = router({
         const provider = createProvider(input.networkId);
         const txStatus = await provider.checkTransaction(attestation.txHash);
 
+        if (txStatus.failed) {
+          const errorMessage = txStatus.error ?? "Transaction reverted";
+          await updateBlockchainAttestationFailed(
+            attestation.id,
+            attestation.txHash,
+            errorMessage
+          );
+          return { status: "failed", error: errorMessage };
+        }
+
         if (txStatus.confirmed) {
           const chainStatus = await provider.getAttestationStatus(
             attestation.walletAddress
@@ -451,6 +458,7 @@ export const attestationRouter = router({
 
             await updateBlockchainAttestationFailed(
               attestation.id,
+              attestation.txHash,
               errorMessage
             );
 

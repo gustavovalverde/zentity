@@ -35,9 +35,9 @@ export async function upsertAttestationEvidence(
   args: {
     consentReceipt?: string | undefined;
     consentScope?: string | undefined;
-    policyHash: string | null;
-    policyVersion: string | null;
-    proofSetHash: string | null | undefined;
+    policyHash?: string | null;
+    policyVersion?: string | null;
+    proofSetHash?: string | null | undefined;
     userId: string;
     verificationId: string;
   },
@@ -45,35 +45,43 @@ export async function upsertAttestationEvidence(
 ): Promise<void> {
   const now = new Date().toISOString();
   const consentedAt = args.consentReceipt || args.consentScope ? now : null;
+  const policy =
+    typeof args.policyVersion === "string" &&
+    typeof args.policyHash === "string"
+      ? { policyVersion: args.policyVersion, policyHash: args.policyHash }
+      : {};
 
-  await executor
-    .insert(attestationEvidence)
-    .values({
-      id: args.verificationId,
-      userId: args.userId,
-      verificationId: args.verificationId,
-      policyVersion: args.policyVersion,
-      policyHash: args.policyHash,
-      proofSetHash: args.proofSetHash ?? null,
-      consentReceipt: args.consentReceipt ?? null,
-      consentScope: args.consentScope ?? null,
-      consentedAt,
-    })
-    .onConflictDoUpdate({
-      target: [attestationEvidence.userId, attestationEvidence.verificationId],
-      set: {
-        policyVersion: args.policyVersion,
-        policyHash: args.policyHash,
-        proofSetHash: args.proofSetHash,
-        ...(args.consentReceipt
-          ? { consentReceipt: args.consentReceipt, consentedAt: now }
-          : {}),
-        ...(args.consentScope
-          ? { consentScope: args.consentScope, consentedAt: now }
-          : {}),
-      },
-    })
-    .run();
+  const target = [
+    attestationEvidence.userId,
+    attestationEvidence.verificationId,
+  ];
+  const insert = executor.insert(attestationEvidence).values({
+    id: args.verificationId,
+    userId: args.userId,
+    verificationId: args.verificationId,
+    ...policy,
+    proofSetHash: args.proofSetHash ?? null,
+    consentReceipt: args.consentReceipt ?? null,
+    consentScope: args.consentScope ?? null,
+    consentedAt,
+  });
+  const updates = {
+    ...policy,
+    ...(typeof args.proofSetHash === "string" && {
+      proofSetHash: args.proofSetHash,
+    }),
+    ...(args.consentReceipt
+      ? { consentReceipt: args.consentReceipt, consentedAt: now }
+      : {}),
+    ...(args.consentScope
+      ? { consentScope: args.consentScope, consentedAt: now }
+      : {}),
+  };
+  if (Object.keys(updates).length === 0) {
+    await insert.onConflictDoNothing({ target }).run();
+    return;
+  }
+  await insert.onConflictDoUpdate({ target, set: updates }).run();
 }
 
 export async function getAttestationEvidenceByUserAndVerification(
@@ -276,6 +284,7 @@ export async function updateBlockchainAttestationRevoked(
 
 export async function updateBlockchainAttestationFailed(
   id: string,
+  txHash: string,
   errorMessage: string
 ): Promise<void> {
   await db
@@ -285,7 +294,13 @@ export async function updateBlockchainAttestationFailed(
       errorMessage,
       retryCount: sql`${blockchainAttestations.retryCount} + 1`,
     })
-    .where(eq(blockchainAttestations.id, id))
+    .where(
+      and(
+        eq(blockchainAttestations.id, id),
+        eq(blockchainAttestations.status, "submitted"),
+        eq(blockchainAttestations.txHash, txHash)
+      )
+    )
     .run();
 }
 

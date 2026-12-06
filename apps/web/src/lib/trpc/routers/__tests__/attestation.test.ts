@@ -668,14 +668,43 @@ describe("attestation router", () => {
       txHash: TX_HASH,
     });
 
-    expect(mockUpsertAttestationEvidence).toHaveBeenCalledWith(
-      expect.objectContaining({
-        userId: "test-user",
-        verificationId: "v-1",
-        consentReceipt: CONSENT_RECEIPT,
-        consentScope: "0x0c",
-      })
+    expect(mockUpsertAttestationEvidence).toHaveBeenCalledWith({
+      userId: "test-user",
+      verificationId: "v-1",
+      consentReceipt: CONSENT_RECEIPT,
+      consentScope: "0x0c",
+    });
+  });
+
+  it("keeps pending receipts submitted and fails the row on a mined revert", async () => {
+    const checkTransaction = vi
+      .fn()
+      .mockResolvedValueOnce({ confirmed: false, failed: false })
+      .mockResolvedValueOnce({
+        confirmed: false,
+        failed: true,
+        error: "Transaction reverted",
+      });
+    mockCreateProvider.mockReturnValue(
+      createProviderMock({ checkTransaction })
     );
+    mockGetBlockchainAttestationByUserAndNetwork.mockResolvedValue({
+      id: "att-1",
+      status: "submitted",
+      txHash: TX_HASH,
+    });
+
+    const caller = await createCaller(authedSession);
+    await expect(
+      caller.refresh({ networkId: "confidential_sepolia" })
+    ).resolves.toEqual({ status: "submitted", pending: true });
+    expect(mockUpdateBlockchainAttestationFailed).not.toHaveBeenCalled();
+    await expect(
+      caller.refresh({ networkId: "confidential_sepolia" })
+    ).resolves.toEqual({ status: "failed", error: "Transaction reverted" });
+    expect(
+      mockUpdateBlockchainAttestationFailed
+    ).toHaveBeenCalledExactlyOnceWith("att-1", TX_HASH, "Transaction reverted");
   });
 
   it("fails refresh when the receipt succeeds without an active attestation", async () => {
@@ -714,6 +743,7 @@ describe("attestation router", () => {
 
     expect(mockUpdateBlockchainAttestationFailed).toHaveBeenCalledWith(
       "att-1",
+      TX_HASH,
       "Transaction confirmed without an active on-chain attestation"
     );
   });
