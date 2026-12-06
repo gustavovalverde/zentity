@@ -8,6 +8,7 @@ import { eq, isNull } from "drizzle-orm";
 import {
   ContractFunctionRevertedError,
   decodeFunctionData,
+  encodeFunctionData,
   keccak256,
   parseTransaction,
   TransactionNotFoundError,
@@ -254,6 +255,68 @@ describe("registrar state reconciliation", () => {
       mirror.mockRestore();
     }
   });
+
+  it.each(["finalized", "dropped"] as const)(
+    "reconciles an existing %s Base reservation after the last source is retired",
+    async (outcome) => {
+      const rpc = registrarHarness(84_532);
+      await submitRegistrarCall(rpc.client, wallet, 10n, {
+        to: registry,
+        data: encodeFunctionData({
+          abi: identityRegistryMirrorAbi,
+          functionName: "revokeAttestationForGeneration",
+          args: [wallet, 1n],
+        }),
+      });
+      const reservation = await db.select().from(registrarTransactions).get();
+      expect(reservation?.settledAt).toBeNull();
+      if (outcome === "finalized") {
+        rpc.finalize();
+      } else {
+        rpc.forgetPending();
+      }
+
+      const mirror = vi
+        .spyOn(networks, "getBaseSepoliaMirrorConfig")
+        .mockReturnValue({
+          rpcUrl: "http://localhost",
+          registrarPrivateKey: registrar.address,
+          contracts: { identityRegistryMirror: registry },
+        } as NonNullable<
+          ReturnType<typeof networks.getBaseSepoliaMirrorConfig>
+        >);
+      const enabled = vi
+        .spyOn(networks, "getEnabledNetworks")
+        .mockReturnValue([]);
+      const client = vi
+        .spyOn(registrarModule, "createRegistrarClient")
+        .mockReturnValue(rpc.client);
+      try {
+        await reconcileChainState();
+        expect(rpc.client.getTransactionCount).toHaveBeenCalledWith({
+          address: registrar.address.toLowerCase(),
+          blockNumber: 10n,
+        });
+        expect(rpc.signed).toHaveLength(1);
+        expect(rpc.readContract).not.toHaveBeenCalled();
+        const current = await db.select().from(registrarTransactions).get();
+        if (outcome === "finalized") {
+          expect(current?.settledAt).toEqual(expect.any(String));
+          expect(rpc.send).toHaveBeenCalledOnce();
+        } else {
+          expect(current?.settledAt).toBeNull();
+          expect(rpc.send).toHaveBeenCalledTimes(2);
+          expect(rpc.send).toHaveBeenLastCalledWith({
+            serializedTransaction: reservation?.variants[0]?.signedTransaction,
+          });
+        }
+      } finally {
+        client.mockRestore();
+        enabled.mockRestore();
+        mirror.mockRestore();
+      }
+    }
+  );
 
   it("fails and releases a mint when the signer rejects the first variant", async () => {
     const input = {

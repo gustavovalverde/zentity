@@ -291,39 +291,34 @@ export async function reconcileMirrorAccount(
   sourceHeads: SourceHead[],
   observedSource?: SourceVersion[]
 ) {
-  if (!sourceHeads.length) {
-    return;
-  }
-  const observed = await mirrorSources(wallet);
-  if (observedSource && sourceChanged(observedSource, observed)) {
-    throw new Error("Mirror sources changed during registry observation");
-  }
-  for (const row of observed) {
-    if (!row.chainAttestationId) {
-      continue;
-    }
-    const height = row.blockNumber;
-    if (
-      height === null ||
-      !sourceHeads.some(
-        (head) =>
-          head.networkId === row.networkId &&
-          head.registryAddress.toLowerCase() === row.registryAddress &&
-          head.chainId === row.chainId &&
-          head.height >= BigInt(height)
-      )
-    ) {
-      return;
-    }
-  }
-  for (const head of sourceHeads) {
-    await assertFinalizedHead(head.chainId, head.height);
-  }
-
   await reconcileRegistrarAccount(client, wallet, block.number, async () => {
+    if (!sourceHeads.length) {
+      return null;
+    }
     const source = await mirrorSources(wallet);
-    if (sourceChanged(observed, source)) {
-      throw new Error("Mirror source issuance changed during reconciliation");
+    if (observedSource && sourceChanged(observedSource, source)) {
+      throw new Error("Mirror sources changed during registry observation");
+    }
+    for (const row of source) {
+      if (!row.chainAttestationId) {
+        continue;
+      }
+      const height = row.blockNumber;
+      if (
+        height === null ||
+        !sourceHeads.some(
+          (head) =>
+            head.networkId === row.networkId &&
+            head.registryAddress.toLowerCase() === row.registryAddress &&
+            head.chainId === row.chainId &&
+            head.height >= BigInt(height)
+        )
+      ) {
+        return null;
+      }
+    }
+    for (const head of sourceHeads) {
+      await assertFinalizedHead(head.chainId, head.height);
     }
     const actual = await readMirrorState(client, registry, wallet, block.hash);
     async function desiredCall(
