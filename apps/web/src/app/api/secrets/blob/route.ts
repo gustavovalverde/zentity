@@ -130,7 +130,7 @@ export async function GET(request: Request): Promise<Response> {
     );
   }
 
-  if (!secret?.blobRef) {
+  if (!secret) {
     return NextResponse.json({ error: "Secret not found" }, { status: 404 });
   }
 
@@ -156,7 +156,7 @@ export async function GET(request: Request): Promise<Response> {
     headers: {
       "Content-Type": "application/octet-stream",
       "Cache-Control": "no-store",
-      ...(secret.blobSize ? { "Content-Length": String(secret.blobSize) } : {}),
+      "Content-Length": String(secret.blobSize),
     },
   });
 }

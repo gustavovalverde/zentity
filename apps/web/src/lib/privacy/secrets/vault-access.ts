@@ -25,8 +25,7 @@ export interface VaultAccess {
   }>;
   password: { connected: boolean } | null;
   /**
-   * `confirmsRecovery` is false for a key that already confirmed a recovery,
-   * or one created before keys could; either still opens the vault.
+   * A recovery key that already confirmed a recovery still opens the vault.
    */
   recoveryKey: { confirmsRecovery: boolean; createdAt: string } | null;
   secretId: string;

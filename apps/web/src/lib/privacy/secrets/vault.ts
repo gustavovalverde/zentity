@@ -113,8 +113,7 @@ interface SecretWrapper {
 
 interface SecretBundle {
   secret: {
-    blobHash: string | null;
-    blobRef: string | null;
+    blobHash: string;
     id: string;
     metadata: Record<string, unknown> | null;
   } | null;
@@ -404,8 +403,12 @@ function resolveEnvelopeFormat(
   label: string
 ): EnvelopeFormat {
   const storedFormat = readEnvelopeFormat(metadata);
+  if (!storedFormat) {
+    throw new Error(
+      `Missing envelope format metadata. Please re-secure your ${label}.`
+    );
+  }
   if (
-    storedFormat &&
     options.expectedEnvelopeFormat &&
     storedFormat !== options.expectedEnvelopeFormat
   ) {
@@ -414,13 +417,7 @@ function resolveEnvelopeFormat(
     );
   }
 
-  const envelopeFormat = storedFormat ?? options.expectedEnvelopeFormat;
-  if (!envelopeFormat) {
-    throw new Error(
-      `Missing envelope format metadata. Please re-secure your ${label}.`
-    );
-  }
-  return envelopeFormat;
+  return storedFormat;
 }
 
 async function resolveSecretDek(
@@ -469,10 +466,6 @@ async function openVaultSecret(
   }
 
   const label = options.secretLabel ?? "secret";
-  if (!secret.blobRef) {
-    throw new Error(`Encrypted ${label} blob is missing.`);
-  }
-
   const envelopeFormat = resolveEnvelopeFormat(secret.metadata, options, label);
   const dek = await resolveSecretDek(
     vaultKey,
@@ -510,7 +503,6 @@ export async function storeSecretWithCredential(params: {
   credential: EnrollmentCredential;
   envelopeFormat: EnvelopeFormat;
   metadata?: Record<string, unknown> | null | undefined;
-  replaceVaultRootId?: string | undefined;
 }): Promise<{ secretId: string; envelopeFormat: EnvelopeFormat }> {
   const material = materialFromEnrollment(params.credential);
   const userId = params.credential.context.userId;
@@ -570,11 +562,9 @@ export async function storeSecretWithCredential(params: {
     payload: envelope.encryptedBlob,
   });
 
-  // Replacing the vault root of a passkey account needs a passkey sign-in.
   await withPasskeyConfirmation(() =>
     trpc.secrets.storeSecret.mutate({
       secretId,
-      replaceVaultRootId: params.replaceVaultRootId,
       vaultRootId,
       secretType: params.secretType,
       blobRef: blobMetadata.blobRef,

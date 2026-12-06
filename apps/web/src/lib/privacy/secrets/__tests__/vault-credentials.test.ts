@@ -25,8 +25,7 @@ vi.mock("@/lib/trpc/client", () => ({
           Promise.resolve({
             secret: {
               id: SECRET_ID,
-              blobHash: null,
-              blobRef: null,
+              blobHash: "a".repeat(64),
               metadata: null,
             },
             wrappers: state.wrappers,

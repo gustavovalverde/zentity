@@ -12,16 +12,13 @@ import {
   storeSecretWithCredential,
   type VaultCredentialMaterial,
 } from "@/lib/privacy/secrets/vault";
-import { trpc } from "@/lib/trpc/client";
 
 import { computePublicKeyFingerprint } from "./keygen-client";
 
 interface StoredFheKeys {
   clientKey: Uint8Array;
   createdAt: string;
-  keyId?: string | undefined;
   publicKey: Uint8Array;
-  publicKeyFingerprint?: string | undefined;
   serverKey: Uint8Array;
 }
 
@@ -46,29 +43,6 @@ function serializeKeys(keys: StoredFheKeys): Uint8Array {
   });
 }
 
-function deserializeKeys(
-  payload: Uint8Array,
-  metadata?: Record<string, unknown> | null
-): StoredFheKeys {
-  const parsed = decode(payload) as {
-    clientKey: Uint8Array;
-    publicKey: Uint8Array;
-    serverKey: Uint8Array;
-    createdAt: string;
-  };
-  return {
-    clientKey: parsed.clientKey,
-    publicKey: parsed.publicKey,
-    serverKey: parsed.serverKey,
-    createdAt: parsed.createdAt,
-    keyId: typeof metadata?.keyId === "string" ? metadata.keyId : undefined,
-    publicKeyFingerprint:
-      typeof metadata?.publicKeyFingerprint === "string"
-        ? metadata.publicKeyFingerprint
-        : undefined,
-  };
-}
-
 function cacheKeys(secretId: string, keys: StoredFheKeys) {
   cached = { keys, secretId, cachedAt: Date.now() };
 }
@@ -86,6 +60,7 @@ function getCachedKeys(): StoredFheKeys | null {
 
 export async function storeFheKeysWithCredential(params: {
   keys: StoredFheKeys;
+  publicKeyFingerprint: string;
   credential: EnrollmentCredential;
 }): Promise<{ secretId: string }> {
   const secretPayload = serializeKeys(params.keys);
@@ -94,6 +69,7 @@ export async function storeFheKeysWithCredential(params: {
     plaintext: secretPayload,
     credential: params.credential,
     envelopeFormat: FHE_ENVELOPE_FORMAT,
+    metadata: { publicKeyFingerprint: params.publicKeyFingerprint },
   });
 
   cacheKeys(result.secretId, params.keys);
@@ -147,44 +123,14 @@ export async function getStoredFheKeys(confirmed?: {
     return null;
   }
 
-  const keys = deserializeKeys(result.plaintext, result.metadata);
-
-  if (keys.publicKeyFingerprint) {
-    const actual = await computePublicKeyFingerprint(keys.publicKey);
-    if (actual !== keys.publicKeyFingerprint) {
-      throw new Error("FHE public key fingerprint mismatch.");
-    }
+  const keys = decode(result.plaintext) as StoredFheKeys;
+  const fingerprint = await computePublicKeyFingerprint(keys.publicKey);
+  if (fingerprint !== result.metadata?.publicKeyFingerprint) {
+    throw new Error("FHE public key fingerprint mismatch.");
   }
 
   cacheKeys(result.secretId, keys);
   return keys;
-}
-
-export async function persistFheKeyId(
-  secretId: string,
-  keyId: string,
-  publicKeyFingerprint?: string
-): Promise<void> {
-  let fingerprint = publicKeyFingerprint;
-  if (!fingerprint && cached?.keys.publicKey) {
-    fingerprint = await computePublicKeyFingerprint(cached.keys.publicKey);
-  }
-
-  await trpc.secrets.updateSecretMetadata.mutate({
-    secretId,
-    secretType: SECRET_TYPE,
-    metadata: {
-      keyId,
-      ...(fingerprint ? { publicKeyFingerprint: fingerprint } : {}),
-    },
-  });
-
-  if (cached?.secretId === secretId) {
-    cached.keys.keyId = keyId;
-    if (fingerprint) {
-      cached.keys.publicKeyFingerprint = fingerprint;
-    }
-  }
 }
 
 /**

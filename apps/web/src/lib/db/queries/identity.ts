@@ -151,7 +151,7 @@ export async function loadIdentityBundleByUserId(
  */
 export async function hasProfileSecret(userId: string): Promise<boolean> {
   const row = await db
-    .select({ blobRef: encryptedSecrets.blobRef, id: encryptedSecrets.id })
+    .select({ id: encryptedSecrets.id })
     .from(encryptedSecrets)
     .innerJoin(secretWrappers, eq(secretWrappers.secretId, encryptedSecrets.id))
     .where(
@@ -163,7 +163,7 @@ export async function hasProfileSecret(userId: string): Promise<boolean> {
     .limit(1)
     .get();
 
-  if (!row?.blobRef) {
+  if (!row) {
     return false;
   }
 

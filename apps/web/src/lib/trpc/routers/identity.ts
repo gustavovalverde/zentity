@@ -398,7 +398,7 @@ const setFheStatusProcedure = fheStatusProcedure
       if (
         !enrollment?.hasUnlockingWrapper ||
         enrollment.secretId !== input.secretId ||
-        enrollment.metadata?.keyId !== input.fheKeyId ||
+        enrollment.keyId !== input.fheKeyId ||
         enrollment.commitments.length === 0
       ) {
         throw new TRPCError({
@@ -410,7 +410,7 @@ const setFheStatusProcedure = fheStatusProcedure
       await upsertIdentityBundle(
         {
           userId: ctx.userId,
-          fheKeyId: input.fheKeyId,
+          fheKeyId: enrollment.keyId,
           fheStatus: input.fheStatus,
           fheError: input.fheError ?? null,
         },

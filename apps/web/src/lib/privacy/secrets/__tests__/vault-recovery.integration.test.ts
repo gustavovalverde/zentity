@@ -8,14 +8,9 @@ import { TRPCClientError } from "@trpc/client";
 import { eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { createSessionAuthenticationContext } from "@/lib/auth/auth-context";
-import {
-  getPasskeyConfirmation,
-  subscribePasskeyConfirmation,
-} from "@/lib/auth/passkey/client";
 import { db } from "@/lib/db/connection";
 import { detachVaultCredential } from "@/lib/db/queries/privacy";
-import { accounts, sessions } from "@/lib/db/schema/auth";
+import { accounts } from "@/lib/db/schema/auth";
 import { identityBundles } from "@/lib/db/schema/identity";
 import {
   credentialBindingCommitments,
@@ -33,7 +28,6 @@ import {
   createTestUser,
   resetDatabase,
 } from "@/test-utils/db-test-utils";
-import { TestAuthenticator } from "@/test-utils/webauthn-test-utils";
 
 const state = vi.hoisted(() => ({
   userId: "",
@@ -392,63 +386,6 @@ describe("vault recovery", () => {
     await expect(caller().access()).resolves.toBeNull();
   });
 
-  it("confirms with a passkey before replacing the root of a passkey account", async () => {
-    const oldPassword = opaqueMaterial();
-    await createVault({
-      type: "opaque",
-      context: { userId: state.userId, exportKey: oldPassword.exportKey },
-    });
-    const oldRootId = (await caller().access())?.secretId;
-    // A password reset detaches the only wrapper, so setup starts over.
-    await detachVaultCredential(state.userId, "opaque");
-    await new TestAuthenticator().register(state.userId);
-    // A passkey sign-in starts a new session with a user-verified context.
-    state.signInPasskey.mockImplementation(async () => {
-      state.sessionId = crypto.randomUUID();
-      await db
-        .insert(sessions)
-        .values({
-          id: state.sessionId,
-          token: crypto.randomUUID(),
-          userId: state.userId,
-          expiresAt: new Date(Date.now() + 3_600_000),
-          createdAt: new Date(),
-          updatedAt: new Date(),
-        })
-        .run();
-      await createSessionAuthenticationContext({
-        userId: state.userId,
-        loginMethod: "passkey",
-        sourceKind: "better_auth",
-        sessionId: state.sessionId,
-        amr: ["pop", "user", "mfa"],
-      });
-      return { data: { user: { id: state.userId } } };
-    });
-    const unsubscribe = subscribePasskeyConfirmation(() =>
-      queueMicrotask(() => getPasskeyConfirmation()?.choose("passkey"))
-    );
-
-    const newPassword = opaqueMaterial();
-    const { secretId } = await storeSecretWithCredential({
-      secretType: "fhe_keys",
-      replaceVaultRootId: oldRootId,
-      plaintext: new Uint8Array(crypto.randomBytes(64)),
-      credential: {
-        type: "opaque",
-        context: { userId: state.userId, exportKey: newPassword.exportKey },
-      },
-      envelopeFormat: "msgpack",
-    });
-    unsubscribe();
-
-    expect(state.signInPasskey).toHaveBeenCalledOnce();
-    expect(secretId).not.toBe(oldRootId);
-    await expect(verifyVaultCredential(newPassword)).resolves.toEqual([
-      "fhe_keys",
-    ]);
-  });
-
   it("refuses non-vault wrappers for secrets other than the root", async () => {
     const password = opaqueMaterial();
     await createVault({
@@ -492,12 +429,10 @@ describe("vault recovery", () => {
       credential,
       envelopeFormat: "msgpack" as const,
     };
-    const { secretId } = await storeSecretWithCredential(root);
+    await storeSecretWithCredential(root);
     state.beforeUpload.mockImplementationOnce(async () => {
-      await storeSecretWithCredential({
-        ...root,
-        replaceVaultRootId: secretId,
-      });
+      await caller().resetVault();
+      await storeSecretWithCredential(root);
     });
 
     await storeProfileSecret({

@@ -321,10 +321,10 @@ function buildProfileSecretPayload(name: string) {
   };
 }
 
-function buildFheKeySecretPayload(createdAt: string) {
+function buildFheKeySecretPayload(publicKey: Uint8Array, createdAt: string) {
   return encode({
     clientKey: randomBytes(32),
-    publicKey: randomBytes(32),
+    publicKey,
     serverKey: randomBytes(32),
     createdAt,
   });
@@ -336,7 +336,7 @@ async function seedVaultSecret(
   userId: string,
   params: {
     envelopeFormat: "json" | "msgpack";
-    metadata?: Record<string, unknown>;
+    publicKeyFingerprint?: string;
     plaintext: Uint8Array;
     secretId?: string;
     secretType: "fhe_keys" | "profile";
@@ -379,7 +379,7 @@ async function seedVaultSecret(
   const metadata = escapeSqlString(
     JSON.stringify({
       envelopeFormat: envelope.envelopeFormat,
-      ...(params.metadata ?? {}),
+      publicKeyFingerprint: params.publicKeyFingerprint,
     })
   );
 
@@ -389,7 +389,6 @@ async function seedVaultSecret(
       id,
       user_id,
       secret_type,
-      encrypted_blob,
       blob_ref,
       blob_hash,
       blob_size,
@@ -398,7 +397,6 @@ async function seedVaultSecret(
       '${escapeSqlString(secretId)}',
       '${escapeSqlString(userId)}',
       '${escapeSqlString(params.secretType)}',
-      '',
       '${escapeSqlString(blobBody.blobRef)}',
       '${blobHash}',
       ${envelope.encryptedBlob.byteLength},
@@ -454,14 +452,21 @@ async function seedFheKeySecret(
   keyId: string
 ): Promise<Uint8Array> {
   const exportKey = await deriveOpaqueExportKey(api, password);
-  return await seedVaultSecret(api, dbUrl, userId, {
+  const publicKey = randomBytes(32);
+  const vaultKey = await seedVaultSecret(api, dbUrl, userId, {
     envelopeFormat: "msgpack",
-    metadata: { keyId },
-    plaintext: buildFheKeySecretPayload(new Date().toISOString()),
+    publicKeyFingerprint: sha256Hex(publicKey),
+    plaintext: buildFheKeySecretPayload(publicKey, new Date().toISOString()),
     secretId: keyId,
     secretType: "fhe_keys",
     wrapWith: { type: "opaque", exportKey },
   });
+  await runSql(
+    dbUrl,
+    `UPDATE encrypted_secrets SET registered_fhe_key_id = '${escapeSqlString(keyId)}'
+     WHERE id = '${escapeSqlString(keyId)}';`
+  );
+  return vaultKey;
 }
 
 async function seedIncompleteVerificationState(dbUrl: string, userId: string) {

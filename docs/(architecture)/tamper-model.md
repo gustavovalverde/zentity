@@ -187,7 +187,7 @@ The tag is verified with timing-safe comparison on every read. A tampered or sub
 
 **Control:** The blob SHA-256 hash is computed client-side before upload and stored via a separate endpoint. On download, the client verifies the blob against this client-asserted hash. The enrollment/complete endpoint cross-validates the client hash against the server's upload record to catch buggy clients. AES-GCM authenticated encryption remains the primary integrity boundary; the client hash is defense-in-depth.
 
-A stored secret is never rewritten in place. The upload endpoint refuses a secret id that any account already stores, and `secrets.storeSecret` refuses to write the vault root under its existing id: a new vault key is stored under a new id, through the vault root replacement rule, and a new credential is added with `secrets.addWrapper`.
+A stored secret is never rewritten in place. The upload endpoint refuses a secret ID that any account already stores. When a vault root already exists, `secrets.storeSecret` refuses to store another. To generate a new vault key, reset the vault and enroll again. To add a credential to the current vault, use `secrets.addWrapper`.
 
 ### JWKS Private Key Encryption at Rest
 

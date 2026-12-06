@@ -14,6 +14,7 @@ import {
   SidebarTrigger,
 } from "@/components/ui/sidebar";
 import { configuredSocialProviders } from "@/lib/auth/auth-config";
+import { getAuthenticationStateBySessionId } from "@/lib/auth/auth-context";
 import { getCachedSession } from "@/lib/auth/session";
 import { getIdentityBundleByUserId } from "@/lib/db/queries/identity";
 
@@ -35,11 +36,15 @@ export default async function DashboardLayout({
   }
 
   const bundle = await getIdentityBundleByUserId(session.user.id);
-  const hasEnrollment = Boolean(bundle?.fheKeyId);
+  const loginMethod = bundle?.fheKeyId
+    ? undefined
+    : (await getAuthenticationStateBySessionId(session.session.id))
+        ?.loginMethod;
+  const preGenerateKeys = loginMethod === "passkey" || loginMethod === "opaque";
 
   return (
     <TrpcProvider>
-      <FheBackgroundKeygen hasEnrollment={hasEnrollment} />
+      {preGenerateKeys && <FheBackgroundKeygen />}
       <PasskeyAuthProvider>
         <BetterAuthUIProvider socialProviders={configuredSocialProviders}>
           <SidebarProvider>

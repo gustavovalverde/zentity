@@ -230,9 +230,7 @@ async function getProfileSecretBundle() {
 
 async function hasUsableProfileSecret(): Promise<boolean> {
   const bundle = await getProfileSecretBundle();
-  if (
-    !(bundle?.secret?.id && bundle.secret.blobRef && bundle.wrappers?.length)
-  ) {
+  if (!(bundle.secret && bundle.wrappers.length)) {
     return false;
   }
 

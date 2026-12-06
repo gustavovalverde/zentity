@@ -197,10 +197,10 @@ export const encryptedSecrets = sqliteTable(
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
     secretType: text("secret_type").notNull(),
-    encryptedBlob: text("encrypted_blob").notNull(),
-    blobRef: text("blob_ref"),
-    blobHash: text("blob_hash"),
-    blobSize: integer("blob_size"),
+    blobRef: text("blob_ref").notNull(),
+    blobHash: text("blob_hash").notNull(),
+    blobSize: integer("blob_size").notNull(),
+    registeredFheKeyId: text("registered_fhe_key_id"),
     metadata: text("metadata", { mode: "json" }).$type<
       Record<string, unknown>
     >(),

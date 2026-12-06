@@ -96,11 +96,11 @@ function parsePayload(
 ): EncryptedSecretPayload {
   if (format === "msgpack") {
     const parsed = decode(blob) as Partial<EncryptedSecretPayload>;
-    if (!(parsed?.iv && parsed?.ciphertext)) {
+    if (!(parsed?.alg === "AES-GCM" && parsed.iv && parsed.ciphertext)) {
       throw new Error("Invalid encrypted secret payload.");
     }
     return {
-      alg: parsed.alg ?? "AES-GCM",
+      alg: parsed.alg,
       iv: ensureUint8Array(parsed.iv),
       ciphertext: ensureUint8Array(parsed.ciphertext),
     };
@@ -109,7 +109,7 @@ function parsePayload(
   const parsed = JSON.parse(
     textDecoder.decode(blob)
   ) as EncryptedSecretPayloadJson;
-  if (!(parsed?.iv && parsed?.ciphertext)) {
+  if (!(parsed?.alg === "AES-GCM" && parsed.iv && parsed.ciphertext)) {
     throw new Error("Invalid encrypted secret payload.");
   }
   return {

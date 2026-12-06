@@ -271,7 +271,6 @@ async function createVault(userId: string): Promise<string> {
       id: rootId,
       userId,
       secretType: "fhe_keys",
-      encryptedBlob: "",
       blobRef: computeSecretBlobRef(rootId),
       blobHash: BLOB_HASH,
       blobSize: 1,
@@ -604,16 +603,11 @@ describe("recovery factor changes on a passkey account", () => {
       expect(await refusal(await linkGithub(session.cookie))).toEqual(REFUSED);
     });
 
-    it("refuses to reset or replace the vault root", async () => {
+    it("refuses to reset the vault", async () => {
       const rootId = await createVault(userId);
       const caller = secrets(userId, session);
 
       await expect(caller.resetVault()).rejects.toMatchObject({
-        code: "FORBIDDEN",
-      });
-      await expect(
-        caller.storeSecret({ ...newRoot(), replaceVaultRootId: rootId })
-      ).rejects.toMatchObject({
         code: "FORBIDDEN",
       });
       expect(await vaultRootId(userId)).toBe(rootId);
@@ -672,14 +666,8 @@ describe("recovery factor changes on a passkey account", () => {
       await caller.addWrapper({ secretId: rootId, ...RECOVERY_KEY_WRAPPER });
       await caller.removeCredential({ credentialId: "recovery_key" });
       const abandoned = await uploadNewRoot(userId);
-      const replacement = await uploadNewRoot(userId);
-      await caller.storeSecret({
-        ...replacement,
-        replaceVaultRootId: rootId,
-      });
-      await expect(secretBlobExists(abandoned.blobRef)).resolves.toBe(false);
-      await expect(secretBlobExists(replacement.blobRef)).resolves.toBe(true);
       await caller.resetVault();
+      await expect(secretBlobExists(abandoned.blobRef)).resolves.toBe(false);
 
       expect(await vaultRootId(userId)).toBeUndefined();
     });
@@ -815,7 +803,6 @@ describe("recovery factor changes on a passkey account", () => {
     const rootId = await createVault(userId);
     const rewrite = {
       ...newRoot(),
-      replaceVaultRootId: rootId,
       secretId: rootId,
       blobRef: computeSecretBlobRef(rootId),
       blobHash: "c".repeat(64),
@@ -1179,10 +1166,6 @@ describe("recovery factor notices", () => {
     };
     const rotated = await caller.addWrapper(replacement);
     await expect(caller.addWrapper(replacement)).resolves.toEqual(rotated);
-    await caller.storeSecret({
-      ...(await uploadNewRoot(userId)),
-      replaceVaultRootId: rootId,
-    });
     await caller.resetVault();
 
     expect(notices()).toEqual([
@@ -1200,14 +1183,10 @@ describe("recovery factor notices", () => {
       },
       {
         to: [email],
-        text: "New encryption keys were set up for your Zentity account.",
-      },
-      {
-        to: [email],
         text: "The encryption keys of your Zentity account were reset.",
       },
     ]);
-    expect(mockSendWebPush).toHaveBeenCalledTimes(5);
+    expect(mockSendWebPush).toHaveBeenCalledTimes(4);
     expect(mockSendWebPush.mock.calls[0]?.[1]).toMatchObject({
       data: { kind: "account_notice", url: "/dashboard/settings" },
     });

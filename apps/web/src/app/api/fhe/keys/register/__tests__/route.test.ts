@@ -13,7 +13,7 @@ vi.mock("@/lib/privacy/fhe/backend", () => fheMocks);
 
 const dbMocks = vi.hoisted(() => ({
   getVaultEnrollment: vi.fn(),
-  updateEncryptedSecretMetadata: vi.fn(),
+  recordVaultFheRegistration: vi.fn(),
 }));
 
 vi.mock("@/lib/db/queries/privacy", () => dbMocks);
@@ -125,7 +125,7 @@ describe("fhe keys/register route", () => {
     dbMocks.getVaultEnrollment.mockResolvedValue({
       secretId: "root-1",
       hasUnlockingWrapper: true,
-      metadata: { keyId: "existing-key" },
+      keyId: "existing-key",
     });
 
     const response = await POST(
@@ -163,7 +163,7 @@ describe("fhe keys/register route", () => {
     dbMocks.getVaultEnrollment.mockResolvedValue({
       secretId: "root-1",
       hasUnlockingWrapper: false,
-      metadata: { keyId: "previous-key" },
+      keyId: "previous-key",
     });
 
     const response = await POST(
@@ -178,7 +178,7 @@ describe("fhe keys/register route", () => {
     expect(fheMocks.registerFheKey).not.toHaveBeenCalled();
   });
 
-  it("registers key and updates metadata for authenticated users", async () => {
+  it("records registration even when legacy metadata has a key ID", async () => {
     vi.mocked(requireBrowserSession).mockResolvedValue({
       ok: true,
       session: { user: { id: "user-2" } },
@@ -186,9 +186,10 @@ describe("fhe keys/register route", () => {
     dbMocks.getVaultEnrollment.mockResolvedValue({
       secretId: "root-1",
       hasUnlockingWrapper: true,
-      metadata: { envelopeFormat: "msgpack" },
+      keyId: null,
+      metadata: { keyId: "legacy-key" },
     });
-    dbMocks.updateEncryptedSecretMetadata.mockResolvedValue({ id: "root-1" });
+    dbMocks.recordVaultFheRegistration.mockResolvedValue("new-key");
     fheMocks.registerFheKey.mockResolvedValue({ keyId: "new-key" });
 
     const response = await POST(
@@ -204,11 +205,10 @@ describe("fhe keys/register route", () => {
       keyId: string;
     };
     expect(payload).toEqual({ keyId: "new-key" });
-    expect(dbMocks.updateEncryptedSecretMetadata).toHaveBeenCalledWith({
+    expect(dbMocks.recordVaultFheRegistration).toHaveBeenCalledWith({
       userId: "user-2",
-      secretType: "fhe_keys",
       secretId: "root-1",
-      metadata: { envelopeFormat: "msgpack", keyId: "new-key" },
+      keyId: "new-key",
     });
   });
 });

@@ -25,6 +25,7 @@ import {
 } from "@/lib/db/schema/privacy";
 import { getCiphertextHmacKey } from "@/lib/privacy/primitives/derived-keys";
 import { encodeAad } from "@/lib/privacy/primitives/symmetric";
+import { computeSecretBlobRef } from "@/lib/privacy/secrets/storage.server";
 import { createTestUser, resetDatabase } from "@/test-utils/db-test-utils";
 
 function expectedHash(
@@ -196,7 +197,9 @@ describe("crypto queries", () => {
         id: "secret-1",
         userId,
         secretType: "VAULT",
-        encryptedBlob: "blob",
+        blobRef: computeSecretBlobRef("secret-1"),
+        blobHash: "0".repeat(64),
+        blobSize: 1,
       })
       .run();
 
@@ -234,7 +237,9 @@ describe("crypto queries", () => {
         id: "secret-1",
         userId,
         secretType: "PROFILE",
-        encryptedBlob: "blob",
+        blobRef: computeSecretBlobRef("secret-1"),
+        blobHash: "0".repeat(64),
+        blobSize: 1,
       })
       .run();
 
@@ -262,7 +267,9 @@ describe("crypto queries", () => {
         id: "secret-1",
         userId,
         secretType: "VAULT",
-        encryptedBlob: "blob",
+        blobRef: computeSecretBlobRef("secret-1"),
+        blobHash: "0".repeat(64),
+        blobSize: 1,
       })
       .run();
 

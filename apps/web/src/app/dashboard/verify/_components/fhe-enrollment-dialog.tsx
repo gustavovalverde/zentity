@@ -4,6 +4,7 @@ import type { EnrollmentCredential } from "@/lib/privacy/secrets/catalog";
 import type { VaultKey } from "@/lib/privacy/secrets/vault";
 
 import { FileKey, Fingerprint, KeyRound, Loader2 } from "lucide-react";
+import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -54,6 +55,15 @@ import {
   VaultCredentialMismatchError,
   vaultPasskeySalts,
 } from "@/lib/privacy/secrets/vault";
+import { trpc } from "@/lib/trpc/client";
+
+const WalletConfirmationButton = dynamic(
+  () =>
+    import("@/components/wallet-confirmation-button").then(
+      (module) => module.WalletConfirmationButton
+    ),
+  { ssr: false }
+);
 
 type EnrollmentMethod =
   | "passkey"
@@ -136,6 +146,7 @@ export function FheEnrollmentDialog({
     creating: boolean;
   } | null>(null);
   const [creatingRecoveryKey, setCreatingRecoveryKey] = useState(false);
+  const [needsWalletConfirmation, setNeedsWalletConfirmation] = useState(false);
 
   const timingRef = useRef<{
     method: string;
@@ -183,10 +194,10 @@ export function FheEnrollmentDialog({
   }, []);
 
   useEffect(() => {
-    if (inline) {
+    if (inline && (hasPasskeys || hasPassword) && !pendingRecoveryKey) {
       startBackgroundKeygen();
     }
-  }, [inline]);
+  }, [inline, hasPasskeys, hasPassword, pendingRecoveryKey]);
 
   useEffect(() => {
     if (inline || open) {
@@ -480,9 +491,34 @@ export function FheEnrollmentDialog({
     [stage, runEnrollment, router]
   );
 
+  const beginRecoveryKeySetup = async () => {
+    setError(null);
+    setStage("checking");
+    try {
+      const { confirmed } =
+        await trpc.credentialBindings.recoveryKeyConfirmation.query();
+      setNeedsWalletConfirmation(!confirmed);
+      if (confirmed) {
+        setCreatingRecoveryKey(true);
+      }
+    } catch (err) {
+      setError(formatEnrollmentError(err));
+    } finally {
+      setStage("idle");
+    }
+  };
+
   const saveRecoveryKey = useCallback(
     async (recoveryKey: Uint8Array) => {
       try {
+        const { confirmed } =
+          await trpc.credentialBindings.recoveryKeyConfirmation.query();
+        if (!confirmed) {
+          setNeedsWalletConfirmation(true);
+          throw new Error(
+            "Confirm with your wallet, then save your recovery key."
+          );
+        }
         await runEnrollment("recovery-key", recoveryKey);
       } catch (err) {
         if (
@@ -510,6 +546,7 @@ export function FheEnrollmentDialog({
       setError(null);
       setPassword("");
       setCreatingRecoveryKey(false);
+      setNeedsWalletConfirmation(false);
     }
   }, [inline, open]);
 
@@ -533,6 +570,10 @@ export function FheEnrollmentDialog({
     title = "Save your recovery key";
     description =
       "This is the only time these words are shown. Your encryption keys are set up once you save it.";
+  }
+  if (needsWalletConfirmation && !creatingRecoveryKey) {
+    title = "Confirm your wallet";
+    description = "Sign with the wallet linked to this account to continue.";
   }
   if (recoveryOffer) {
     title = "Save a recovery key";
@@ -580,6 +621,7 @@ export function FheEnrollmentDialog({
       <RecoveryKeySetup
         onCancel={() => {
           setCreatingRecoveryKey(false);
+          setNeedsWalletConfirmation(false);
           router.refresh();
         }}
         onSaved={() => setCreatingRecoveryKey(false)}
@@ -609,7 +651,32 @@ export function FheEnrollmentDialog({
       <AlertDescription>{error}</AlertDescription>
     </Alert>
   ) : null;
-  const body = recoveryBody ?? (
+  const walletConfirmation = needsWalletConfirmation ? (
+    <div className="space-y-2">
+      <WalletConfirmationButton
+        onConfirmed={() => {
+          setNeedsWalletConfirmation(false);
+          setError(null);
+          if (!pendingRecoveryKey) {
+            setCreatingRecoveryKey(true);
+          }
+        }}
+        onError={setError}
+      />
+      {!(creatingRecoveryKey || pendingRecoveryKey) && (
+        <Button
+          onClick={() => {
+            setNeedsWalletConfirmation(false);
+            setError(null);
+          }}
+          variant="ghost"
+        >
+          Back
+        </Button>
+      )}
+    </div>
+  ) : null;
+  const body = recoveryBody ?? walletConfirmation ?? (
     <>
       {enrollmentError}
 
@@ -710,10 +777,7 @@ export function FheEnrollmentDialog({
               <Button
                 className="w-full justify-start gap-3"
                 disabled={isRunning}
-                onClick={() => {
-                  setError(null);
-                  setCreatingRecoveryKey(true);
-                }}
+                onClick={asyncHandler(beginRecoveryKeySetup)}
                 variant="outline"
               >
                 <FileKey className="h-4 w-4" />
@@ -723,6 +787,14 @@ export function FheEnrollmentDialog({
           )}
         </div>
       )}
+    </>
+  );
+
+  const content = (
+    <>
+      {(recoveryBody || walletConfirmation) && enrollmentError}
+      {recoveryBody && walletConfirmation}
+      {body}
     </>
   );
 
@@ -736,10 +808,7 @@ export function FheEnrollmentDialog({
           </CardTitle>
           <CardDescription>{description}</CardDescription>
         </CardHeader>
-        <CardContent>
-          {recoveryBody && enrollmentError}
-          {body}
-        </CardContent>
+        <CardContent>{content}</CardContent>
       </Card>
     );
   }
@@ -754,8 +823,7 @@ export function FheEnrollmentDialog({
           </DialogTitle>
           <DialogDescription>{description}</DialogDescription>
         </DialogHeader>
-        {recoveryBody && enrollmentError}
-        {body}
+        {content}
       </DialogContent>
     </Dialog>
   );

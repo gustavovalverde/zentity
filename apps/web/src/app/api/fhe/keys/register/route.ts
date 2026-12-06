@@ -4,7 +4,7 @@ import { z } from "zod";
 import { requireBrowserSession } from "@/lib/auth/resource-auth";
 import {
   getVaultEnrollment,
-  updateEncryptedSecretMetadata,
+  recordVaultFheRegistration,
 } from "@/lib/db/queries/privacy";
 import { fheLimiter, rateLimitResponse } from "@/lib/http/rate-limit";
 import {
@@ -62,9 +62,8 @@ export async function POST(req: Request) {
       409
     );
   }
-  const existingKeyId = existingSecret.metadata?.keyId;
-  if (typeof existingKeyId === "string" && existingKeyId) {
-    return msgpackResponse({ keyId: existingKeyId });
+  if (existingSecret.keyId) {
+    return msgpackResponse({ keyId: existingSecret.keyId });
   }
 
   try {
@@ -75,17 +74,16 @@ export async function POST(req: Request) {
       flowId: req.headers.get("x-zentity-flow-id") ?? undefined,
     });
 
-    const updated = await updateEncryptedSecretMetadata({
+    const recordedKeyId = await recordVaultFheRegistration({
       userId,
-      secretType: "fhe_keys",
       secretId: existingSecret.secretId,
-      metadata: { ...existingSecret.metadata, keyId },
+      keyId,
     });
 
-    if (!updated) {
+    if (!recordedKeyId) {
       return jsonError("Encryption keys changed. Please try again.", 409);
     }
-    return msgpackResponse({ keyId });
+    return msgpackResponse({ keyId: recordedKeyId });
   } catch (error) {
     const ref = sanitizeAndLogApiError(error, req, {
       operation: "fhe/keys/register",

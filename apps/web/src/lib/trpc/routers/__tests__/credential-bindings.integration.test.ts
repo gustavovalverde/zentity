@@ -9,6 +9,7 @@ import { createSessionAuthenticationContext } from "@/lib/auth/auth-context";
 import { db } from "@/lib/db/connection";
 import {
   getActiveCredentialBindingCommitments,
+  recordVaultFheRegistration,
   updateEncryptedSecretMetadata,
 } from "@/lib/db/queries/privacy";
 import { sessions } from "@/lib/db/schema/auth";
@@ -289,11 +290,7 @@ describe("credentialBindings.register with a recovery key", () => {
 
   it("requires a binding on the saved vault before completing FHE enrollment", async () => {
     const secretId = await enrollWithRecoveryKey(userId, sessionId);
-    await updateEncryptedSecretMetadata({
-      userId,
-      secretType: "fhe_keys",
-      metadata: { keyId: "fhe-key" },
-    });
+    await recordVaultFheRegistration({ userId, secretId, keyId: "fhe-key" });
     const caller = identityRouter.createCaller(context(userId, sessionId));
     const input = {
       secretId,
@@ -324,6 +321,53 @@ describe("credentialBindings.register with a recovery key", () => {
     await expect(caller.setFheStatus(input)).resolves.toEqual({
       success: true,
     });
+  });
+
+  it("requires a server-recorded FHE key registration even with a legacy metadata ID", async () => {
+    const secretId = await enrollWithRecoveryKey(userId, sessionId);
+    const ctx = context(userId, sessionId);
+    const secrets = secretsRouter.createCaller(ctx);
+    const bindings = credentialBindingsRouter.createCaller(ctx);
+    const identity = identityRouter.createCaller(ctx);
+    const keyId = "legacy-key";
+    await register(
+      userId,
+      sessionId,
+      secretId,
+      await baseCommitment(vaultKey, userId)
+    );
+
+    await expect(
+      secrets.updateSecretMetadata({
+        secretId,
+        secretType: "fhe_keys",
+        metadata: { keyId },
+      })
+    ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+
+    await updateEncryptedSecretMetadata({
+      userId,
+      secretId,
+      secretType: "fhe_keys",
+      metadata: { keyId },
+    });
+    await expect(bindings.enrollmentStatus()).resolves.toMatchObject({
+      keyId: null,
+    });
+    const input = { secretId, fheKeyId: keyId, fheStatus: "complete" as const };
+    await expect(identity.setFheStatus(input)).rejects.toMatchObject({
+      code: "CONFLICT",
+    });
+
+    await expect(
+      recordVaultFheRegistration({ userId, secretId, keyId: "service-key" })
+    ).resolves.toBe("service-key");
+    await expect(
+      recordVaultFheRegistration({ userId, secretId, keyId: "retry-key" })
+    ).resolves.toBe("service-key");
+    await expect(
+      identity.setFheStatus({ ...input, fheKeyId: "service-key" })
+    ).resolves.toEqual({ success: true });
   });
 
   it("saves the replacement recovery wrapper and binding together", async () => {

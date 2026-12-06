@@ -88,7 +88,6 @@ export type RecoveryFactorChange =
   | "wallet"
   | "social_account"
   | "vault_reset"
-  | "vault_root"
   | "recovery_key";
 
 /** A proof toward account recovery that this session holds. */
@@ -614,7 +613,6 @@ type RecoveryFactorNotice =
   | "social_account_linked"
   | "social_account_removed"
   | "vault_reset"
-  | "vault_root_replaced"
   | "wallet_removed";
 
 const NOTICE_SUMMARIES: Record<
@@ -641,8 +639,6 @@ const NOTICE_SUMMARIES: Record<
   recovery_key_used:
     "Your recovery key was used to confirm a recovery of your Zentity account.",
   vault_reset: "The encryption keys of your Zentity account were reset.",
-  vault_root_replaced:
-    "New encryption keys were set up for your Zentity account.",
   wallet_removed: "A wallet was removed from your Zentity account.",
 };
 

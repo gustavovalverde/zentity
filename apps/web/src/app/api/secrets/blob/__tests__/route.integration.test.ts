@@ -12,7 +12,7 @@ import { getAccountAssurance } from "@/lib/assurance/posture";
 import { db } from "@/lib/db/connection";
 import { deleteExpiredAnonymousUsers } from "@/lib/db/queries/auth";
 import { deleteIdentityData } from "@/lib/db/queries/identity";
-import { updateEncryptedSecretMetadata } from "@/lib/db/queries/privacy";
+import { recordVaultFheRegistration } from "@/lib/db/queries/privacy";
 import { users } from "@/lib/db/schema/auth";
 import { identityBundles } from "@/lib/db/schema/identity";
 import {
@@ -111,13 +111,12 @@ async function caller(userId: string) {
   return secretsRouter.createCaller(await callerContext(userId));
 }
 
-async function storeLegacySecret(userId: string): Promise<string> {
+async function storeSecretRecord(userId: string): Promise<string> {
   const id = crypto.randomUUID();
   await db.insert(encryptedSecrets).values({
     id,
     userId,
     secretType: "fhe_keys",
-    encryptedBlob: "",
     blobRef: computeSecretBlobRef(id),
     blobHash: "a".repeat(64),
     blobSize: 3,
@@ -231,24 +230,17 @@ describe("secret blob uploads", () => {
     });
   });
 
-  it.each(["reset", "replacement", "account deletion", "expired sign-up"])(
+  it.each(["reset", "account deletion", "expired sign-up"])(
     "retries retired blob cleanup after %s when storage becomes writable",
     async (operation) => {
       const owner = await caller(userId);
       const root = await newUpload(userId);
       await owner.storeSecret(root);
       const pending = await newUpload(userId);
-      const replacement =
-        operation === "replacement" ? await newUpload(userId) : null;
 
       await chmod(env.SECRET_BLOB_DIR, 0o500);
       try {
-        if (replacement) {
-          await owner.storeSecret({
-            ...replacement,
-            replaceVaultRootId: root.secretId,
-          });
-        } else if (operation === "expired sign-up") {
+        if (operation === "expired sign-up") {
           await db
             .update(users)
             .set({ isAnonymous: true, createdAt: new Date(0) })
@@ -283,67 +275,51 @@ describe("secret blob uploads", () => {
       await expect(
         db.select().from(pendingSecretUploads).all()
       ).resolves.toEqual([]);
-      if (replacement) {
-        await expect(secretBlobExists(replacement.blobRef)).resolves.toBe(true);
-      }
     }
   );
 
-  it.each(["reset", "replacement"])(
-    "clears FHE enrollment and encrypted attributes on %s",
-    async (operation) => {
-      const owner = await caller(userId);
-      const root = await newUpload(userId);
-      await owner.storeSecret(root);
-      await db.insert(identityBundles).values({
-        userId,
-        fheKeyId: "old-key",
-        fheStatus: "complete",
-        fheError: "previous-error",
-      });
-      await db.insert(encryptedAttributes).values({
-        userId,
-        source: "web2_tfhe",
-        attributeType: "dob_days",
-        keyId: "old-key",
-        ciphertext: Buffer.from([1]),
-      });
+  it("clears FHE enrollment and encrypted attributes on reset", async () => {
+    const owner = await caller(userId);
+    const root = await newUpload(userId);
+    await owner.storeSecret(root);
+    await db.insert(identityBundles).values({
+      userId,
+      fheKeyId: "old-key",
+      fheStatus: "complete",
+      fheError: "previous-error",
+    });
+    await db.insert(encryptedAttributes).values({
+      userId,
+      source: "web2_tfhe",
+      attributeType: "dob_days",
+      keyId: "old-key",
+      ciphertext: Buffer.from([1]),
+    });
 
-      if (operation === "replacement") {
-        await owner.storeSecret({
-          ...(await newUpload(userId)),
-          replaceVaultRootId: root.secretId,
-        });
-      } else {
-        await owner.resetVault();
-      }
+    await owner.resetVault();
 
-      await expect(
-        db
-          .select()
-          .from(identityBundles)
-          .where(eq(identityBundles.userId, userId))
-          .get()
-      ).resolves.toMatchObject({
-        fheKeyId: null,
-        fheStatus: null,
-        fheError: null,
-      });
-      await expect(
-        db.select().from(encryptedAttributes).all()
-      ).resolves.toEqual([]);
-    }
-  );
+    await expect(
+      db
+        .select()
+        .from(identityBundles)
+        .where(eq(identityBundles.userId, userId))
+        .get()
+    ).resolves.toMatchObject({
+      fheKeyId: null,
+      fheStatus: null,
+      fheError: null,
+    });
+    await expect(db.select().from(encryptedAttributes).all()).resolves.toEqual(
+      []
+    );
+  });
 
   it("refuses a profile wrapped under a previous root", async () => {
     const owner = await caller(userId);
     const root = await newUpload(userId);
     await owner.storeSecret(root);
-    const replacement = await newUpload(userId);
-    await owner.storeSecret({
-      ...replacement,
-      replaceVaultRootId: root.secretId,
-    });
+    await owner.resetVault();
+    await owner.storeSecret(await newUpload(userId));
 
     const profile = {
       ...(await newUpload(userId, "profile")),
@@ -385,12 +361,7 @@ describe("secret blob uploads", () => {
     });
 
     const enroll = async (secretId: string, fheKeyId: string) => {
-      await updateEncryptedSecretMetadata({
-        userId,
-        secretId,
-        secretType: "fhe_keys",
-        metadata: { keyId: fheKeyId },
-      });
+      await recordVaultFheRegistration({ userId, secretId, keyId: fheKeyId });
       await db.insert(credentialBindingCommitments).values({
         userId,
         secretId,
@@ -434,11 +405,9 @@ describe("secret blob uploads", () => {
     await storeProfile(root.secretId);
     expect((await getAccountAssurance(userId)).tier).toBe(3);
 
+    await owner.resetVault();
     const replacement = await newUpload(userId);
-    await owner.storeSecret({
-      ...replacement,
-      replaceVaultRootId: root.secretId,
-    });
+    await owner.storeSecret(replacement);
     const replaced = await getAccountAssurance(userId);
     expect(replaced.tier).toBe(0);
     expect(
@@ -499,10 +468,8 @@ describe("secret blob uploads", () => {
       }
     });
     vi.mocked(encryptBatchFhe).mockImplementationOnce(async () => {
-      await owner.storeSecret({
-        ...(await newUpload(userId)),
-        replaceVaultRootId: root.secretId,
-      });
+      await owner.resetVault();
+      await owner.storeSecret(await newUpload(userId));
       return { dobDaysCiphertext: new Uint8Array([1]) };
     });
 
@@ -567,8 +534,8 @@ describe("secret blob uploads", () => {
   });
 
   it("never overwrites the blob of a stored secret", async () => {
-    const own = await storeLegacySecret(userId);
-    const someoneElses = await storeLegacySecret(await createTestUser());
+    const own = await storeSecretRecord(userId);
+    const someoneElses = await storeSecretRecord(await createTestUser());
 
     for (const secretId of [own, someoneElses]) {
       expect((await upload(userId, secretId)).status).toBe(409);

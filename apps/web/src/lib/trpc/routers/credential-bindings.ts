@@ -62,6 +62,13 @@ async function credentialConfirmedAt(params: {
     : null;
 }
 
+function isCredentialBindingConfirmationFresh(confirmedAtMs: number | null) {
+  return (
+    confirmedAtMs !== null &&
+    Date.now() - confirmedAtMs <= CREDENTIAL_BINDING_FRESHNESS_MS
+  );
+}
+
 export function requireFreshCredentialBindingConfirmation(
   confirmedAtMs: number | null,
   options: { recoveryKey?: boolean } = {}
@@ -72,7 +79,7 @@ export function requireFreshCredentialBindingConfirmation(
       message: "Fresh credential confirmation is required.",
     });
   }
-  if (Date.now() - confirmedAtMs > CREDENTIAL_BINDING_FRESHNESS_MS) {
+  if (!isCredentialBindingConfirmationFresh(confirmedAtMs)) {
     throw new TRPCError({
       code: "FORBIDDEN",
       message: options.recoveryKey
@@ -94,14 +101,23 @@ export const credentialBindingsRouter = router({
     return (
       enrollment && {
         secretId: enrollment.secretId,
-        keyId:
-          typeof enrollment.metadata?.keyId === "string"
-            ? enrollment.metadata.keyId
-            : null,
+        keyId: enrollment.keyId,
         hasUnlockingWrapper: enrollment.hasUnlockingWrapper,
         hasBinding: enrollment.commitments.length > 0,
       }
     );
+  }),
+  recoveryKeyConfirmation: protectedProcedure.query(async ({ ctx }) => {
+    const authContext = await getAuthenticationStateBySessionId(
+      ctx.session.session.id
+    );
+    return {
+      confirmed:
+        ctx.authenticatedWith === "session_cookie" &&
+        isCredentialBindingConfirmationFresh(
+          authContext ? authContext.authenticatedAt * 1000 : null
+        ),
+    };
   }),
   register: protectedProcedure
     .input(

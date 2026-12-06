@@ -17,7 +17,6 @@ import { registerVaultBinding } from "../zk/binding-context";
 import { getPreGeneratedKeys } from "./background-keygen";
 import {
   getStoredFheKeys,
-  persistFheKeyId,
   registerFheKeys,
   storeFheKeysWithCredential,
 } from "./key-store";
@@ -69,6 +68,7 @@ export async function enrollFheKeys(params: {
     try {
       await storeFheKeysWithCredential({
         keys: material.storedKeys,
+        publicKeyFingerprint: material.publicKeyFingerprint,
         credential,
       });
     } catch (error) {
@@ -103,7 +103,6 @@ export async function enrollFheKeys(params: {
       throw new Error("Couldn't find your saved encryption keys.");
     }
     keyId = await registerFheKeys(vaultKey.secretId, keys);
-    await persistFheKeyId(vaultKey.secretId, keyId, keys.publicKeyFingerprint);
   }
   await completeFheEnrollment(vaultKey.secretId, keyId);
   return vaultKey;

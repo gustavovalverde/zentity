@@ -14,10 +14,7 @@ import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 
 import { getAuthenticationStateBySessionId } from "@/lib/auth/auth-context";
-import {
-  notifyRecoveryFactorChange,
-  type RecoveryFactorChange,
-} from "@/lib/auth/recovery-factors";
+import { notifyRecoveryFactorChange } from "@/lib/auth/recovery-factors";
 import { clearVaultFheRegistration } from "@/lib/db/queries/identity";
 import {
   deleteVaultSecrets,
@@ -41,7 +38,6 @@ import {
   prfSaltSchema,
   RECOVERY_KEY_CREDENTIAL_ID,
   secretTypeSchema,
-  type UnlockingKekSource,
   unlockingKekSourceSchema,
   VAULT_KEY_CREDENTIAL_ID,
   VAULT_ROOT_SECRET_TYPE,
@@ -71,17 +67,16 @@ import {
   requireFreshCredentialBindingConfirmation,
 } from "./credential-bindings";
 
-const metadataSchema = z.record(z.string(), z.unknown()).nullable().optional();
+const metadataSchema = z
+  .record(z.string(), z.unknown())
+  .refine((metadata) => !Object.hasOwn(metadata, "keyId"), {
+    message: "The FHE key ID is set by key registration.",
+  })
+  .nullable()
+  .optional();
 const sha256HexSchema = z.string().regex(/^[a-fA-F0-9]{64}$/);
 
 const VAULT_RESET_FRESHNESS_MS = 15 * 60 * 1000;
-
-/** The recovery factor that stops opening the vault when its wrapper goes. */
-const UNLOCKING_FACTORS: Partial<Record<string, RecoveryFactorChange>> = {
-  prf: "passkey",
-  opaque: "password",
-  recovery_key: "recovery_key",
-} satisfies Record<UnlockingKekSource, RecoveryFactorChange>;
 
 /**
  * Ids that name a factor other than a passkey. A passkey wrapper under one
@@ -211,7 +206,6 @@ export const secretsRouter = router({
     .input(
       z.object({
         secretId: z.string().min(1),
-        replaceVaultRootId: z.string().min(1).optional(),
         vaultRootId: z.string().min(1).optional(),
         secretType: secretTypeSchema,
         blobRef: z.string().min(1),
@@ -254,26 +248,6 @@ export const secretsRouter = router({
       }
       const isRoot = input.secretType === VAULT_ROOT_SECRET_TYPE;
       const upload = { secretId: input.secretId, userId: ctx.userId };
-      const { replaceVaultRootId } = input;
-      if (replaceVaultRootId) {
-        if (!isRoot) {
-          throw new TRPCError({
-            code: "BAD_REQUEST",
-            message: "Only a vault root can be explicitly replaced.",
-          });
-        }
-        if (replaceVaultRootId === input.secretId) {
-          await runSecretBlobTransaction((tx) =>
-            discardPendingSecretUpload(tx, upload)
-          );
-          throw new TRPCError({
-            code: "CONFLICT",
-            message: "A replacement vault needs a new secret ID.",
-          });
-        }
-        await requireRecoveryFactorChange(ctx, "vault_root");
-      }
-
       const metadata = input.metadata ?? null;
       const blobHash = input.blobHash.toLowerCase();
 
@@ -295,7 +269,7 @@ export const secretsRouter = router({
           .limit(1)
           .get();
 
-        if (isRoot && existing?.id !== replaceVaultRootId) {
+        if (isRoot && existing) {
           await discardPendingSecretUpload(tx, upload);
           return null;
         }
@@ -333,20 +307,13 @@ export const secretsRouter = router({
 
         let retired: string[] = [];
         if (existing && existing.id !== input.secretId) {
-          if (isRoot) {
-            // A new vault key orphans every secret wrapped under the old one.
-            await clearVaultFheRegistration(ctx.userId, tx);
-            const retiredVault = await deleteVaultSecrets([ctx.userId], tx);
-            retired = retiredVault.blobIds;
-          } else {
-            const filter = eq(encryptedSecrets.id, existing.id);
-            retired = await retireStoredSecretBlobs(tx, filter);
-            await tx
-              .delete(secretWrappers)
-              .where(eq(secretWrappers.secretId, existing.id))
-              .run();
-            await tx.delete(encryptedSecrets).where(filter).run();
-          }
+          const filter = eq(encryptedSecrets.id, existing.id);
+          retired = await retireStoredSecretBlobs(tx, filter);
+          await tx
+            .delete(secretWrappers)
+            .where(eq(secretWrappers.secretId, existing.id))
+            .run();
+          await tx.delete(encryptedSecrets).where(filter).run();
         }
 
         await tx
@@ -355,7 +322,6 @@ export const secretsRouter = router({
             id: input.secretId,
             userId: ctx.userId,
             secretType: input.secretType,
-            encryptedBlob: "",
             blobRef: expectedBlobRef,
             blobHash,
             blobSize: input.blobSize,
@@ -364,7 +330,6 @@ export const secretsRouter = router({
           .onConflictDoUpdate({
             target: [encryptedSecrets.userId, encryptedSecrets.secretType],
             set: {
-              encryptedBlob: "",
               blobRef: expectedBlobRef,
               blobHash,
               blobSize: input.blobSize,
@@ -406,12 +371,6 @@ export const secretsRouter = router({
       }
       for (const id of retiredBlobIds) {
         await deleteRetiredSecretBlob(id);
-      }
-      if (replaceVaultRootId) {
-        await notifyRecoveryFactorChange({
-          notice: "vault_root_replaced",
-          userId: ctx.userId,
-        });
       }
       if (writesRecoveryKey) {
         await notifyRecoveryFactorChange({
@@ -555,18 +514,19 @@ export const secretsRouter = router({
       const wrapper = wrappers.find(
         (w) => w.credentialId === input.credentialId
       );
-      if (!wrapper) {
+      const kekSource = unlockingKekSourceSchema.safeParse(wrapper?.kekSource);
+      if (!kekSource.success) {
         throw new TRPCError({
           code: "NOT_FOUND",
           message: "This credential does not unlock your encrypted data.",
         });
       }
-      if (wrapper.kekSource === "prf") {
+      if (kekSource.data === "prf") {
         await requirePasskeyRemoval(ctx, input.credentialId);
       } else {
         await requireRecoveryFactorChange(
           ctx,
-          UNLOCKING_FACTORS[wrapper.kekSource] ?? "vault_root"
+          kekSource.data === "opaque" ? "password" : "recovery_key"
         );
       }
 
@@ -646,10 +606,7 @@ export const secretsRouter = router({
         });
       }
 
-      const mergedMetadata = {
-        ...existing.metadata,
-        ...input.metadata,
-      };
+      const mergedMetadata = { ...existing.metadata, ...input.metadata };
 
       const updated = await updateEncryptedSecretMetadata({
         userId: ctx.userId,

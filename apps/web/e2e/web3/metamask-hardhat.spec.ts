@@ -45,6 +45,8 @@ const SAVED_RECOVERY_KEY_CHECKBOX = /I saved my recovery key somewhere safe/i;
 const SAVE_RECOVERY_KEY_BUTTON = /Save recovery key/i;
 const KEYS_SECURED_TEXT = /Encryption keys secured/i;
 const WALLET_BUTTON = /wallet/i;
+const CONNECT_WALLET_BUTTON = /^Use your wallet$/i;
+const CONFIRM_WALLET_BUTTON = /^Confirm with wallet /i;
 
 const HARDHAT_NETWORK = {
   chainId: 31_337,
@@ -77,17 +79,38 @@ function ethereumRequest(page: Page, payload: EthereumRequest) {
 interface VaultRecord {
   bindingKinds: string[];
   fheKeyId: string | null;
+  secretId: string | null;
   wrappers: { kekSource: string; hasVerifier: boolean }[];
 }
 
-/** What the database holds for the account a wallet address signed up. */
-async function readVaultRecord(address: string): Promise<VaultRecord> {
+function openE2eDatabase() {
   const url =
     process.env.E2E_TURSO_DATABASE_URL ?? process.env.TURSO_DATABASE_URL;
   if (!url) {
     throw new Error("E2E database URL is not configured.");
   }
-  const client = createClient({ url });
+  return createClient({ url });
+}
+
+async function ageWalletSession(address: string) {
+  const client = openE2eDatabase();
+  try {
+    const { rowsAffected } = await client.execute({
+      sql: `UPDATE authentication_context SET authenticated_at = ?
+            WHERE login_method = 'eip712' AND user_id IN (
+              SELECT user_id FROM wallet_address WHERE lower(address) = lower(?)
+            )`,
+      args: [Date.now() - 6 * 60 * 1000, address],
+    });
+    expect(rowsAffected).toBe(1);
+  } finally {
+    client.close();
+  }
+}
+
+/** What the database holds for the account a wallet address signed up. */
+async function readVaultRecord(address: string): Promise<VaultRecord> {
+  const client = openE2eDatabase();
   try {
     const user = await client.execute({
       sql: "SELECT user_id FROM wallet_address WHERE lower(address) = lower(?)",
@@ -97,7 +120,7 @@ async function readVaultRecord(address: string): Promise<VaultRecord> {
     if (typeof userId !== "string") {
       throw new Error(`No account for wallet ${address}`);
     }
-    const [wrappers, bindings, bundle] = await Promise.all([
+    const [wrappers, bindings, bundle, root] = await Promise.all([
       client.execute({
         sql: `SELECT kek_source, verifier_hash FROM secret_wrappers
               WHERE user_id = ? AND secret_id IN (
@@ -115,11 +138,17 @@ async function readVaultRecord(address: string): Promise<VaultRecord> {
         sql: "SELECT fhe_key_id FROM identity_bundles WHERE user_id = ?",
         args: [userId],
       }),
+      client.execute({
+        sql: "SELECT id FROM encrypted_secrets WHERE user_id = ? AND secret_type = 'fhe_keys'",
+        args: [userId],
+      }),
     ]);
     const fheKeyId = bundle.rows[0]?.fhe_key_id;
+    const secretId = root.rows[0]?.id;
     return {
       bindingKinds: bindings.rows.map((row) => String(row.credential_kind)),
       fheKeyId: typeof fheKeyId === "string" ? fheKeyId : null,
+      secretId: typeof secretId === "string" ? secretId : null,
       wrappers: wrappers.rows.map((row) => ({
         kekSource: String(row.kek_source),
         hasVerifier: typeof row.verifier_hash === "string",
@@ -235,7 +264,7 @@ test.describe("MetaMask wallet (Hardhat)", () => {
     ).toBeVisible({ timeout: 120_000 });
   });
 
-  test("signs up with a wallet and opens the vault with a recovery key", async ({
+  test("confirms a stale wallet session before recovery-key enrollment", async ({
     context,
     page,
     wallet,
@@ -293,14 +322,13 @@ test.describe("MetaMask wallet (Hardhat)", () => {
         timeout: 30_000,
       });
       await expect(page).toHaveURL(DASHBOARD_URL_PATTERN, { timeout: 60_000 });
+      await ageWalletSession(address ?? "");
 
       await page.goto(appUrl("/dashboard/verify"));
       const enrollment = page
         .locator('[data-slot="card"]')
         .filter({ hasText: SET_UP_KEYS_HEADING });
       await expect(enrollment).toBeVisible({ timeout: 60_000 });
-      // No wallet signature is offered: the account adds a credential that
-      // opens the vault instead.
       await expect(
         enrollment.getByRole("button", { name: WALLET_BUTTON })
       ).toHaveCount(0);
@@ -308,6 +336,45 @@ test.describe("MetaMask wallet (Hardhat)", () => {
         .getByRole("button", { name: CREATE_RECOVERY_KEY_BUTTON })
         .click();
 
+      const connectWallet = page.getByRole("button", {
+        name: CONNECT_WALLET_BUTTON,
+      });
+      const confirmWallet = page.getByRole("button", {
+        name: CONFIRM_WALLET_BUTTON,
+      });
+      await expect(connectWallet.or(confirmWallet)).toBeVisible();
+      await expect(page.getByTestId("recovery-key-words")).toHaveCount(0);
+      expect(await readVaultRecord(address ?? "")).toEqual({
+        bindingKinds: [],
+        fheKeyId: null,
+        secretId: null,
+        wrappers: [],
+      });
+      if (await connectWallet.isVisible()) {
+        await connectWallet.click();
+        await page
+          .getByRole("button", { name: WALLET_MODAL_OPTION })
+          .first()
+          .click({ timeout: 15_000 });
+        await test.step("Connect the linked wallet", () => wallet.approve(), {
+          timeout: 30_000,
+        });
+        await waitForWalletConnectionModalToClose(page);
+      }
+      const confirmation = page.waitForResponse(
+        (response) =>
+          new URL(response.url()).pathname ===
+          "/api/auth/wallet/siwe/verify/complete"
+      );
+      await confirmWallet.click();
+      await test.step(
+        "Confirm the wallet in the same session",
+        () => wallet.sign(),
+        {
+          timeout: 30_000,
+        }
+      );
+      expect((await confirmation).ok()).toBe(true);
       await expect(
         page.getByTestId("recovery-key-words").getByRole("listitem")
       ).toHaveCount(24);

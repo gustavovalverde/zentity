@@ -7,7 +7,9 @@ Zentity's FHE key lifecycle implements credential-gated key custody: the server 
 
 A wallet signs the user in. Before first FHE enrollment, a wallet-only account adds a PRF-capable passkey or a recovery key to open the vault.
 
-Development databases created with wallet-wrapped vaults or credential-derived identity bindings need a reset. Stop the local web server, move `apps/web/.data/dev.db` and any accompanying `-wal` and `-shm` files aside, and run `pnpm db:push:dev` from `apps/web`. Create a new account and complete verification again.
+This release requires a database and vault storage reset in development and production. Production contains test accounts. Reset the production test database and vault blob storage before deploying, then apply the current database schema. Set up fresh accounts and complete verification again. Wallet-wrapped vaults and identity bindings derived from individual credentials are retired.
+
+For local development, stop the web server and move `apps/web/.data/dev.db`, its accompanying `-wal` and `-shm` files, and the configured vault blob directory aside. Run `pnpm db:push:dev` from `apps/web` to initialize the new database.
 
 ## Key Protection Architecture
 
@@ -123,7 +125,7 @@ A wallet-only account therefore has no credential that opens the vault until it 
 The verification preflight asks a wallet-only user to choose one of these before FHE keys are registered:
 
 - **Add a passkey**: registers a PRF-capable passkey, which becomes the first vault credential.
-- **Create a recovery key**: shows 24 words once. The user confirms they saved them, and the words then wrap the vault key.
+- **Create a recovery key** confirms the linked wallet in the current session if the last sign-in or confirmation was more than five minutes ago. It then shows the 24 recovery words once. The words wrap the vault key after the user confirms that they saved them.
 
 ---
 
@@ -153,7 +155,7 @@ All three credential types use the same unified enrollment path during the defer
 
 ### Atomicity Requirement
 
-Before the verification flow continues, all of the following must hold: a stable key identifier exists (FHE service registration complete), the encrypted FHE key secret exists server-side, at least one valid wrapper exists for the FHE key secret, and the identity bundle references the correct key identifier. If any step fails, the user retries preflight safely, and verification does not start.
+Before the verification flow continues, all of the following must hold: a stable key identifier exists (FHE service registration complete), the encrypted FHE key secret exists server-side, at least one valid wrapper exists for the FHE key secret, and the identity bundle references the correct key identifier. The registration endpoint records the key ID returned by the FHE service on the current vault root. Enrollment reads that record and disregards key IDs in client-editable metadata. If any step fails, the user retries preflight, and verification does not start.
 
 ## OAuth Flows
 
@@ -175,7 +177,7 @@ Every FHE ciphertext stored in encrypted attributes includes an HMAC-SHA256 tag 
 
 ### FHE Public Key Fingerprint
 
-A SHA-256 fingerprint is computed at keygen time and persisted in the secret's metadata. On load, the fingerprint is recomputed and the key is rejected on mismatch. Existing keys without a fingerprint are accepted for backward compatibility, with the fingerprint added on the next operation. See [Tamper Model](<../(architecture)/tamper-model.md#fhe-public-key-fingerprint>) for the threat model.
+The browser computes a SHA-256 fingerprint during key generation and saves it with the encrypted key bundle. On load, the browser checks the fingerprint before using the public key. See [Tamper Model](<../(architecture)/tamper-model.md#fhe-public-key-fingerprint>) for the threat model.
 
 ### Server-Side FHE Input Validation
 
@@ -187,7 +189,7 @@ The FHE key secret is the vault root, and its DEK is the vault key. Every unlock
 
 The recovery key is 256 bits of browser-generated entropy shown once as 24 BIP-39 words. Its KEK is HKDF-SHA256 with its own info string (`zentity:kek:recovery-key`). The server stores its wrapper and the SHA-256 of a verifier, which the browser derives from the key with another info string (`zentity:verifier:recovery-key`). The verifier lets the key confirm an account recovery (`POST /api/auth/recovery-key/verify`) without the server learning anything that opens the vault. A key that confirmed a recovery loses its verifier but still opens the vault; the recovery page then offers a new key.
 
-On an account that holds a passkey, creating, replacing, or removing the recovery key, detaching a passkey or the password from the vault, resetting the vault, replacing the vault root, and deleting the account need one of these: a user-verified passkey sign-in in the last 5 minutes (15 for the recovery key, which covers key generation after an enrollment sign-in), an account recovery in the last 10 minutes, or an email link on an account that has nothing else. An account recovery is one recovery code (an email link to an address verified before the sign-in, or the recovery key) plus the password, a wallet, or the other code; a password that a reset by email set never counts. Otherwise the server refuses with `REVERIFICATION_REQUIRED`, and the page asks the user to confirm with their passkey, or with the recovery proofs the session still lacks, and tries again. Accounts without a passkey need only their session, and a vault reset also needs a sign-in in the last 15 minutes.
+On an account that holds a passkey, creating, replacing, or removing the recovery key, detaching a passkey or the password from the vault, resetting the vault, and deleting the account need one of these: a user-verified passkey sign-in in the last 5 minutes (15 for the recovery key, which covers key generation after an enrollment sign-in), an account recovery in the last 10 minutes, or an email link on an account that has nothing else. An account recovery is one recovery code (an email link to an address verified before the sign-in, or the recovery key) plus the password, a wallet, or the other code; a password that a reset by email set never counts. Otherwise the server refuses with `REVERIFICATION_REQUIRED`, and the page asks the user to confirm with their passkey, or with the recovery proofs the session still lacks, and tries again. Accounts without a passkey need only their session, and a vault reset also needs a sign-in in the last 15 minutes.
 
 ## Related Documentation
 

@@ -583,6 +583,33 @@ export async function upsertCredentialBindingCommitment(
   return row;
 }
 
+export async function recordVaultFheRegistration(data: {
+  userId: string;
+  secretId: string;
+  keyId: string;
+}): Promise<string | null> {
+  const root = and(
+    eq(encryptedSecrets.userId, data.userId),
+    eq(encryptedSecrets.id, data.secretId),
+    eq(encryptedSecrets.secretType, VAULT_ROOT_SECRET_TYPE)
+  );
+  const registered = await db
+    .update(encryptedSecrets)
+    .set({ registeredFheKeyId: data.keyId })
+    .where(and(root, isNull(encryptedSecrets.registeredFheKeyId)))
+    .returning({ keyId: encryptedSecrets.registeredFheKeyId })
+    .get();
+  if (registered) {
+    return registered.keyId;
+  }
+  const current = await db
+    .select({ keyId: encryptedSecrets.registeredFheKeyId })
+    .from(encryptedSecrets)
+    .where(root)
+    .get();
+  return current?.keyId ?? null;
+}
+
 export async function getVaultEnrollment(
   userId: string,
   executor: DbExecutor = db
@@ -590,7 +617,7 @@ export async function getVaultEnrollment(
   const rows = await executor
     .select({
       secretId: encryptedSecrets.id,
-      metadata: encryptedSecrets.metadata,
+      keyId: encryptedSecrets.registeredFheKeyId,
       wrapperId: secretWrappers.id,
       commitment: credentialBindingCommitments.commitment,
     })
@@ -641,7 +668,7 @@ export async function getVaultEnrollment(
   }
   return {
     secretId: root.secretId,
-    metadata: root.metadata,
+    keyId: root.keyId,
     hasUnlockingWrapper: rows.some((row) => row.wrapperId !== null),
     commitments: rows.flatMap((row) =>
       row.commitment ? [row.commitment] : []
