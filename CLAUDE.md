@@ -362,7 +362,7 @@ NFC chip path: `documentVerified` always true; `livenessVerified`/`ageVerified`/
 4. **Nullifier check** → `chipNullifier` (translated at the ZKPassport SDK boundary from the SDK-external `uniqueIdentifier`) prevents duplicate passport registrations across accounts
 5. **FHE Encryption** → Same as OCR path; synthetic liveness score (1.0) from physical chip possession
 
-**Blockchain (optional)** → After verification, the registrar encrypts the compliance level and blacklist flag for the registry and user wallet and signs the ciphertext handles through `trpc.attestation.createPermit`. The wallet submits the permit, consent, and encrypted attributes.
+**Blockchain (optional)** → After verification, the registrar encrypts the compliance level and blacklist flag for the registry and user wallet and signs the ciphertext handles through `trpc.attestation.createPermit`. The wallet submits the permit, consent, and encrypted attributes. The dashboard links an unlinked wallet through a session-bound Sign-In with Ethereum challenge and the recovery-factor change gate. The registry commitment is recorded with permit issuance, and a current wallet link and matching commitment are required at confirmation.
 
 All API calls from the client use tRPC (`trpc.zk.*`, `trpc.liveness.*`, `trpc.attestation.*`, etc.).
 

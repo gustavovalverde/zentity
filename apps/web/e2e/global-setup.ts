@@ -170,6 +170,9 @@ async function runSql(dbUrl: string, sql: string) {
     if (!trimmed) {
       return "";
     }
+    if (getFilePathFromUrl(dbUrl)) {
+      await client.execute("PRAGMA busy_timeout = 5000");
+    }
     const isSelect = SELECT_QUERY_REGEX.test(trimmed);
     const result = await client.execute(trimmed);
     if (!isSelect) {
@@ -971,11 +974,7 @@ async function seedWeb3Wallets(dbUrl: string, userId: string) {
     process.env.E2E_SEPOLIA_SENDER_ADDRESS ?? process.env.E2E_SENDER_ADDRESS;
   const addresses = sepolia
     ? [sepoliaSender].filter((address) => address !== undefined)
-    : [
-        process.env.E2E_SENDER_ADDRESS ??
-          "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
-        "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
-      ];
+    : ["0x70997970C51812dc3A010C7d01b50e0d17dc79C8"];
   for (const [index, address] of addresses.entries()) {
     await runSql(
       dbUrl,

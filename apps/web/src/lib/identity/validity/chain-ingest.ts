@@ -1,5 +1,6 @@
 import "server-only";
 
+import { identityRegistryAbi } from "@zentity/contracts";
 import { and, eq, inArray, sql, TransactionRollbackError } from "drizzle-orm";
 import { parseAbiItem } from "viem";
 
@@ -8,6 +9,7 @@ import {
   getNetworkById,
 } from "@/lib/blockchain/networks";
 import { db } from "@/lib/db/connection";
+import { confirmIssuedAttestation } from "@/lib/db/queries/attestation";
 import {
   getIdentityValiditySnapshot,
   getIdentityValiditySourceCursor,
@@ -268,25 +270,45 @@ export async function ingestChainValidityEvents(args: {
       continue;
     }
 
-    const attestation = attestationByWallet.get(walletAddress.toLowerCase());
-    if (!attestation) {
+    const candidates = attestationRows.filter(
+      (row) =>
+        row.walletAddress.toLowerCase() === walletAddress.toLowerCase() &&
+        row.issuedCommitment
+    );
+    if (candidates.length === 0 || log.blockNumber == null) {
+      skippedUnknownAttestation += 1;
+      continue;
+    }
+    const read = {
+      address: network.contracts.identityRegistry as `0x${string}`,
+      abi: identityRegistryAbi,
+      args: [walletAddress] as const,
+      blockNumber: log.blockNumber,
+    };
+    const [active, commitment] = await Promise.all([
+      client.readContract({ ...read, functionName: "isAttested" }),
+      client.readContract({ ...read, functionName: "proofSetHashes" }),
+    ]);
+    const attestation = candidates.find(
+      (row) => row.issuedCommitment === commitment
+    );
+    const blockNumber = getLogBlockNumber(log);
+    if (
+      !(
+        active &&
+        attestation &&
+        (await confirmIssuedAttestation({
+          attestation,
+          commitment,
+          blockNumber,
+        }))
+      )
+    ) {
       skippedUnknownAttestation += 1;
       continue;
     }
 
     const sourceEventId = getLogSourceEventId(log);
-    const blockNumber = getLogBlockNumber(log);
-
-    await db
-      .update(blockchainAttestations)
-      .set({
-        status: "confirmed",
-        blockNumber,
-        confirmedAt: new Date().toISOString(),
-      })
-      .where(eq(blockchainAttestations.id, attestation.id))
-      .run();
-
     const created = await recordChainAttestationConfirmed({
       userId: attestation.userId,
       networkId: args.networkId,

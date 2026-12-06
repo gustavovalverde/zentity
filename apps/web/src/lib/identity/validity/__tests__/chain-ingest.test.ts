@@ -3,11 +3,13 @@ import crypto from "node:crypto";
 import { eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { mockGetBlock, mockGetBlockNumber, mockGetLogs } = vi.hoisted(() => ({
-  mockGetBlock: vi.fn(),
-  mockGetBlockNumber: vi.fn(),
-  mockGetLogs: vi.fn(),
-}));
+const { mockGetBlock, mockGetBlockNumber, mockGetLogs, mockReadContract } =
+  vi.hoisted(() => ({
+    mockGetBlock: vi.fn(),
+    mockGetBlockNumber: vi.fn(),
+    mockGetLogs: vi.fn(),
+    mockReadContract: vi.fn(),
+  }));
 
 vi.mock("viem", async () => {
   const actual = await vi.importActual<typeof import("viem")>("viem");
@@ -18,6 +20,7 @@ vi.mock("viem", async () => {
       getBlock: mockGetBlock,
       getBlockNumber: mockGetBlockNumber,
       getLogs: mockGetLogs,
+      readContract: mockReadContract,
     })),
     http: vi.fn((url: string) => url),
   };
@@ -56,6 +59,7 @@ import {
   createVerification,
   reconcileIdentityBundle,
 } from "@/lib/db/queries/identity";
+import { walletAddresses } from "@/lib/db/schema/auth";
 import {
   blockchainAttestations,
   identityValidityEvents,
@@ -68,6 +72,7 @@ import { recordChainAttestationConfirmed } from "../transition";
 const WALLET_ADDRESS = "0x0000000000000000000000000000000000000003";
 const REVOCATION_TX =
   "0x00000000000000000000000000000000000000000000000000000000000000aa";
+const ISSUED_COMMITMENT = `0x${"a".repeat(64)}`;
 const ATTESTATION_TX =
   "0x00000000000000000000000000000000000000000000000000000000000000bb";
 
@@ -76,6 +81,9 @@ describe("ingestChainValidityEvents", () => {
     vi.clearAllMocks();
     await resetDatabase();
     mockGetBlockNumber.mockResolvedValue(10n);
+    mockReadContract.mockImplementation(async ({ functionName }) =>
+      functionName === "isAttested" ? true : ISSUED_COMMITMENT
+    );
     mockGetBlock.mockResolvedValue({
       hash: "0x00000000000000000000000000000000000000000000000000000000000000cc",
     });
@@ -131,6 +139,8 @@ describe("ingestChainValidityEvents", () => {
         id: attestationId,
         userId,
         status: "confirmed",
+        issuedCommitment: ISSUED_COMMITMENT,
+        issuedVerificationId: verificationId,
         chainId: 11_155_111,
         walletAddress: WALLET_ADDRESS,
         networkId: "confidential_sepolia",
@@ -138,6 +148,10 @@ describe("ingestChainValidityEvents", () => {
       })
       .run();
 
+    await db
+      .insert(walletAddresses)
+      .values({ userId, address: WALLET_ADDRESS, chainId: 11_155_111 })
+      .run();
     mockGetLogs
       .mockResolvedValueOnce([
         {
@@ -177,6 +191,60 @@ describe("ingestChainValidityEvents", () => {
     expect(attestation?.status).toBe("confirmed");
     expect(attestation?.blockNumber).toBe(10);
   });
+
+  it.each(["unlinked", "different commitment"])(
+    "does not confirm a submitted row with %s",
+    async (reason) => {
+      const userId = await createTestUser();
+      const { id } = await db
+        .insert(blockchainAttestations)
+        .values({
+          userId,
+          walletAddress: WALLET_ADDRESS,
+          networkId: "confidential_sepolia",
+          chainId: 11_155_111,
+          status: "submitted",
+          issuedCommitment: ISSUED_COMMITMENT,
+        })
+        .returning({ id: blockchainAttestations.id })
+        .get();
+      if (reason === "different commitment") {
+        await db
+          .insert(walletAddresses)
+          .values({ userId, address: WALLET_ADDRESS, chainId: 11_155_111 })
+          .run();
+        mockReadContract.mockImplementation(async ({ functionName }) =>
+          functionName === "isAttested" ? true : `0x${"b".repeat(64)}`
+        );
+      }
+      mockGetLogs
+        .mockResolvedValueOnce([
+          {
+            args: { user: WALLET_ADDRESS },
+            blockNumber: 10n,
+            logIndex: 1,
+            transactionHash: ATTESTATION_TX,
+          },
+        ])
+        .mockResolvedValueOnce([]);
+      await expect(
+        ingestChainValidityEvents({
+          networkId: "confidential_sepolia",
+          fromBlock: 10,
+        })
+      ).resolves.toMatchObject({
+        attestationsConfirmed: 0,
+        skippedUnknownAttestation: 1,
+      });
+      await expect(
+        db
+          .select()
+          .from(blockchainAttestations)
+          .where(eq(blockchainAttestations.id, id))
+          .get()
+      ).resolves.toMatchObject({ status: "submitted" });
+    }
+  );
 
   it("rejects an unsupported chain before reading any block", async () => {
     mockNetwork.chainId = 1;

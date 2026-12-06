@@ -32,6 +32,44 @@ function extractError(
   return fallback;
 }
 
+function siweError(
+  error: BetterFetchResponse<unknown>["error"],
+  fallback: string
+): Error {
+  return Object.assign(new Error(extractError(error, fallback)), {
+    code: error?.code,
+  });
+}
+
+interface WalletConfirmation {
+  address: string;
+  chainId: number;
+  signMessage: SignMessageFn;
+}
+
+async function confirmWallet(
+  $fetch: ClientFetch,
+  purpose: "link" | "verify",
+  params: WalletConfirmation
+) {
+  const path = `/wallet/siwe/${purpose}`;
+  const message = await requestChallenge($fetch, `${path}/challenge`, params);
+  const signature = await params.signMessage(message);
+  const result = await $fetch<{ success: boolean }>(`${path}/complete`, {
+    method: "POST",
+    body: { message, signature },
+  });
+  if (result.error || !result.data) {
+    throw siweError(
+      result.error,
+      purpose === "link"
+        ? "Wallet linking failed"
+        : "Wallet confirmation failed"
+    );
+  }
+  return result.data;
+}
+
 async function requestChallenge(
   $fetch: ClientFetch,
   path: string,
@@ -42,9 +80,7 @@ async function requestChallenge(
     body: { address: params.address, chainId: params.chainId },
   });
   if (response.error || !response.data) {
-    throw new Error(
-      extractError(response.error, "Failed to request a sign-in message")
-    );
+    throw siweError(response.error, "Failed to request a wallet message");
   }
   return response.data.message;
 }
@@ -101,35 +137,10 @@ export const siweAuthClient = () => ({
         },
       },
       siwe: {
-        /**
-         * Confirms in the current session that the user holds this wallet,
-         * without signing in again.
-         */
-        verifyWallet: async (params: {
-          address: string;
-          chainId: number;
-          signMessage: SignMessageFn;
-        }) => {
-          const message = await requestChallenge(
-            $fetch,
-            "/wallet/siwe/verify/challenge",
-            params
-          );
-          const signature = await params.signMessage(message);
-
-          const verifyRes = await $fetch<{ success: boolean }>(
-            "/wallet/siwe/verify/complete",
-            { method: "POST", body: { message, signature } }
-          );
-
-          if (verifyRes.error || !verifyRes.data) {
-            throw new Error(
-              extractError(verifyRes.error, "Wallet confirmation failed")
-            );
-          }
-
-          return verifyRes.data;
-        },
+        verifyWallet: (params: WalletConfirmation) =>
+          confirmWallet($fetch, "verify", params),
+        linkWallet: (params: WalletConfirmation) =>
+          confirmWallet($fetch, "link", params),
       },
       signIn: {
         siwe: async (params: {

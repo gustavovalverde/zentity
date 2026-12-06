@@ -12,6 +12,10 @@ import { TRPCError } from "@trpc/server";
 import z from "zod";
 
 import {
+  getAuthenticationStateBySessionId,
+  getSessionWalletAddress,
+} from "@/lib/auth/auth-context";
+import {
   ON_CHAIN_POLICY_VERSION,
   POLICY_VERSION,
 } from "@/lib/blockchain/attestation/policy";
@@ -27,15 +31,13 @@ import {
   getNetworkById,
 } from "@/lib/blockchain/networks";
 import {
+  confirmIssuedAttestation,
   createBlockchainAttestation,
-  getAttestationEvidenceByUserAndVerification,
   getBlockchainAttestationByUserAndNetwork,
   getBlockchainAttestationsByUserId,
-  resetBlockchainAttestation,
-  updateBlockchainAttestationConfirmed,
+  recordAttestationIssuance,
   updateBlockchainAttestationFailed,
   updateBlockchainAttestationSubmitted,
-  updateBlockchainAttestationWallet,
   upsertAttestationEvidence,
 } from "@/lib/db/queries/attestation";
 import { isWalletLinkedToUser } from "@/lib/db/queries/auth";
@@ -47,13 +49,28 @@ import { getVerificationReadModel } from "@/lib/identity/verification/read-model
 
 import { protectedProcedure, requireFeature, router } from "../server";
 
-const RATE_LIMIT_MAX_ATTEMPTS = 5;
+const SUBMISSION_WINDOW_MS = 15 * 60_000;
 const attestationEncryptionLimiter = createRateLimiter({
   windowMs: 60_000,
   max: 5,
 });
 
 export const attestationRouter = router({
+  walletStatus: protectedProcedure
+    .input(z.object({ address: z.string().regex(/^0x[a-fA-F0-9]{40}$/) }))
+    .query(async ({ ctx, input }) => {
+      const [linked, signedWallet, auth] = await Promise.all([
+        isWalletLinkedToUser(ctx.userId, input.address),
+        getSessionWalletAddress(ctx.session.session.id),
+        getAuthenticationStateBySessionId(ctx.session.session.id),
+      ]);
+      return {
+        linked,
+        canSubmit:
+          auth?.authStrength === "strong" ||
+          signedWallet?.toLowerCase() === input.address.toLowerCase(),
+      };
+    }),
   networks: protectedProcedure.query(async ({ ctx }) => {
     const networks = getEnabledNetworks();
     const attestations =
@@ -137,6 +154,19 @@ export const attestationRouter = router({
         });
       }
 
+      if (ctx.assuranceState.auth?.loginMethod === "eip712") {
+        const signedWallet =
+          ctx.authenticatedWith === "session_cookie" && ctx.session
+            ? await getSessionWalletAddress(ctx.session.session.id)
+            : null;
+        if (signedWallet?.toLowerCase() !== input.walletAddress.toLowerCase()) {
+          throw new TRPCError({
+            code: "FORBIDDEN",
+            message: "Confirm this wallet to register on-chain.",
+          });
+        }
+      }
+
       const model = await getVerificationReadModel(ctx.userId);
 
       if (!model.verificationId) {
@@ -164,30 +194,29 @@ export const attestationRouter = router({
 
       const provider = createProvider(input.networkId);
 
-      // Rate limiting
       const existing = await getBlockchainAttestationByUserAndNetwork(
         ctx.userId,
         input.networkId
       );
-      if (existing && existing.retryCount >= RATE_LIMIT_MAX_ATTEMPTS) {
-        throw new TRPCError({
-          code: "TOO_MANY_REQUESTS",
-          message: `Too many attestation attempts (${RATE_LIMIT_MAX_ATTEMPTS}). Contact support.`,
-        });
-      }
 
       // Check on-chain status
       const chainStatus = await provider.getAttestationStatus(
         input.walletAddress
       );
       if (chainStatus.isAttested) {
-        const evidence = await getAttestationEvidenceByUserAndVerification(
-          ctx.userId,
-          model.verificationId
-        );
         if (
-          !evidence?.proofSetHash ||
-          evidence.proofSetHash !== chainStatus.proofSetHash
+          !existing ||
+          existing.walletAddress.toLowerCase() !==
+            input.walletAddress.toLowerCase() ||
+          existing.issuedVerificationId !== model.verificationId ||
+          !existing.issuedCommitment ||
+          existing.issuedCommitment !== chainStatus.proofSetHash ||
+          (existing.status !== "confirmed" &&
+            !(await confirmIssuedAttestation({
+              attestation: existing,
+              commitment: chainStatus.proofSetHash,
+              blockNumber: chainStatus.blockNumber ?? null,
+            })))
         ) {
           throw new TRPCError({
             code: "CONFLICT",
@@ -195,50 +224,14 @@ export const attestationRouter = router({
               "This wallet's on-chain attestation does not match your current verification.",
           });
         }
-
-        const attestation =
-          existing ??
-          (await createBlockchainAttestation({
-            userId: ctx.userId,
-            walletAddress: input.walletAddress,
-            networkId: input.networkId,
-            chainId: network.chainId,
-          }));
-
-        if (existing) {
-          const walletChanged =
-            existing.walletAddress.toLowerCase() !==
-            input.walletAddress.toLowerCase();
-
-          await updateBlockchainAttestationWallet(
-            attestation.id,
-            input.walletAddress,
-            network.chainId
-          );
-
-          if (walletChanged || existing.status !== "pending") {
-            await resetBlockchainAttestation(attestation.id);
-          }
-        }
-
-        if (chainStatus.txHash) {
-          await updateBlockchainAttestationSubmitted(
-            attestation.id,
-            chainStatus.txHash
-          );
-        }
-
-        await updateBlockchainAttestationConfirmed(
-          attestation.id,
-          chainStatus.blockNumber ?? null
-        );
+        const txHash = existing.txHash ?? undefined;
 
         return {
           status: "confirmed" as const,
           alreadyAttested: true,
-          txHash: chainStatus.txHash,
-          explorerUrl: chainStatus.txHash
-            ? getExplorerTxUrl(input.networkId, chainStatus.txHash)
+          txHash,
+          explorerUrl: txHash
+            ? getExplorerTxUrl(input.networkId, txHash)
             : undefined,
         };
       }
@@ -265,32 +258,6 @@ export const attestationRouter = router({
         bundle?.pepScreeningResult === "match" ||
         bundle?.sanctionsScreeningResult === "match";
 
-      // Create or reset DB record
-      const attestation =
-        existing ??
-        (await createBlockchainAttestation({
-          userId: ctx.userId,
-          walletAddress: input.walletAddress,
-          networkId: input.networkId,
-          chainId: network.chainId,
-        }));
-
-      if (existing) {
-        const walletChanged =
-          existing.walletAddress.toLowerCase() !==
-          input.walletAddress.toLowerCase();
-
-        await updateBlockchainAttestationWallet(
-          attestation.id,
-          input.walletAddress,
-          network.chainId
-        );
-
-        if (walletChanged || attestation.status !== "pending") {
-          await resetBlockchainAttestation(attestation.id);
-        }
-      }
-
       const proofSetHash = await computeProofSetHash(
         ctx.userId,
         model.verificationId
@@ -307,12 +274,34 @@ export const attestationRouter = router({
         proofSetHash,
       });
 
+      const attestation =
+        existing ??
+        (await createBlockchainAttestation({
+          userId: ctx.userId,
+          walletAddress: input.walletAddress,
+          networkId: input.networkId,
+          chainId: network.chainId,
+        }));
+      if (
+        !(await recordAttestationIssuance({
+          id: attestation.id,
+          walletAddress: input.walletAddress,
+          chainId: network.chainId,
+          verificationId: model.verificationId,
+          commitment: proofSetHash,
+        }))
+      ) {
+        throw new TRPCError({
+          code: "CONFLICT",
+          message: "An attestation is already submitted.",
+        });
+      }
+
       await upsertAttestationEvidence({
         userId: ctx.userId,
         verificationId: model.verificationId,
         policyVersion: POLICY_VERSION,
         policyHash: POLICY_HASH,
-        proofSetHash,
       });
 
       return {
@@ -452,22 +441,6 @@ export const attestationRouter = router({
         });
       }
 
-      if (attestation.status === "confirmed") {
-        // Self-heal for rows confirmed before the validity-pipeline trigger
-        // landed in attestation.refresh: idempotent thanks to the
-        // (source, sourceNetwork, sourceEventId) unique index, so safe to
-        // call on every refresh.
-        if (attestation.txHash) {
-          await recordChainAttestationConfirmed({
-            userId: ctx.userId,
-            networkId: input.networkId,
-            sourceEventId: `tx:${attestation.txHash}`,
-            blockNumber: attestation.blockNumber,
-          });
-        }
-        return { status: "confirmed", blockNumber: attestation.blockNumber };
-      }
-
       if (attestation.status !== "submitted" || !attestation.txHash) {
         return { status: attestation.status };
       }
@@ -476,51 +449,55 @@ export const attestationRouter = router({
         const provider = createProvider(input.networkId);
         const txStatus = await provider.checkTransaction(attestation.txHash);
 
-        if (txStatus.failed) {
-          const errorMessage = txStatus.error ?? "Transaction reverted";
-          await updateBlockchainAttestationFailed(
-            attestation.id,
-            attestation.txHash,
-            errorMessage
-          );
-          return { status: "failed", error: errorMessage };
+        const submittedAt = Date.parse(
+          attestation.submittedAt ?? attestation.updatedAt
+        );
+        const expired =
+          !(txStatus.confirmed || txStatus.failed) &&
+          Date.now() >= submittedAt + SUBMISSION_WINDOW_MS;
+        let errorMessage = txStatus.failed
+          ? (txStatus.error ?? "Transaction reverted")
+          : undefined;
+        if (expired) {
+          errorMessage =
+            "The transaction was not mined within 15 minutes. You can try again.";
         }
 
         if (txStatus.confirmed) {
           const chainStatus = await provider.getAttestationStatus(
             attestation.walletAddress
           );
-
           if (!chainStatus.isAttested) {
-            const errorMessage =
+            errorMessage =
               "Transaction confirmed without an active on-chain attestation";
-
-            await updateBlockchainAttestationFailed(
-              attestation.id,
-              attestation.txHash,
-              errorMessage
-            );
-
-            return { status: "failed", error: errorMessage };
+          } else if (
+            await confirmIssuedAttestation({
+              attestation,
+              commitment: chainStatus.proofSetHash,
+              blockNumber: txStatus.blockNumber ?? null,
+              txHash: attestation.txHash,
+            })
+          ) {
+            await recordChainAttestationConfirmed({
+              userId: ctx.userId,
+              networkId: input.networkId,
+              sourceEventId: `tx:${attestation.txHash}`,
+              blockNumber: txStatus.blockNumber ?? null,
+            });
+            return { status: "confirmed", blockNumber: txStatus.blockNumber };
+          } else {
+            errorMessage =
+              "The on-chain attestation does not match this account's issued permit.";
           }
+        }
 
-          await updateBlockchainAttestationConfirmed(
+        if (errorMessage) {
+          await updateBlockchainAttestationFailed(
             attestation.id,
-            txStatus.blockNumber ?? null
+            attestation.txHash,
+            errorMessage
           );
-
-          // Fan out: schedules mirror_compliance_write + RP validity notices.
-          // Distinct sourceEventId scheme ("tx:<hash>") so a future
-          // chain-ingest pass over the same tx (which uses "<hash>:<logIndex>")
-          // doesn't collide with this row.
-          await recordChainAttestationConfirmed({
-            userId: ctx.userId,
-            networkId: input.networkId,
-            sourceEventId: `tx:${attestation.txHash}`,
-            blockNumber: txStatus.blockNumber ?? null,
-          });
-
-          return { status: "confirmed", blockNumber: txStatus.blockNumber };
+          return { status: "failed", error: errorMessage };
         }
 
         return { status: "submitted", pending: true };

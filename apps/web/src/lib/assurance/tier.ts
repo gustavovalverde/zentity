@@ -146,6 +146,19 @@ function resolveAuthStrength(
   return typeof auth === "string" ? auth : auth.authStrength;
 }
 
+function meetsFeatureAuthentication(
+  feature: FeatureName,
+  auth: AuthenticationState | AuthStrength | null
+): boolean {
+  return (
+    !FEATURE_REQUIREMENTS[feature].requiresStrongAuth ||
+    resolveAuthStrength(auth) === "strong" ||
+    (feature === "attestation" &&
+      typeof auth === "object" &&
+      auth?.loginMethod === "eip712")
+  );
+}
+
 export function canAccessFeature(
   feature: FeatureName,
   tier: AccountTier,
@@ -153,8 +166,7 @@ export function canAccessFeature(
 ): boolean {
   const req = FEATURE_REQUIREMENTS[feature];
   const tierOk = tier >= req.minTier;
-  const authOk =
-    !req.requiresStrongAuth || resolveAuthStrength(auth) === "strong";
+  const authOk = meetsFeatureAuthentication(feature, auth);
   return tierOk && authOk;
 }
 
@@ -172,8 +184,10 @@ export function getBlockedReason(
     return "Complete identity verification to access this feature";
   }
 
-  if (req.requiresStrongAuth && resolveAuthStrength(auth) !== "strong") {
-    return "Passkey authentication required for this feature";
+  if (!meetsFeatureAuthentication(feature, auth)) {
+    return feature === "attestation"
+      ? "Confirm your passkey or linked wallet to register on-chain"
+      : "Passkey authentication required for this feature";
   }
 
   return null;

@@ -9,6 +9,7 @@ import {
   getAttestationEvidenceByUserAndVerification,
   getBlockchainAttestationByUserAndNetwork,
   getBlockchainAttestationsByUserId,
+  recordAttestationIssuance,
   resetBlockchainAttestation,
   updateBlockchainAttestationConfirmed,
   updateBlockchainAttestationFailed,
@@ -158,6 +159,38 @@ describe("attestation queries", () => {
     await expect(
       computeProofSetHash(userId, crypto.randomUUID())
     ).resolves.not.toBe(commitment);
+  });
+
+  it("keeps the issued commitment separate from later verification proofs", async () => {
+    const userId = await createTestUser();
+    const verificationId = crypto.randomUUID();
+    const walletAddress = "0x0000000000000000000000000000000000000001";
+    const attestation = await createBlockchainAttestation({
+      userId,
+      networkId: "sepolia",
+      chainId: 11_155_111,
+      walletAddress,
+    });
+    expect(
+      await recordAttestationIssuance({
+        id: attestation.id,
+        walletAddress,
+        chainId: 11_155_111,
+        verificationId,
+        commitment: "issued",
+      })
+    ).toBe(true);
+    await upsertAttestationEvidence({
+      userId,
+      verificationId,
+      proofSetHash: "new-proofs",
+    });
+    await expect(
+      getBlockchainAttestationByUserAndNetwork(userId, "sepolia")
+    ).resolves.toMatchObject({
+      issuedCommitment: "issued",
+      issuedVerificationId: verificationId,
+    });
   });
 
   it("refreshes updatedAt on updates that do not set it", async () => {

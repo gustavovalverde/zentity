@@ -3,7 +3,8 @@ import type {
   BlockchainAttestation,
 } from "../schema/identity";
 
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, exists, ne, sql } from "drizzle-orm";
+import { getAddress } from "viem";
 
 import {
   COMPLIANCE_ONCHAIN_TIERS,
@@ -12,7 +13,7 @@ import {
 } from "@/lib/identity/verification/compliance";
 
 import { type DbExecutor, db } from "../connection";
-import { isoTimestampNow } from "../schema/auth";
+import { isoTimestampNow, walletAddresses } from "../schema/auth";
 import {
   attestationEvidence,
   blockchainAttestations,
@@ -236,6 +237,85 @@ export async function getBlockchainAttestationsByUserId(
     .all();
 }
 
+export async function confirmIssuedAttestation(input: {
+  attestation: Pick<BlockchainAttestation, "id" | "userId" | "walletAddress">;
+  commitment: string | undefined;
+  blockNumber: number | null;
+  txHash?: string;
+}): Promise<boolean> {
+  if (!input.commitment) {
+    return false;
+  }
+  const { attestation, txHash } = input;
+  const linkedWallet = db
+    .select({ id: walletAddresses.id })
+    .from(walletAddresses)
+    .where(
+      and(
+        eq(walletAddresses.userId, attestation.userId),
+        eq(walletAddresses.address, getAddress(attestation.walletAddress))
+      )
+    );
+  const confirmed = await db
+    .update(blockchainAttestations)
+    .set({
+      status: "confirmed",
+      blockNumber: input.blockNumber,
+      confirmedAt: isoTimestampNow,
+    })
+    .where(
+      and(
+        eq(blockchainAttestations.id, attestation.id),
+        eq(blockchainAttestations.userId, attestation.userId),
+        eq(blockchainAttestations.walletAddress, attestation.walletAddress),
+        eq(blockchainAttestations.issuedCommitment, input.commitment),
+        txHash
+          ? and(
+              eq(blockchainAttestations.txHash, txHash),
+              eq(blockchainAttestations.status, "submitted")
+            )
+          : undefined,
+        exists(linkedWallet)
+      )
+    )
+    .returning({ id: blockchainAttestations.id })
+    .get();
+  return Boolean(confirmed);
+}
+
+export async function recordAttestationIssuance(input: {
+  id: string;
+  walletAddress: string;
+  chainId: number;
+  verificationId: string;
+  commitment: string;
+}): Promise<boolean> {
+  const row = await db
+    .update(blockchainAttestations)
+    .set({
+      walletAddress: input.walletAddress,
+      chainId: input.chainId,
+      issuedCommitment: input.commitment,
+      issuedVerificationId: input.verificationId,
+      status: "pending",
+      submittedAt: null,
+      txHash: null,
+      blockNumber: null,
+      confirmedAt: null,
+      revokedAt: null,
+      errorMessage: null,
+    })
+    .where(
+      and(
+        eq(blockchainAttestations.id, input.id),
+        ne(blockchainAttestations.status, "submitted")
+      )
+    )
+    .returning({ id: blockchainAttestations.id })
+    .get();
+  return Boolean(row);
+}
+
 export async function updateBlockchainAttestationSubmitted(
   id: string,
   txHash: string
@@ -244,6 +324,7 @@ export async function updateBlockchainAttestationSubmitted(
     .update(blockchainAttestations)
     .set({
       status: "submitted",
+      submittedAt: isoTimestampNow,
       txHash,
     })
     .where(eq(blockchainAttestations.id, id))
@@ -309,6 +390,9 @@ export async function resetBlockchainAttestation(id: string): Promise<void> {
     .update(blockchainAttestations)
     .set({
       status: "pending",
+      submittedAt: null,
+      issuedCommitment: null,
+      issuedVerificationId: null,
       txHash: null,
       blockNumber: null,
       confirmedAt: null,

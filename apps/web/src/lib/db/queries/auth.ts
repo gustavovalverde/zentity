@@ -239,11 +239,67 @@ export async function deleteIncompleteSignup(userId: string): Promise<void> {
   await db.delete(users).where(eq(users.id, userId)).run();
 }
 
+/** Stores the linked wallet and its recovery factor in one transaction. */
+export function linkWalletToUser(input: {
+  userId: string;
+  address: string;
+  chainId: number;
+}) {
+  const address = getAddress(input.address);
+  return db.transaction(async (tx) => {
+    const existing = await tx
+      .select({ userId: walletAddresses.userId })
+      .from(walletAddresses)
+      .where(eq(walletAddresses.address, address))
+      .get();
+    if (existing) {
+      return existing.userId === input.userId
+        ? "already_linked"
+        : "wallet_in_use";
+    }
+    const account = await tx
+      .select({ id: accounts.id })
+      .from(accounts)
+      .where(
+        and(
+          eq(accounts.userId, input.userId),
+          eq(accounts.providerId, "eip712")
+        )
+      )
+      .get();
+    if (account) {
+      return "account_has_wallet";
+    }
+
+    const id = crypto.randomUUID();
+    const now = new Date();
+    await tx
+      .insert(accounts)
+      .values({
+        id,
+        accountId: id,
+        providerId: "eip712",
+        userId: input.userId,
+        createdAt: now,
+        updatedAt: now,
+      })
+      .run();
+    await tx
+      .insert(walletAddresses)
+      .values({
+        userId: input.userId,
+        address,
+        chainId: input.chainId,
+        isPrimary: true,
+        createdAt: now.toISOString(),
+      })
+      .run();
+    return "linked";
+  });
+}
+
 /**
- * Whether the user's own sign-up linked this wallet. Only the Sign-In with
- * Ethereum sign-up (`/sign-up/siwe/complete`) writes a `wallet_address` row,
- * after it verifies the wallet's signatures, so a row proves the user
- * controls the address.
+ * Whether a verified Sign-In with Ethereum ceremony linked this wallet to the user.
  */
 export async function isWalletLinkedToUser(
   userId: string,

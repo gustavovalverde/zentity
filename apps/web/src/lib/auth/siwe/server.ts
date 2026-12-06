@@ -19,22 +19,35 @@ import { z } from "zod";
 import { env } from "@/env";
 import {
   createSessionAuthenticationContext,
+  getAuthenticationStateBySessionId,
   replaceSessionAuthenticationContext,
 } from "@/lib/auth/auth-context";
-import { isWalletLinkedToUser } from "@/lib/db/queries/auth";
+import {
+  checkRecoveryFactorChange,
+  notifyRecoveryFactorChange,
+  REVERIFICATION_REQUIRED,
+  REVERIFICATION_REQUIRED_MESSAGE,
+} from "@/lib/auth/recovery-factors";
+import { isWalletLinkedToUser, linkWalletToUser } from "@/lib/db/queries/auth";
 
 /**
  * What a wallet signature authorizes. Each purpose has its own statement, and
  * a challenge redeems only for the purpose it was issued for, so a signature
  * made to sign in cannot create an account or authorize a first-party app.
  */
-type SiwePurpose = "sign-in" | "sign-up" | "first-party-app" | "confirm";
+type SiwePurpose =
+  | "sign-in"
+  | "sign-up"
+  | "first-party-app"
+  | "confirm"
+  | "link";
 
 const STATEMENTS: Record<SiwePurpose, string> = {
   "sign-in": "Sign in to Zentity with this wallet.",
   "sign-up": "Create a Zentity account with this wallet.",
   "first-party-app": "Sign in to Zentity from a first-party app.",
   confirm: "Confirm it's you to Zentity with this wallet.",
+  link: "Link this wallet to your signed-in Zentity account.",
 };
 
 const CHALLENGE_TTL_MS = 5 * 60 * 1000;
@@ -42,6 +55,7 @@ const CHALLENGE_TTL_MS = 5 * 60 * 1000;
 interface IssuedChallenge {
   message: string;
   purpose: SiwePurpose;
+  sessionId?: string;
 }
 
 type SiweRedemption =
@@ -72,7 +86,13 @@ function parseIssuedChallenge(value: string): IssuedChallenge | null {
   try {
     const parsed = JSON.parse(value) as Partial<IssuedChallenge>;
     if (typeof parsed.message === "string" && parsed.purpose) {
-      return { message: parsed.message, purpose: parsed.purpose };
+      return {
+        message: parsed.message,
+        purpose: parsed.purpose,
+        ...(typeof parsed.sessionId === "string" && {
+          sessionId: parsed.sessionId,
+        }),
+      };
     }
   } catch {
     // An unreadable row redeems nothing.
@@ -107,6 +127,7 @@ export async function issueSiweChallenge(
     chainId: number;
     purpose: SiwePurpose;
     requestId?: string;
+    sessionId?: string;
   }
 ): Promise<string> {
   const { domain, scheme, uri } = appOrigin();
@@ -132,6 +153,7 @@ export async function issueSiweChallenge(
     value: JSON.stringify({
       message,
       purpose: params.purpose,
+      ...(params.sessionId ? { sessionId: params.sessionId } : {}),
     } satisfies IssuedChallenge),
     expiresAt: expirationTime,
   });
@@ -151,6 +173,7 @@ export async function redeemSiweChallenge(
     message: string;
     purpose: SiwePurpose;
     requestId?: string;
+    sessionId?: string;
     signature: string;
   }
 ): Promise<SiweRedemption> {
@@ -172,6 +195,7 @@ export async function redeemSiweChallenge(
     !(
       issued?.purpose === params.purpose &&
       issued.message === params.message &&
+      issued.sessionId === params.sessionId &&
       parsed.address &&
       parsed.chainId &&
       parsed.requestId === params.requestId &&
@@ -201,7 +225,12 @@ const REDEMPTION_ERRORS = {
 
 async function redeemOrThrow(
   internalAdapter: InternalAdapter,
-  params: { message: string; purpose: SiwePurpose; signature: string }
+  params: {
+    message: string;
+    purpose: SiwePurpose;
+    signature: string;
+    sessionId?: string;
+  }
 ): Promise<{ address: Address; chainId: number }> {
   const redemption = await redeemSiweChallenge(internalAdapter, params);
   if (!redemption.ok) {
@@ -216,6 +245,28 @@ const challengeBody = z.object({
   address: z.string().refine((value) => isAddress(value), "Invalid address"),
   chainId: z.number().int().positive(),
 });
+
+async function requireWalletLinkAuthorization(session: {
+  session: { id: string };
+  user: { id: string };
+}) {
+  if ((session.user as { isAnonymous?: boolean }).isAnonymous) {
+    throw new APIError("FORBIDDEN", {
+      message: "Finish account creation before linking a wallet.",
+    });
+  }
+  const decision = await checkRecoveryFactorChange({
+    userId: session.user.id,
+    sessionId: session.session.id,
+    change: "wallet",
+  });
+  if (!decision.allowed) {
+    throw new APIError("FORBIDDEN", {
+      code: REVERIFICATION_REQUIRED,
+      message: REVERIFICATION_REQUIRED_MESSAGE,
+    });
+  }
+}
 
 function walletNotLinked(): APIError {
   return new APIError("BAD_REQUEST", {
@@ -351,35 +402,13 @@ export const siweAuth = (options: { emailDomainName: string }) => {
             );
           }
 
-          // Create account
-          const generatedAccountId = ctx.context.generateId({
-            model: "account",
-          });
-          if (!generatedAccountId) {
-            throw new APIError("INTERNAL_SERVER_ERROR", {
-              message: "Failed to generate account ID",
+          if (
+            (await linkWalletToUser({ userId, address, chainId })) !== "linked"
+          ) {
+            throw new APIError("BAD_REQUEST", {
+              message: "Wallet already registered",
             });
           }
-          const accountId = generatedAccountId;
-          await ctx.context.internalAdapter.createAccount({
-            accountId,
-            providerId: "eip712",
-            userId,
-            createdAt: new Date(),
-            updatedAt: new Date(),
-          });
-
-          // Create wallet address record
-          await ctx.context.adapter.create({
-            model: "walletAddress",
-            data: {
-              userId,
-              address,
-              chainId,
-              isPrimary: true,
-              createdAt: new Date(),
-            },
-          });
 
           // Create session
           const newSession =
@@ -400,6 +429,7 @@ export const siweAuth = (options: { emailDomainName: string }) => {
           await createSessionAuthenticationContext({
             userId,
             loginMethod: "eip712",
+            walletAddress: address,
             sourceKind: "better_auth",
             sessionId: newSession.id,
           });
@@ -427,13 +457,13 @@ export const siweAuth = (options: { emailDomainName: string }) => {
           use: [sensitiveSessionMiddleware],
         },
         async (ctx) => {
-          const { user } = ctx.context.session;
+          const { session, user } = ctx.context.session;
           if (!(await isWalletLinkedToUser(user.id, ctx.body.address))) {
             throw walletNotLinked();
           }
           const message = await issueSiweChallenge(
             ctx.context.internalAdapter,
-            { ...ctx.body, purpose: "confirm" }
+            { ...ctx.body, purpose: "confirm", sessionId: session.id }
           );
           return ctx.json({ message });
         }
@@ -450,20 +480,95 @@ export const siweAuth = (options: { emailDomainName: string }) => {
           use: [sensitiveSessionMiddleware],
         },
         async (ctx) => {
+          const { session, user } = ctx.context.session;
           const { address } = await redeemOrThrow(ctx.context.internalAdapter, {
             ...ctx.body,
             purpose: "confirm",
+            sessionId: session.id,
           });
-          const { session, user } = ctx.context.session;
           if (!(await isWalletLinkedToUser(user.id, address))) {
             throw walletNotLinked();
           }
           await replaceSessionAuthenticationContext({
             userId: user.id,
             loginMethod: "eip712",
+            walletAddress: address,
             sourceKind: "better_auth",
             sessionId: session.id,
           });
+          return ctx.json({ success: true });
+        }
+      ),
+
+      siweLinkChallenge: createAuthEndpoint(
+        "/wallet/siwe/link/challenge",
+        {
+          method: "POST",
+          body: challengeBody,
+          use: [sensitiveSessionMiddleware],
+        },
+        async (ctx) => {
+          const session = ctx.context.session;
+          await requireWalletLinkAuthorization(session);
+          const message = await issueSiweChallenge(
+            ctx.context.internalAdapter,
+            {
+              ...ctx.body,
+              purpose: "link",
+              sessionId: session.session.id,
+            }
+          );
+          return ctx.json({ message });
+        }
+      ),
+
+      siweLinkComplete: createAuthEndpoint(
+        "/wallet/siwe/link/complete",
+        {
+          method: "POST",
+          body: z.object({
+            message: z.string().min(1),
+            signature: z.string().min(1),
+          }),
+          use: [sensitiveSessionMiddleware],
+        },
+        async (ctx) => {
+          const current = ctx.context.session;
+          await requireWalletLinkAuthorization(current);
+          const { address, chainId } = await redeemOrThrow(
+            ctx.context.internalAdapter,
+            {
+              ...ctx.body,
+              purpose: "link",
+              sessionId: current.session.id,
+            }
+          );
+          const userId = current.user.id;
+          const result = await linkWalletToUser({ userId, address, chainId });
+          if (result === "wallet_in_use" || result === "account_has_wallet") {
+            throw new APIError("CONFLICT", {
+              message:
+                "A wallet is already linked to this account or the requested wallet is in use.",
+            });
+          }
+          if (result === "linked") {
+            await notifyRecoveryFactorChange({
+              userId,
+              notice: "wallet_linked",
+            });
+          }
+          const authentication = await getAuthenticationStateBySessionId(
+            current.session.id
+          );
+          if (authentication?.authStrength !== "strong") {
+            await replaceSessionAuthenticationContext({
+              userId,
+              loginMethod: "eip712",
+              walletAddress: address,
+              sourceKind: "better_auth",
+              sessionId: current.session.id,
+            });
+          }
           return ctx.json({ success: true });
         }
       ),
@@ -542,6 +647,7 @@ export const siweAuth = (options: { emailDomainName: string }) => {
           await createSessionAuthenticationContext({
             userId: user.id,
             loginMethod: "eip712",
+            walletAddress: address,
             sourceKind: "better_auth",
             sessionId: newSession.id,
           });

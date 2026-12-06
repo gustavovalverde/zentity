@@ -256,6 +256,21 @@ test.describe("Web3 workflow (Hardhat + mock relayer)", () => {
       await hardhatNetworkButton.click();
     }
 
+    const linkWalletButton = page.getByRole("button", {
+      name: "Link wallet",
+      exact: true,
+    });
+    const registerOnNetwork = page.getByRole("button", {
+      name: REGISTER_ON_BUTTON,
+    });
+    await expect(linkWalletButton.or(registerOnNetwork)).toBeVisible({
+      timeout: 60_000,
+    });
+    if (await linkWalletButton.isVisible()) {
+      await linkWalletButton.click();
+      await expect(registerOnNetwork).toBeVisible({ timeout: 60_000 });
+    }
+
     const registerButton = page.getByRole("button", {
       name: REGISTER_ON_BUTTON,
     });

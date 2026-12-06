@@ -201,6 +201,7 @@ export const authenticationContexts = sqliteTable(
       mode: "timestamp_ms",
     }).notNull(),
     sourceSessionId: text("source_session_id"),
+    walletAddress: text("wallet_address"),
     referenceType: text("reference_type"),
     referenceId: text("reference_id"),
     createdAt: integer("created_at", { mode: "timestamp_ms" })

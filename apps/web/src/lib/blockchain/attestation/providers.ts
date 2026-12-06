@@ -387,50 +387,46 @@ export class AttestationProvider implements IAttestationProvider {
   }
 
   async getAttestationStatus(userAddress: string): Promise<AttestationStatus> {
-    try {
-      const client = this.getWalletClient();
-      const contractAddress = this.getContractAddress();
-      const addr = userAddress as `0x${string}`;
+    const client = this.getWalletClient();
+    const contractAddress = this.getContractAddress();
+    const addr = userAddress as `0x${string}`;
 
-      const [isAttested, attestationId, timestamp, proofSetHash] =
-        await Promise.all([
-          client.readContract({
-            address: contractAddress,
-            abi: identityRegistryAbi,
-            functionName: "isAttested",
-            args: [addr],
-          }),
-          client.readContract({
-            address: contractAddress,
-            abi: identityRegistryAbi,
-            functionName: "currentAttestationId",
-            args: [addr],
-          }),
-          client.readContract({
-            address: contractAddress,
-            abi: identityRegistryAbi,
-            functionName: "attestationTimestamp",
-            args: [addr],
-          }),
-          client.readContract({
-            address: contractAddress,
-            abi: identityRegistryAbi,
-            functionName: "proofSetHashes",
-            args: [addr],
-          }),
-        ]);
+    const [isAttested, attestationId, timestamp, proofSetHash] =
+      await Promise.all([
+        client.readContract({
+          address: contractAddress,
+          abi: identityRegistryAbi,
+          functionName: "isAttested",
+          args: [addr],
+        }),
+        client.readContract({
+          address: contractAddress,
+          abi: identityRegistryAbi,
+          functionName: "currentAttestationId",
+          args: [addr],
+        }),
+        client.readContract({
+          address: contractAddress,
+          abi: identityRegistryAbi,
+          functionName: "attestationTimestamp",
+          args: [addr],
+        }),
+        client.readContract({
+          address: contractAddress,
+          abi: identityRegistryAbi,
+          functionName: "proofSetHashes",
+          args: [addr],
+        }),
+      ]);
 
-      const ts = Number(timestamp);
+    const ts = Number(timestamp);
 
-      return {
-        isAttested,
-        proofSetHash,
-        attestationId: Number(attestationId),
-        attestedAt: ts > 0 ? new Date(ts * 1000).toISOString() : undefined,
-      };
-    } catch {
-      return { isAttested: false };
-    }
+    return {
+      isAttested,
+      proofSetHash,
+      attestationId: Number(attestationId),
+      attestedAt: ts > 0 ? new Date(ts * 1000).toISOString() : undefined,
+    };
   }
 
   /** Registrar-initiated revocation via revokeIdentityFor */

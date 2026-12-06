@@ -11,7 +11,8 @@
  * To run locally:
  * E2E_RUN_WEB3=true pnpm test:e2e --project=web3-hardhat e2e/web3/metamask-hardhat.spec.ts
  */
-import { expect } from "@playwright/test";
+import { expect, request } from "@playwright/test";
+import { mnemonicToAccount } from "viem/accounts";
 
 import { appUrl, test } from "../fixtures/metamask";
 import {
@@ -112,7 +113,8 @@ test.describe("MetaMask wallet (Hardhat)", () => {
     expect(await transactionHash).toMatch(TRANSACTION_HASH_PATTERN);
   });
 
-  test("submits an attestation through a consent signature and a transaction", async ({
+  test("submits an attestation in a SIWE session through MetaMask", async ({
+    context,
     page,
     wallet,
   }) => {
@@ -126,6 +128,33 @@ test.describe("MetaMask wallet (Hardhat)", () => {
     // database is in. MetaMask lists the mnemonic's first accounts after the
     // import, so this needs no account creation.
     await wallet.switchAccount(HARDHAT_SECOND_ACCOUNT_NAME);
+
+    const signer = mnemonicToAccount(
+      process.env.E2E_WALLET_SEED_PHRASE ??
+        "test test test test test test test test test test test junk",
+      { addressIndex: 1 }
+    );
+    const origin = new URL(appUrl("/")).origin;
+    const api = await request.newContext({
+      baseURL: origin,
+      extraHTTPHeaders: { Origin: origin },
+    });
+    try {
+      const challenge = await api.post("/api/auth/sign-in/siwe/challenge", {
+        data: { address: signer.address, chainId: HARDHAT_NETWORK.chainId },
+      });
+      expect(challenge.ok()).toBe(true);
+      const { message } = await challenge.json();
+      const signature = await signer.signMessage({ message });
+      const signIn = await api.post("/api/auth/sign-in/siwe/complete", {
+        data: { message, signature },
+      });
+      expect(signIn.ok()).toBe(true);
+      await context.clearCookies();
+      await context.addCookies((await api.storageState()).cookies);
+    } finally {
+      await api.dispose();
+    }
 
     await page.goto(appUrl("/dashboard/attestation"));
     await expect(page.locator("appkit-button").first()).toBeVisible({

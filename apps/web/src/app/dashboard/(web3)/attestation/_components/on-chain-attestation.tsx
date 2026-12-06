@@ -30,6 +30,7 @@ import { serializeSignature } from "viem";
 import {
   useChainId,
   useReadContract,
+  useSignMessage,
   useSignTypedData,
   useSwitchChain,
   useWriteContract,
@@ -67,6 +68,8 @@ import {
 import { Label } from "@/components/ui/label";
 import { Spinner } from "@/components/ui/spinner";
 import { asyncHandler, reportRejection } from "@/lib/async-handler";
+import { authClient } from "@/lib/auth/auth-client";
+import { withPasskeyConfirmation } from "@/lib/auth/passkey/client";
 import { toContractSignature } from "@/lib/blockchain/attestation/signature";
 import {
   resolveAttestationConsentRevision,
@@ -160,6 +163,46 @@ export function OnChainAttestation({
     query: { enabled: Boolean(registryAddress && address) },
   });
   const { mutateAsync: signTypedDataAsync } = useSignTypedData();
+
+  const { mutateAsync: signMessageAsync } = useSignMessage();
+  const [isAuthorizingWallet, setIsAuthorizingWallet] = useState(false);
+  const walletStatus = useQuery(
+    trpc.attestation.walletStatus.queryOptions(
+      { address: address ?? "" },
+      { enabled: Boolean(address && isConnected && isVerified) }
+    )
+  );
+  const { refetch: refetchWalletStatus } = walletStatus;
+  const linked = walletStatus.data?.linked;
+  const walletAction = linked ? "Confirm wallet" : "Link wallet";
+  const handleWalletAuthorization = useCallback(async () => {
+    if (!address || linked === undefined) {
+      return;
+    }
+    setClientError(null);
+    setIsAuthorizingWallet(true);
+    try {
+      const params = {
+        address,
+        chainId: activeChainId,
+        signMessage: (message: string) =>
+          signMessageAsync({ account: address as `0x${string}`, message }),
+      };
+      if (linked) {
+        await authClient.siwe.verifyWallet(params);
+      } else {
+        await withPasskeyConfirmation(() => authClient.siwe.linkWallet(params));
+      }
+      await authClient.getSession({ query: { disableCookieCache: true } });
+      await refetchWalletStatus();
+    } catch (error) {
+      setClientError(
+        error instanceof Error ? error.message : "Wallet confirmation failed"
+      );
+    } finally {
+      setIsAuthorizingWallet(false);
+    }
+  }, [address, activeChainId, linked, signMessageAsync, refetchWalletStatus]);
 
   const isSubmitting =
     createPermitMutation.isPending || recordSubmissionMutation.isPending;
@@ -504,6 +547,34 @@ export function OnChainAttestation({
                 selectedNetworkData as NetworkStatus | undefined
               }
               showComplianceCard={showComplianceCard}
+              walletAuthorization={
+                walletStatus.data?.linked &&
+                walletStatus.data.canSubmit ? null : (
+                  <div className="space-y-2">
+                    {clientError ? (
+                      <Alert variant="destructive">
+                        <AlertDescription>{clientError}</AlertDescription>
+                      </Alert>
+                    ) : null}
+                    {walletStatus.isError ? (
+                      <Button
+                        onClick={asyncHandler(async () => {
+                          await refetchWalletStatus();
+                        })}
+                      >
+                        Retry wallet check
+                      </Button>
+                    ) : (
+                      <Button
+                        disabled={!walletStatus.data || isAuthorizingWallet}
+                        onClick={asyncHandler(handleWalletAuthorization)}
+                      >
+                        {walletStatus.data ? walletAction : "Checking wallet…"}
+                      </Button>
+                    )}
+                  </div>
+                )
+              }
             />
           </CardContent>
         </CollapsibleContent>
@@ -572,6 +643,7 @@ interface AttestationContentBodyProps {
   selectedNetwork: string | null;
   selectedNetworkData: NetworkStatus | undefined;
   showComplianceCard: boolean;
+  walletAuthorization: React.ReactNode;
 }
 
 /**
@@ -595,6 +667,7 @@ const AttestationContentBody = memo(function AttestationContentBody({
   complianceGranted,
   complianceTxHash,
   complianceExplorerUrl,
+  walletAuthorization,
   invalidateComplianceAccess,
   isCheckingOnChain,
   needsReAttestation,
@@ -658,19 +731,23 @@ const AttestationContentBody = memo(function AttestationContentBody({
         </div>
       </fieldset>
 
-      {selectedNetworkData && address ? (
-        <NetworkActions
-          attestedWalletAddress={selectedNetworkData.attestation?.walletAddress}
-          error={error}
-          isRefreshing={isRefreshing}
-          isSubmitting={isSubmitting}
-          needsReAttestation={needsReAttestation}
-          network={selectedNetworkData}
-          onRefresh={onRefresh}
-          onSubmit={onSubmit}
-          walletAddress={address}
-        />
-      ) : null}
+      {selectedNetworkData && address
+        ? (walletAuthorization ?? (
+            <NetworkActions
+              attestedWalletAddress={
+                selectedNetworkData.attestation?.walletAddress
+              }
+              error={error}
+              isRefreshing={isRefreshing}
+              isSubmitting={isSubmitting}
+              needsReAttestation={needsReAttestation}
+              network={selectedNetworkData}
+              onRefresh={onRefresh}
+              onSubmit={onSubmit}
+              walletAddress={address}
+            />
+          ))
+        : null}
 
       {needsReAttestation ? (
         <Alert variant="warning">
