@@ -21,7 +21,10 @@ import { accounts } from "@/lib/db/schema/auth";
 import { encryptBatchFhe } from "@/lib/privacy/fhe/backend";
 import { scheduleFheEncryption } from "@/lib/privacy/fhe/encryption";
 import { receiveSecretBlob } from "@/lib/privacy/secrets/uploads.server";
-import { signWrapperChange } from "@/lib/privacy/secrets/wrapper-proof";
+import {
+  signWrapperChange,
+  vaultSigningPublicKey,
+} from "@/lib/privacy/secrets/wrapper-proof";
 import { verifyZkPassportProofs } from "@/lib/privacy/zk/zkpassport-verifier";
 import {
   createTestSession,
@@ -146,11 +149,11 @@ async function createFixture() {
             updatedAt: now,
           })
           .run();
-        const vaultKeyCheck = "ab".repeat(32);
+        const seed = "ab".repeat(32);
         await secrets.storeSecret({
           ...input,
-          vaultKeyCheck,
-          proof: await signWrapperChange(vaultKeyCheck, input, {
+          vaultSigningPublicKey: await vaultSigningPublicKey(seed),
+          proof: await signWrapperChange(seed, input, {
             expectedVersion: 0,
             credentialVersion: createHash("sha256")
               .update(registrationRecord)
@@ -158,7 +161,17 @@ async function createFixture() {
           }),
         });
       } else {
-        await secrets.storeSecret(input);
+        await secrets.storeSecret({
+          ...input,
+          proof: await signWrapperChange(
+            "ab".repeat(32),
+            { ...input, rootId: binding.vaultRootId },
+            {
+              expectedVersion: 0,
+              credentialVersion: binding.vaultRootId,
+            }
+          ),
+        });
       }
       return secretId;
     };

@@ -23,7 +23,6 @@ import {
   getPasswordCredentialVersion,
   getSecretWrappersBySecretId,
   retireStoredSecretBlobs,
-  updateEncryptedSecretMetadata,
 } from "@/lib/db/queries/privacy";
 import { accounts, passkeys } from "@/lib/db/schema/auth";
 import {
@@ -55,14 +54,10 @@ import {
 } from "@/lib/privacy/secrets/uploads.server";
 import { getVaultAccess } from "@/lib/privacy/secrets/vault-access";
 import {
-  vaultKeyCheckSchema,
+  vaultSigningPublicKeySchema,
   wrapperProofSchema,
 } from "@/lib/privacy/secrets/wrapper-proof";
-import {
-  changeVaultWrapper,
-  getWrapperCredentialReference,
-  requireWrapperProof,
-} from "@/lib/privacy/secrets/wrappers.server";
+import { changeVaultWrapper } from "@/lib/privacy/secrets/wrappers.server";
 
 import {
   protectedProcedure,
@@ -170,8 +165,8 @@ function assertRecoveryKeyVerifier(input: {
 }
 
 /** A wrapper as the browser sees it: the recovery key verifier stays here. */
-function clientSecret<T extends { vaultKeyCheck: string | null }>({
-  vaultKeyCheck: _keyCheck,
+function clientSecret<T extends { vaultSigningPublicKey: string | null }>({
+  vaultSigningPublicKey: _publicKey,
   ...secret
 }: T) {
   return secret;
@@ -236,7 +231,7 @@ export const secretsRouter = router({
         credentialId: z.string().min(1),
         metadata: metadataSchema,
         bundleFingerprint: sha256HexSchema.optional(),
-        vaultKeyCheck: vaultKeyCheckSchema.optional(),
+        vaultSigningPublicKey: vaultSigningPublicKeySchema.optional(),
         proof: wrapperProofSchema.optional(),
         credentialBindingCommitment:
           credentialBindingCommitmentSchema.optional(),
@@ -283,9 +278,6 @@ export const secretsRouter = router({
           message: "Only the vault root must declare its binding at creation.",
         });
       }
-      if (writesRecoveryKey) {
-        await requireRecoveryFactorChange(ctx, "recovery_key");
-      }
       const upload = { secretId: input.secretId, userId: ctx.userId };
       const metadata = input.metadata ?? null;
       const blobHash = input.blobHash.toLowerCase();
@@ -312,16 +304,20 @@ export const secretsRouter = router({
           await discardPendingSecretUpload(tx, upload);
           return null;
         }
-        if (!isRoot) {
-          const root = await getEncryptedSecretByUserAndType(
-            ctx.userId,
-            VAULT_ROOT_SECRET_TYPE,
-            tx
-          );
-          if (!root || root.id !== input.vaultRootId) {
-            await discardPendingSecretUpload(tx, upload);
-            return null;
-          }
+        const root = isRoot
+          ? {
+              id: input.secretId,
+              wrapperVersion: 0,
+              vaultSigningPublicKey: input.vaultSigningPublicKey ?? null,
+            }
+          : await getEncryptedSecretByUserAndType(
+              ctx.userId,
+              VAULT_ROOT_SECRET_TYPE,
+              tx
+            );
+        if (!root || (!isRoot && root.id !== input.vaultRootId)) {
+          await discardPendingSecretUpload(tx, upload);
+          return null;
         }
         const repeatsClaim =
           existing?.id === input.secretId &&
@@ -358,91 +354,76 @@ export const secretsRouter = router({
           );
         }
 
-        if (isRoot) {
-          await requireWrapperProof(
-            tx,
-            ctx.userId,
-            {
-              id: input.secretId,
-              wrapperVersion: 0,
-              vaultKeyCheck: input.vaultKeyCheck ?? null,
-            },
-            input,
-            input.proof
-          );
-        }
         let retired: string[] = [];
-        if (existing && existing.id !== input.secretId) {
-          const filter = eq(encryptedSecrets.id, existing.id);
-          retired = await retireStoredSecretBlobs(tx, filter);
-          await tx
-            .delete(secretWrappers)
-            .where(eq(secretWrappers.secretId, existing.id))
-            .run();
-          await tx.delete(encryptedSecrets).where(filter).run();
-        }
-
-        await tx
-          .insert(encryptedSecrets)
-          .values({
-            id: input.secretId,
-            userId: ctx.userId,
-            secretType: input.secretType,
-            blobRef: expectedBlobRef,
-            blobHash,
-            blobSize: input.blobSize,
-            fheBundleFingerprint:
-              input.bundleFingerprint?.toLowerCase() ?? null,
-            fheRegistrationId: isRoot ? crypto.randomUUID() : null,
-            bindingCommitment: commitment ?? null,
-            vaultKeyCheck: isRoot ? input.vaultKeyCheck : null,
-            metadata,
-          })
-          .onConflictDoUpdate({
-            target: [encryptedSecrets.userId, encryptedSecrets.secretType],
-            set: {
-              blobRef: expectedBlobRef,
+        await changeVaultWrapper(
+          tx,
+          ctx.userId,
+          {
+            add: {
+              ...input,
+              userId: ctx.userId,
+              verifierHash: input.verifierHash?.toLowerCase(),
+            },
+          },
+          (factor) => requireRecoveryFactorChange(ctx, factor, tx),
+          {
+            proof: input.proof,
+            store: {
+              root,
               blobHash,
-              blobSize: input.blobSize,
-              metadata,
-            },
-          })
-          .run();
+              secretType: input.secretType,
+              persist: async () => {
+                if (existing && existing.id !== input.secretId) {
+                  const filter = eq(encryptedSecrets.id, existing.id);
+                  retired = await retireStoredSecretBlobs(tx, filter);
+                  await tx
+                    .delete(secretWrappers)
+                    .where(eq(secretWrappers.secretId, existing.id))
+                    .run();
+                  await tx.delete(encryptedSecrets).where(filter).run();
+                }
 
-        await tx
-          .insert(secretWrappers)
-          .values({
-            secretId: input.secretId,
-            userId: ctx.userId,
-            credentialId: input.credentialId,
-            credentialVersion: isRoot ? input.proof?.credentialVersion : null,
-            ...(isRoot
-              ? await getWrapperCredentialReference(
-                  tx,
-                  ctx.userId,
-                  input.credentialId
-                )
-              : {}),
-            wrappedDek: input.wrappedDek,
-            prfSalt: input.prfSalt ?? null,
-            kekSource: input.kekSource,
-            verifierHash: input.verifierHash?.toLowerCase() ?? null,
-          })
-          .onConflictDoUpdate({
-            target: [secretWrappers.secretId, secretWrappers.credentialId],
-            set: {
-              wrappedDek: input.wrappedDek,
-              prfSalt: input.prfSalt ?? null,
-              kekSource: input.kekSource,
-              verifierHash: input.verifierHash?.toLowerCase() ?? null,
+                await tx
+                  .insert(encryptedSecrets)
+                  .values({
+                    id: input.secretId,
+                    userId: ctx.userId,
+                    secretType: input.secretType,
+                    blobRef: expectedBlobRef,
+                    blobHash,
+                    blobSize: input.blobSize,
+                    fheBundleFingerprint:
+                      input.bundleFingerprint?.toLowerCase() ?? null,
+                    fheRegistrationId: isRoot ? crypto.randomUUID() : null,
+                    bindingCommitment: commitment ?? null,
+                    vaultSigningPublicKey: isRoot
+                      ? input.vaultSigningPublicKey
+                      : null,
+                    metadata,
+                  })
+                  .onConflictDoUpdate({
+                    target: [
+                      encryptedSecrets.userId,
+                      encryptedSecrets.secretType,
+                    ],
+                    set: {
+                      blobRef: expectedBlobRef,
+                      blobHash,
+                      blobSize: input.blobSize,
+                      metadata,
+                    },
+                  })
+                  .run();
+              },
             },
-          })
-          .run();
+          }
+        );
 
         return retired;
       });
 
       if (!retiredBlobIds) {
+        await deleteRetiredSecretBlob(input.secretId);
         throw new TRPCError({
           code: "CONFLICT",
           message: "Your vault changed. Continue with the current vault.",
@@ -647,77 +628,66 @@ export const secretsRouter = router({
       return { success: true, wrapperVersion };
     }),
 
-  resetVault: protectedProcedure.mutation(async ({ ctx }) => {
-    const authState =
-      (await getAuthenticationStateBySessionId(ctx.session.session.id)) ??
-      ctx.authContext ??
-      null;
-    if (
-      !authState ||
-      Date.now() - authState.authenticatedAt * 1000 > VAULT_RESET_FRESHNESS_MS
-    ) {
-      throw new TRPCError({
-        code: "FORBIDDEN",
-        message: "Sign in again to start over with new keys.",
-      });
-    }
-    await requireRecoveryFactorChange(ctx, "vault_reset");
-
-    const { blobIds, hadSecrets } = await runSecretBlobTransaction(
-      async (tx) => {
-        await clearVaultFheRegistration(ctx.userId, tx);
-        return deleteVaultSecrets([ctx.userId], tx);
-      }
-    );
-    for (const id of blobIds) {
-      await deleteRetiredSecretBlob(id);
-    }
-    if (hadSecrets) {
-      await notifyRecoveryFactorChange({
-        notice: "vault_reset",
-        userId: ctx.userId,
-      });
-    }
-
-    return { success: true };
-  }),
-
-  updateSecretMetadata: protectedProcedure
+  resetVault: protectedProcedure
     .input(
-      z.object({
-        secretType: secretTypeSchema,
-        secretId: z.string().optional(),
-        metadata: metadataSchema,
-      })
+      z.union([
+        z.object({
+          rootId: z.string().min(1),
+          expectedVersion: z.number().int().nonnegative(),
+        }),
+        z.object({ rootId: z.null(), expectedVersion: z.null() }),
+      ])
     )
     .mutation(async ({ ctx, input }) => {
-      const existing = await getEncryptedSecretByUserAndType(
-        ctx.userId,
-        input.secretType
+      const { blobIds, hadSecrets } = await runSecretBlobTransaction(
+        async (tx) => {
+          const authState =
+            (await getAuthenticationStateBySessionId(
+              ctx.session.session.id,
+              tx
+            )) ??
+            ctx.authContext ??
+            null;
+          if (
+            !authState ||
+            Date.now() - authState.authenticatedAt * 1000 >
+              VAULT_RESET_FRESHNESS_MS
+          ) {
+            throw new TRPCError({
+              code: "FORBIDDEN",
+              message: "Sign in again to start over with new keys.",
+            });
+          }
+
+          await requireRecoveryFactorChange(ctx, "vault_reset", tx);
+          const root = await getEncryptedSecretByUserAndType(
+            ctx.userId,
+            VAULT_ROOT_SECRET_TYPE,
+            tx
+          );
+          if (
+            (root?.id ?? null) !== input.rootId ||
+            (root?.wrapperVersion ?? null) !== input.expectedVersion
+          ) {
+            throw new TRPCError({
+              code: "CONFLICT",
+              message: "Your vault changed. Review it before resetting.",
+            });
+          }
+          await clearVaultFheRegistration(ctx.userId, tx);
+          return deleteVaultSecrets([ctx.userId], tx);
+        }
       );
-      if (!existing || (input.secretId && existing.id !== input.secretId)) {
-        throw new TRPCError({
-          code: "NOT_FOUND",
-          message: "Secret not found.",
+      for (const id of blobIds) {
+        await deleteRetiredSecretBlob(id);
+      }
+      if (hadSecrets) {
+        await notifyRecoveryFactorChange({
+          notice: "vault_reset",
+          userId: ctx.userId,
         });
       }
 
-      const mergedMetadata = { ...existing.metadata, ...input.metadata };
-
-      const updated = await updateEncryptedSecretMetadata({
-        userId: ctx.userId,
-        secretType: input.secretType,
-        secretId: existing.id,
-        metadata: mergedMetadata,
-      });
-
-      if (!updated) {
-        throw new TRPCError({
-          code: "NOT_FOUND",
-          message: "Secret not found.",
-        });
-      }
-
-      return { secret: clientSecret(updated) };
+      return { success: true };
     }),
 });

@@ -40,6 +40,7 @@ import {
   pendingSecretUploads,
   proofArtifacts,
   proofSessions,
+  retiredSecretBlobs,
   secretWrappers,
   signedClaims,
 } from "../schema/privacy";
@@ -133,30 +134,6 @@ export async function getSecretWrappersBySecretId(
     .all();
 }
 
-export async function updateEncryptedSecretMetadata(data: {
-  userId: string;
-  secretType: string;
-  secretId?: string;
-  metadata: Record<string, unknown> | null;
-}): Promise<EncryptedSecretRecord | null> {
-  const row = await db
-    .update(encryptedSecrets)
-    .set({
-      metadata: data.metadata,
-    })
-    .where(
-      and(
-        eq(encryptedSecrets.userId, data.userId),
-        eq(encryptedSecrets.secretType, data.secretType),
-        data.secretId ? eq(encryptedSecrets.id, data.secretId) : undefined
-      )
-    )
-    .returning()
-    .get();
-
-  return row ?? null;
-}
-
 export async function upsertSecretWrapper(
   data: {
     secretId: string;
@@ -214,26 +191,19 @@ export async function retireStoredSecretBlobs(
   filter: SQL
 ): Promise<string[]> {
   const retired = await tx
-    .insert(pendingSecretUploads)
+    .insert(retiredSecretBlobs)
     .select(
       tx
         .select({
           secretId: encryptedSecrets.id,
-          userId: encryptedSecrets.userId,
-          uploadId: encryptedSecrets.id,
-          uploadedAt: sql<number>`${Date.now()}`.as("uploaded_at"),
-          blobHash: sql`null`.as("blob_hash"),
-          blobSize: sql`null`.as("blob_size"),
-          retired: sql<boolean>`1`.as("retired"),
+          nextAttemptAt: sql<number>`0`.as("next_attempt_at"),
+          attempts: sql<number>`0`.as("attempts"),
         })
         .from(encryptedSecrets)
         .where(filter)
     )
-    .onConflictDoUpdate({
-      target: pendingSecretUploads.secretId,
-      set: { retired: true },
-    })
-    .returning({ id: pendingSecretUploads.secretId });
+    .onConflictDoNothing()
+    .returning({ id: retiredSecretBlobs.secretId });
   return retired.map(({ id }) => id);
 }
 
@@ -250,10 +220,16 @@ export function deleteVaultSecrets(
       .where(inArray(secretWrappers.userId, userIds))
       .run();
     const uploads = await tx
-      .update(pendingSecretUploads)
-      .set({ retired: true })
+      .delete(pendingSecretUploads)
       .where(inArray(pendingSecretUploads.userId, userIds))
       .returning({ id: pendingSecretUploads.secretId });
+    if (uploads.length) {
+      await tx
+        .insert(retiredSecretBlobs)
+        .values(uploads.map(({ id }) => ({ secretId: id })))
+        .onConflictDoNothing()
+        .run();
+    }
     const filter = inArray(encryptedSecrets.userId, userIds);
     await tx
       .insert(fheKeyRetirements)
@@ -264,6 +240,8 @@ export function deleteVaultSecrets(
               "key_id"
             ),
             createdAt: sql<string>`${isoTimestampNow}`.as("created_at"),
+            nextAttemptAt: sql<number>`0`.as("next_attempt_at"),
+            attempts: sql<number>`0`.as("attempts"),
           })
           .from(encryptedSecrets)
           .where(and(filter, isNotNull(encryptedSecrets.fheRegistrationId)))

@@ -8,8 +8,9 @@ import { bytesToHex, numberToBytes } from "viem";
 
 import { computeFheBundleFingerprint } from "../../src/lib/privacy/fhe/bundle-fingerprint";
 import {
-  deriveVaultKeyCheck,
+  deriveVaultSigningSeed,
   signWrapperChange,
+  vaultSigningPublicKey,
 } from "../../src/lib/privacy/secrets/wrapper-proof";
 import {
   deriveBindingSecret,
@@ -97,21 +98,28 @@ export async function storeVaultSecret(
 ): Promise<Uint8Array> {
   const { dek, envelope, wrapper } = await createE2EVaultSecret(params);
 
-  const vaultKeyCheck =
-    params.secretType === "fhe_keys"
-      ? await deriveVaultKeyCheck(dek, params.secretId)
-      : undefined;
-  const proof =
-    vaultKeyCheck && params.credentialVersion
-      ? await signWrapperChange(
-          vaultKeyCheck,
-          { secretId: params.secretId, ...wrapper },
-          {
-            expectedVersion: 0,
-            credentialVersion: params.credentialVersion,
-          }
-        )
-      : undefined;
+  const rootId = params.vaultRootId ?? params.secretId;
+  const seed = await deriveVaultSigningSeed(
+    params.wrapWith.type === "vault" ? params.wrapWith.vaultKey : dek,
+    rootId
+  );
+  const blobHash = createHash("sha256")
+    .update(envelope.encryptedBlob)
+    .digest("hex");
+  const proof = await signWrapperChange(
+    seed,
+    {
+      secretId: params.secretId,
+      rootId,
+      secretType: params.secretType,
+      blobHash,
+      ...wrapper,
+    },
+    {
+      expectedVersion: 0,
+      credentialVersion: params.credentialVersion ?? rootId,
+    }
+  );
 
   await expectOk(
     await api.post("/api/secrets/blob", {
@@ -131,7 +139,10 @@ export async function storeVaultSecret(
         secretId: params.secretId,
         secretType: params.secretType,
         bundleFingerprint: params.bundleFingerprint,
-        vaultKeyCheck,
+        vaultSigningPublicKey:
+          params.secretType === "fhe_keys"
+            ? await vaultSigningPublicKey(seed)
+            : undefined,
         proof,
         credentialBindingCommitment:
           params.secretType === "fhe_keys"
@@ -139,9 +150,7 @@ export async function storeVaultSecret(
             : undefined,
         vaultRootId: params.vaultRootId,
         blobRef: createHash("sha256").update(params.secretId).digest("hex"),
-        blobHash: createHash("sha256")
-          .update(envelope.encryptedBlob)
-          .digest("hex"),
+        blobHash,
         blobSize: envelope.encryptedBlob.byteLength,
         wrappedDek: wrapper.wrappedDek,
         credentialId: wrapper.credentialId,

@@ -419,7 +419,8 @@ test.describe("Vault recovery", () => {
     await page.goto("/recovery/password");
     await page.getByRole("textbox", { name: EMAIL_LABEL }).fill(email);
     await page.getByRole("button", { name: "Send Reset Link" }).click();
-    await page.goto(await mail.waitForLink(email, "/recovery/password/reset"));
+    const resetLink = await mail.waitForLink(email, "/recovery/password/reset");
+    await page.goto(resetLink);
     await page
       .getByRole("button", { name: "Sign in with a connected passkey" })
       .click();
@@ -439,6 +440,15 @@ test.describe("Vault recovery", () => {
     await expect(
       page.getByTestId("recovery-key-words").locator("li")
     ).toHaveCount(24);
+    const token = new URL(resetLink).searchParams.get("token");
+    const consumed = await page.request.post(
+      "/api/auth/password-reset/opaque/vault",
+      { headers: { Origin: BASE_URL }, data: { token } }
+    );
+    expect(consumed.status()).toBe(400);
+    await expect(consumed.json()).resolves.toMatchObject({
+      message: "Invalid reset token",
+    });
   });
 
   test("says plainly when nothing can open the vault", async ({ page }) => {

@@ -14,7 +14,6 @@ import {
   getProofSessionById,
   insertProofArtifact,
   insertSignedClaim,
-  updateEncryptedSecretMetadata,
   upsertEncryptedAttribute,
   upsertSecretWrapper,
 } from "@/lib/db/queries/privacy";
@@ -227,36 +226,6 @@ describe("crypto queries", () => {
       wrappedDek: "dek-2",
       kekSource: "opaque",
     });
-  });
-
-  it("returns the secret with parsed metadata after a metadata update", async () => {
-    const userId = await createTestUser();
-    await db
-      .insert(encryptedSecrets)
-      .values({
-        id: "secret-1",
-        userId,
-        secretType: "PROFILE",
-        blobRef: computeSecretBlobRef("secret-1"),
-        blobHash: "0".repeat(64),
-        blobSize: 1,
-      })
-      .run();
-
-    const updated = await updateEncryptedSecretMetadata({
-      userId,
-      secretType: "PROFILE",
-      metadata: { version: 2 },
-    });
-    expect(updated).toMatchObject({ id: "secret-1", metadata: { version: 2 } });
-
-    await expect(
-      updateEncryptedSecretMetadata({
-        userId,
-        secretType: "MISSING",
-        metadata: null,
-      })
-    ).resolves.toBeNull();
   });
 
   it("deletes vault secrets inside a caller transaction as a savepoint", async () => {

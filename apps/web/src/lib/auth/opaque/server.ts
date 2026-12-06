@@ -12,7 +12,7 @@ import {
   sensitiveSessionMiddleware,
 } from "better-auth/api";
 import { setSessionCookie } from "better-auth/cookies";
-import { and, desc, eq, gt } from "drizzle-orm";
+import { and, desc, eq, gt, like, ne } from "drizzle-orm";
 import { z } from "zod";
 
 import { replaceSessionAuthenticationContext } from "@/lib/auth/auth-context";
@@ -26,7 +26,7 @@ import {
   getEncryptedSecretByUserAndType,
   getSecretWrappersBySecretId,
 } from "@/lib/db/queries/privacy";
-import { accounts, verifications } from "@/lib/db/schema/auth";
+import { accounts, sessions, verifications } from "@/lib/db/schema/auth";
 import {
   OPAQUE_CREDENTIAL_ID,
   RECOVERY_KEY_CREDENTIAL_ID,
@@ -124,6 +124,24 @@ export const opaque = (options: OpaquePluginOptions) => {
   ) => {
     try {
       await runSecretBlobTransaction(async (tx) => {
+        if (params.via === "registration") {
+          const session = await tx
+            .select({ id: sessions.id })
+            .from(sessions)
+            .where(
+              and(
+                eq(sessions.id, params.sessionId ?? ""),
+                eq(sessions.userId, params.userId),
+                gt(sessions.expiresAt, new Date())
+              )
+            )
+            .get();
+          if (!session) {
+            throw new APIError("UNAUTHORIZED", {
+              message: "Sign in again before changing your password.",
+            });
+          }
+        }
         const existing = await tx
           .select()
           .from(accounts)
@@ -134,13 +152,17 @@ export const opaque = (options: OpaquePluginOptions) => {
             )
           )
           .get();
-        const passwordSetMethod =
-          (await options.authorizePasswordChange?.({
-            hasPassword: Boolean(existing),
-            sessionId: params.sessionId,
-            userId: params.userId,
-            via: params.via,
-          })) ?? null;
+        let passwordSetMethod =
+          (await options.authorizePasswordChange?.(
+            {
+              hasPassword: Boolean(existing),
+              previousMethod: existing?.passwordSetMethod,
+              sessionId: params.sessionId,
+              userId: params.userId,
+              via: params.via,
+            },
+            tx
+          )) ?? null;
         const root = await getEncryptedSecretByUserAndType(
           params.userId,
           VAULT_ROOT_SECRET_TYPE,
@@ -185,6 +207,9 @@ export const opaque = (options: OpaquePluginOptions) => {
                 "Confirm your sign-in before resetting the password that protects this vault.",
             });
           }
+          if (decision.reason === "passkey_reverified") {
+            passwordSetMethod = decision.reason;
+          }
         }
         if (params.resetVerification) {
           const consumed = await tx
@@ -206,10 +231,24 @@ export const opaque = (options: OpaquePluginOptions) => {
               message: "Invalid reset token",
             });
           }
+        }
+        if (params.via !== "sign_up") {
           await tx
             .delete(verifications)
             .where(
-              eq(verifications.identifier, params.resetVerification.identifier)
+              and(
+                eq(verifications.value, params.userId),
+                like(verifications.identifier, `${RESET_TOKEN_PREFIX}:%`)
+              )
+            )
+            .run();
+          await tx
+            .delete(sessions)
+            .where(
+              and(
+                eq(sessions.userId, params.userId),
+                params.sessionId ? ne(sessions.id, params.sessionId) : undefined
+              )
             )
             .run();
         }
@@ -834,12 +873,6 @@ export const opaque = (options: OpaquePluginOptions) => {
                 if (user) {
                   await options.onPasswordReset({ user }, ctx.request);
                 }
-              }
-
-              if (options.revokeSessionsOnPasswordReset) {
-                await ctx.context.internalAdapter.deleteUserSessions(
-                  verification.value
-                );
               }
             }
           );

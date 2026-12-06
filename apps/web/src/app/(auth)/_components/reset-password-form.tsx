@@ -145,32 +145,27 @@ export function ResetPasswordForm({ token }: Readonly<ResetPasswordFormProps>) {
         if (words && !key) {
           throw new Error("Enter all 24 words of your recovery key.");
         }
+        let prepareWrapper: Parameters<
+          typeof authClient.opaque.resetPassword
+        >[0]["prepareWrapper"];
+        if (vault && vaultKey) {
+          prepareWrapper = (exportKey, version) =>
+            preparePasswordVaultWrapper(
+              vaultKey,
+              vault.credentialVersion,
+              exportKey,
+              version
+            );
+        } else if (vault && key) {
+          prepareWrapper = (exportKey, version) =>
+            rewrapVaultForPasswordReset(vault, key, exportKey, version);
+        }
         const result = await withPasskeyConfirmation(() =>
-          vault && vaultKey
-            ? authClient.opaque.setPassword({
-                password: value.password,
-                prepareWrapper: (exportKey, version) =>
-                  preparePasswordVaultWrapper(
-                    vaultKey,
-                    vault.credentialVersion,
-                    exportKey,
-                    version
-                  ),
-              })
-            : authClient.opaque.resetPassword({
-                newPassword: value.password,
-                token,
-                prepareWrapper:
-                  vault && key
-                    ? (exportKey, version) =>
-                        rewrapVaultForPasswordReset(
-                          vault,
-                          key,
-                          exportKey,
-                          version
-                        )
-                    : undefined,
-              })
+          authClient.opaque.resetPassword({
+            newPassword: value.password,
+            token,
+            prepareWrapper,
+          })
         ).finally(() => key?.fill(0));
 
         if (!result.data || result.error) {

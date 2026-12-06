@@ -4,12 +4,14 @@ import type { FileHandle } from "node:fs/promises";
 
 import { randomUUID } from "node:crypto";
 
-import { and, eq, lt, or } from "drizzle-orm";
+import { and, eq, lt, lte, or } from "drizzle-orm";
 
 import { db } from "@/lib/db/connection";
+import { users } from "@/lib/db/schema/auth";
 import {
   encryptedSecrets,
   pendingSecretUploads,
+  retiredSecretBlobs,
 } from "@/lib/db/schema/privacy";
 import { logError } from "@/lib/logging/error-logger";
 
@@ -75,7 +77,15 @@ export async function receiveSecretBlob({
 }: UploadOwner & { body: ReadableStream<Uint8Array> }) {
   const uploadId = randomUUID();
   const reserved = await runSecretBlobTransaction(async (tx) => {
-    if (await isBlobReferenced(tx, secretId)) {
+    const [owner, retired] = await Promise.all([
+      tx.select({ id: users.id }).from(users).where(eq(users.id, userId)).get(),
+      tx
+        .select({ id: retiredSecretBlobs.secretId })
+        .from(retiredSecretBlobs)
+        .where(eq(retiredSecretBlobs.secretId, secretId))
+        .get(),
+    ]);
+    if (!owner || retired || (await isBlobReferenced(tx, secretId))) {
       return undefined;
     }
     return tx
@@ -92,8 +102,7 @@ export async function receiveSecretBlob({
   const blobRef = computeSecretBlobRef(secretId);
   const reservation = and(
     eq(pendingSecretUploads.secretId, secretId),
-    eq(pendingSecretUploads.uploadId, uploadId),
-    eq(pendingSecretUploads.retired, false)
+    eq(pendingSecretUploads.uploadId, uploadId)
   );
   let file: FileHandle | undefined;
   try {
@@ -125,9 +134,11 @@ export async function receiveSecretBlob({
   } catch (error) {
     await runSecretBlobTransaction((tx) =>
       discardPendingSecretUpload(tx, { secretId, userId, uploadId })
-    ).catch((cleanupError) =>
-      logError(cleanupError, { path: "secrets.upload.cleanup" })
-    );
+    )
+      .then(() => deleteRetiredSecretBlob(secretId))
+      .catch((cleanupError) =>
+        logError(cleanupError, { path: "secrets.upload.cleanup" })
+      );
     throw error;
   } finally {
     await file?.close();
@@ -144,7 +155,6 @@ export async function claimSecretUpload(
       and(
         eq(pendingSecretUploads.secretId, upload.secretId),
         eq(pendingSecretUploads.userId, upload.userId),
-        eq(pendingSecretUploads.retired, false),
         eq(pendingSecretUploads.blobHash, upload.blobHash),
         eq(pendingSecretUploads.blobSize, upload.blobSize)
       )
@@ -162,8 +172,7 @@ export async function discardPendingSecretUpload(
   upload: UploadOwner & { uploadId?: string; uploadedBefore?: number }
 ): Promise<void> {
   const pending = await tx
-    .update(pendingSecretUploads)
-    .set({ retired: true })
+    .delete(pendingSecretUploads)
     .where(
       and(
         eq(pendingSecretUploads.secretId, upload.secretId),
@@ -173,50 +182,62 @@ export async function discardPendingSecretUpload(
           : undefined,
         upload.uploadedBefore === undefined
           ? undefined
-          : or(
-              eq(pendingSecretUploads.retired, true),
-              lt(pendingSecretUploads.uploadedAt, upload.uploadedBefore)
-            )
+          : lt(pendingSecretUploads.uploadedAt, upload.uploadedBefore)
       )
     )
     .returning({ secretId: pendingSecretUploads.secretId })
     .get();
   if (pending) {
-    await unlinkRetiredSecretBlob(tx, pending.secretId);
+    await tx
+      .insert(retiredSecretBlobs)
+      .values(pending)
+      .onConflictDoNothing()
+      .run();
   }
 }
 
-async function unlinkRetiredSecretBlob(tx: Transaction, secretId: string) {
-  if (!(await isBlobReferenced(tx, secretId))) {
-    try {
-      await deleteSecretBlob(computeSecretBlobRef(secretId));
-    } catch (error) {
-      logError(error, { path: "secrets.upload.unlink" });
-      return;
-    }
-  }
-  await tx
-    .delete(pendingSecretUploads)
-    .where(eq(pendingSecretUploads.secretId, secretId))
-    .run();
+export function nextCleanupAttempt(attempts: number) {
+  return (
+    Date.now() + Math.min(60 * 60 * 1000, 60_000 * 2 ** Math.min(attempts, 6))
+  );
 }
 
 export async function deleteRetiredSecretBlob(secretId: string): Promise<void> {
   try {
     await runSecretBlobTransaction(async (tx) => {
-      const pending = await tx
-        .select({ secretId: pendingSecretUploads.secretId })
-        .from(pendingSecretUploads)
+      const job = await tx
+        .select()
+        .from(retiredSecretBlobs)
         .where(
           and(
-            eq(pendingSecretUploads.secretId, secretId),
-            eq(pendingSecretUploads.retired, true)
+            eq(retiredSecretBlobs.secretId, secretId),
+            lte(retiredSecretBlobs.nextAttemptAt, Date.now())
           )
         )
         .get();
-      if (pending) {
-        await unlinkRetiredSecretBlob(tx, secretId);
+      if (!job) {
+        return;
       }
+      if (!(await isBlobReferenced(tx, secretId))) {
+        try {
+          await deleteSecretBlob(computeSecretBlobRef(secretId));
+        } catch (error) {
+          await tx
+            .update(retiredSecretBlobs)
+            .set({
+              attempts: job.attempts + 1,
+              nextAttemptAt: nextCleanupAttempt(job.attempts),
+            })
+            .where(eq(retiredSecretBlobs.secretId, secretId))
+            .run();
+          logError(error, { path: "secrets.upload.unlink" });
+          return;
+        }
+      }
+      await tx
+        .delete(retiredSecretBlobs)
+        .where(eq(retiredSecretBlobs.secretId, secretId))
+        .run();
     });
   } catch (error) {
     logError(error, { path: "secrets.retired.unlink" });
@@ -232,18 +253,23 @@ export async function sweepUnclaimedSecretUploads(): Promise<void> {
       uploadId: pendingSecretUploads.uploadId,
     })
     .from(pendingSecretUploads)
-    .where(
-      or(
-        eq(pendingSecretUploads.retired, true),
-        lt(pendingSecretUploads.uploadedAt, uploadedBefore)
-      )
-    )
+    .where(lt(pendingSecretUploads.uploadedAt, uploadedBefore))
     .orderBy(pendingSecretUploads.uploadedAt)
     .limit(SWEEP_BATCH_SIZE)
     .all();
-  for (const upload of uploads) {
-    await runSecretBlobTransaction((tx) =>
-      discardPendingSecretUpload(tx, { ...upload, uploadedBefore })
-    );
+  await runSecretBlobTransaction(async (tx) => {
+    for (const upload of uploads) {
+      await discardPendingSecretUpload(tx, { ...upload, uploadedBefore });
+    }
+  });
+  const jobs = await db
+    .select({ secretId: retiredSecretBlobs.secretId })
+    .from(retiredSecretBlobs)
+    .where(lte(retiredSecretBlobs.nextAttemptAt, Date.now()))
+    .orderBy(retiredSecretBlobs.nextAttemptAt)
+    .limit(SWEEP_BATCH_SIZE)
+    .all();
+  for (const { secretId } of jobs) {
+    await deleteRetiredSecretBlob(secretId);
   }
 }

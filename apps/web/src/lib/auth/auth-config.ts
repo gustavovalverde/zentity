@@ -172,7 +172,6 @@ import {
   resolveSubForClientId,
   resolveUserIdFromSub,
 } from "@/lib/auth/oidc/pairwise";
-import { deletePairwiseSubjectsForUser } from "@/lib/auth/oidc/pairwise-subject-index";
 import {
   pinPaymentRequest,
   registersPaymentAuthorization,
@@ -339,7 +338,8 @@ const resolveLastLoginMethod = (ctx: { path?: string }): LoginMethod | null => {
   }
   if (
     path.startsWith("/sign-in/magic-link") ||
-    path.startsWith("/magic-link/verify")
+    path.startsWith("/magic-link/verify") ||
+    path.startsWith("/verify-email")
   ) {
     return "magic-link";
   }
@@ -2192,29 +2192,8 @@ export const auth = betterAuth({
     deleteUser: {
       enabled: true,
       beforeDelete: async (user) => {
-        const [
-          { deleteIdentityData },
-          { deleteBlockchainAttestationsByUserId },
-          { deleteRetiredSecretBlob, runSecretBlobTransaction },
-          { users },
-        ] = await Promise.all([
-          import("@/lib/db/queries/identity"),
-          import("@/lib/db/queries/attestation"),
-          import("@/lib/privacy/secrets/uploads.server"),
-          import("@/lib/db/schema/auth"),
-        ]);
-        // The authorized endpoint checks the session before invoking this
-        // hook. Erase here so the adapter finds no remaining rows to delete.
-        const blobIds = await runSecretBlobTransaction(async (tx) => {
-          const retired = await deleteIdentityData(user.id, tx);
-          await deleteBlockchainAttestationsByUserId(user.id, tx);
-          await deletePairwiseSubjectsForUser(user.id, tx);
-          await tx.delete(users).where(eq(users.id, user.id)).run();
-          return retired;
-        });
-        for (const id of blobIds) {
-          await deleteRetiredSecretBlob(id);
-        }
+        const { eraseUser } = await import("@/lib/db/queries/auth");
+        await eraseUser(user.id);
       },
     },
     changeEmail: {
@@ -2235,16 +2214,8 @@ export const auth = betterAuth({
     user: {
       delete: {
         before: async (user) => {
-          const [
-            { deleteIdentityData },
-            { deleteBlockchainAttestationsByUserId },
-          ] = await Promise.all([
-            import("@/lib/db/queries/identity"),
-            import("@/lib/db/queries/attestation"),
-          ]);
-          await deleteIdentityData(user.id);
-          await deleteBlockchainAttestationsByUserId(user.id);
-          await deletePairwiseSubjectsForUser(user.id);
+          const { eraseUser } = await import("@/lib/db/queries/auth");
+          await eraseUser(user.id);
         },
       },
     },
@@ -2301,17 +2272,29 @@ export const auth = betterAuth({
         fieldName: "authContextId",
       },
     },
-    // Cookie caching with JWE encryption for better performance.
-    // Reduces database queries by caching session in encrypted cookies.
-    // NOTE: Our passkey session creation now signs cookies correctly (HMAC-SHA256),
-    // so this cache works properly with manually created sessions.
-    cookieCache: {
-      enabled: true,
-      maxAge: 5 * 60, // 5 minute cache
-    },
   },
   hooks: {
     before: createAuthMiddleware(async (ctx) => {
+      if (
+        ctx.path === "/admin/remove-user" ||
+        ctx.path === "/delete-anonymous-user"
+      ) {
+        const { eraseUser } = await import("@/lib/db/queries/auth");
+        // The plugin validates the caller before invoking these adapter methods.
+        // Leave session deletion to the same transaction as the user erase.
+        return {
+          context: {
+            context: {
+              internalAdapter: {
+                ...ctx.context.internalAdapter,
+                deleteUserSessions: () => Promise.resolve(),
+                deleteUser: eraseUser,
+              },
+            },
+          },
+        };
+      }
+
       if (ctx.path === "/oauth2/register") {
         return beforeDcrRegister(ctx);
       }
@@ -2451,7 +2434,6 @@ export const auth = betterAuth({
           userId: user.id,
         });
       },
-      revokeSessionsOnPasswordReset: true,
     }),
     anonymous({
       emailDomainName: ANONYMOUS_EMAIL_DOMAIN,

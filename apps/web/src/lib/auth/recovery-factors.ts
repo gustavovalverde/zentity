@@ -48,6 +48,7 @@ import { jwtVerify } from "jose";
 import { z } from "zod";
 
 import { sendWebPush } from "@/lib/agents/push-sender";
+import { getAuthenticationStateBySessionId } from "@/lib/auth/auth-context";
 import { getAppOrigin } from "@/lib/auth/origin";
 import { isServiceAccountEmail } from "@/lib/auth/service-account";
 import { isSyntheticEmail } from "@/lib/auth/synthetic-email";
@@ -1660,20 +1661,24 @@ function passwordNotSet(): APIError {
  * holds a passkey it may replace the password but never add one, and the
  * password it sets confirms no account recovery.
  */
-export async function authorizePasswordChange(change: {
-  hasPassword: boolean;
-  sessionId: string | null;
-  userId: string;
-  via: PasswordChangeVia;
-}): Promise<PasswordSetMethod> {
+export async function authorizePasswordChange(
+  change: {
+    hasPassword: boolean;
+    previousMethod?: string | null | undefined;
+    sessionId: string | null;
+    userId: string;
+    via: PasswordChangeVia;
+  },
+  executor: DbExecutor = db
+): Promise<PasswordSetMethod> {
   if (change.via === "sign_up") {
     return "sign_up";
   }
   if (change.via === "reset") {
-    if (!(await userHasPasskey(change.userId))) {
-      return "no_passkey";
-    }
-    if (!change.hasPassword) {
+    if (
+      !change.hasPassword &&
+      (await userHasPasskey(change.userId, executor))
+    ) {
       logWarn("recovery factor change refused", {
         change: "password",
         reason: "reset_adds_password",
@@ -1682,13 +1687,31 @@ export async function authorizePasswordChange(change: {
     }
     return "password_reset";
   }
-  const decision = await checkRecoveryFactorChange({
-    change: "password",
-    sessionId: change.sessionId,
-    userId: change.userId,
-  });
+  const decision = await checkRecoveryFactorChange(
+    {
+      change: "password",
+      sessionId: change.sessionId,
+      userId: change.userId,
+    },
+    executor
+  );
   if (!decision.allowed) {
     throw reverificationRequired();
+  }
+  if (decision.reason === "no_passkey") {
+    const auth = await getAuthenticationStateBySessionId(
+      change.sessionId,
+      executor
+    );
+    if (auth?.loginMethod === "magic-link") {
+      return "email_only_recovery";
+    }
+    const mailboxMethod = MAILBOX_PASSWORD_METHODS.find(
+      (method) => method === change.previousMethod
+    );
+    if (auth?.loginMethod === "opaque" && mailboxMethod) {
+      return mailboxMethod;
+    }
   }
   return decision.reason;
 }

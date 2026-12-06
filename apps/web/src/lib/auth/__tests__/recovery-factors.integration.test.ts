@@ -33,14 +33,19 @@ import {
   encryptedSecrets,
   pendingSecretUploads,
   secretWrappers,
+  usedIntentJtis,
 } from "@/lib/db/schema/privacy";
+import { deriveKekFromPrf } from "@/lib/privacy/credentials/derivation";
+import { unwrapDek, wrapDek } from "@/lib/privacy/credentials/wrap";
 import {
   computeSecretBlobRef,
   secretBlobExists,
 } from "@/lib/privacy/secrets/storage.server";
 import { receiveSecretBlob } from "@/lib/privacy/secrets/uploads.server";
 import {
+  deriveVaultSigningSeed,
   signWrapperChange,
+  vaultSigningPublicKey,
   type WrapperChange,
 } from "@/lib/privacy/secrets/wrapper-proof";
 import { accountRouter } from "@/lib/trpc/routers/account";
@@ -53,6 +58,17 @@ vi.hoisted(() => {
   process.env.GITHUB_CLIENT_ID = "test-github-client";
   process.env.GITHUB_CLIENT_SECRET = "test-github-secret";
 });
+
+async function resetCurrentVault(
+  caller: ReturnType<typeof secretsRouter.createCaller>
+) {
+  const { secret } = await caller.getSecretBundle({ secretType: "fhe_keys" });
+  return caller.resetVault(
+    secret
+      ? { rootId: secret.id, expectedVersion: secret.wrapperVersion }
+      : { rootId: null, expectedVersion: null }
+  );
+}
 
 const mockSendEmail = vi.fn();
 const mockSendWebPush = vi.fn();
@@ -300,17 +316,21 @@ async function connectFixturePasskey(userId: string, rootId: string) {
     .run();
 }
 
-const FIXTURE_KEY_CHECK = "7e".repeat(32);
+const FIXTURE_DEK = new Uint8Array(32).fill(126);
 
-function fixtureProof(
+async function fixtureProof(
   input: WrapperChange,
   expectedVersion = 0,
   credentialVersion = input.credentialId
 ) {
-  return signWrapperChange(FIXTURE_KEY_CHECK, input, {
-    expectedVersion,
-    credentialVersion,
-  });
+  return signWrapperChange(
+    await deriveVaultSigningSeed(FIXTURE_DEK, input.rootId ?? input.secretId),
+    input,
+    {
+      expectedVersion,
+      credentialVersion,
+    }
+  );
 }
 
 async function fixtureRemoval(
@@ -344,7 +364,9 @@ async function createVault(userId: string): Promise<string> {
       blobRef: computeSecretBlobRef(rootId),
       blobHash: BLOB_HASH,
       blobSize: 1,
-      vaultKeyCheck: FIXTURE_KEY_CHECK,
+      vaultSigningPublicKey: await vaultSigningPublicKey(
+        await deriveVaultSigningSeed(FIXTURE_DEK, rootId)
+      ),
     })
     .run();
   await db
@@ -703,7 +725,7 @@ describe("recovery factor changes on a passkey account", () => {
       const rootId = await createVault(userId);
       const caller = secrets(userId, session);
 
-      await expect(caller.resetVault()).rejects.toMatchObject({
+      await expect(resetCurrentVault(caller)).rejects.toMatchObject({
         code: "FORBIDDEN",
       });
       expect(await vaultRootId(userId)).toBe(rootId);
@@ -785,6 +807,8 @@ describe("recovery factor changes on a passkey account", () => {
       const rootId = await createVault(userId);
       await addPasswordWrapper(userId, rootId);
 
+      const other = await sessionSignedInWith(userId, "opaque");
+      await passwordResetToken(userId);
       const nextRecord = await finish(next);
       const refused = await post(
         "/password/opaque/registration/complete",
@@ -830,6 +854,21 @@ describe("recovery factor changes on a passkey account", () => {
         session.cookie
       );
       expect(rotated.status).toBe(200);
+      expect(
+        await db
+          .select()
+          .from(sessions)
+          .where(eq(sessions.id, other.sessionId))
+          .get()
+      ).toBeUndefined();
+      expect(
+        await db
+          .select()
+          .from(verifications)
+          .where(eq(verifications.value, userId))
+          .all()
+      ).toEqual([]);
+
       const [updated] = await db
         .select()
         .from(accounts)
@@ -858,7 +897,7 @@ describe("recovery factor changes on a passkey account", () => {
         await fixtureRemoval(rootId, "recovery_key", 1)
       );
       const abandoned = await uploadNewRoot(userId);
-      await caller.resetVault();
+      await resetCurrentVault(caller);
       await expect(secretBlobExists(abandoned.blobRef)).resolves.toBe(false);
 
       expect(await vaultRootId(userId)).toBeUndefined();
@@ -1304,6 +1343,10 @@ describe("recovery factor changes on an account without a passkey", () => {
     const adminId = await createTestUser();
     await db.update(users).set({ role: "admin" }).where(eq(users.id, adminId));
     const admin = await sessionSignedInWith(adminId, "opaque");
+    await addAccounts(userId, ["opaque"]);
+    const rootId = await createVault(userId);
+    await addPasswordWrapper(userId, rootId);
+    await sessionSignedInWith(userId, "opaque");
     const pending = await uploadNewRoot(userId);
 
     const response = await post("/admin/remove-user", { userId }, admin.cookie);
@@ -1314,6 +1357,43 @@ describe("recovery factor changes on an account without a passkey", () => {
       []
     );
     await expect(secretBlobExists(pending.blobRef)).resolves.toBe(false);
+  });
+
+  it("erases magic-link recovery records together with the account", async () => {
+    const email = "erased@example.com";
+    const userId = await createTestUser({ email, emailVerified: true });
+    await db.insert(usedIntentJtis).values({
+      jti: "deleted-replay-record",
+      userId,
+      expiresAt: Date.now() + 60_000,
+    });
+    const session = await magicLinkSignIn(email);
+    expect(await post("/delete-user", {}, session.cookie)).toMatchObject({
+      status: 200,
+    });
+    expect(
+      await db
+        .select()
+        .from(usedIntentJtis)
+        .where(eq(usedIntentJtis.userId, userId))
+    ).toEqual([]);
+    const records = await db.select().from(verifications);
+    expect(
+      records.some(
+        (record) =>
+          record.value.includes(userId) || record.value.includes(email)
+      )
+    ).toBe(false);
+  });
+
+  it("keeps passwords set through a mailbox session from becoming independent factors", async () => {
+    const email = "mailbox-password@example.com";
+    const userId = await createTestUser({ email, emailVerified: true });
+    const session = await magicLinkSignIn(email);
+    expect((await setPassword(session.cookie)).status).toBe(200);
+    expect(await passwordSetMethod(userId)).toBe("email_only_recovery");
+    expect((await setPassword(session.cookie)).status).toBe(200);
+    expect(await passwordSetMethod(userId)).toBe("email_only_recovery");
   });
 
   it("rejects first enrollment prepared against a retired password record", async () => {
@@ -1334,7 +1414,9 @@ describe("recovery factor changes on an account without a passkey", () => {
     await expect(
       secrets(userId, session).storeSecret({
         ...input,
-        vaultKeyCheck: FIXTURE_KEY_CHECK,
+        vaultSigningPublicKey: await vaultSigningPublicKey(
+          await deriveVaultSigningSeed(FIXTURE_DEK, input.secretId)
+        ),
         proof: await fixtureProof(
           input,
           0,
@@ -1454,6 +1536,7 @@ it("does not replace a password vault wrapper from email authority alone", async
   await addPasswordWrapper(userId, rootId);
 
   const token = await passwordResetToken(userId);
+  const anotherToken = await passwordResetToken(userId);
   const { clientRegistrationState, registrationRequest } =
     opaqueClient.startRegistration({ password: PASSWORD });
   const challenge = await post("/password-reset/opaque/challenge", {
@@ -1486,7 +1569,7 @@ it("does not replace a password vault wrapper from email authority alone", async
             .createHash("sha256")
             .update("old-record")
             .digest("hex"),
-          mac: "0".repeat(64),
+          signature: "0".repeat(128),
         },
       },
     })
@@ -1505,6 +1588,14 @@ it("does not replace a password vault wrapper from email authority alone", async
       })
     ).status
   ).toBe(200);
+  expect(await passwordSetMethod(userId)).toBe("password_reset");
+  expect(
+    await db
+      .select()
+      .from(verifications)
+      .where(eq(verifications.identifier, `opaque-reset:${anotherToken}`))
+      .get()
+  ).toBeUndefined();
   const session = await sessionSignedInWith(userId, "opaque");
   await expect(secrets(userId, session).access()).resolves.toMatchObject({
     password: { connected: false },
@@ -1547,7 +1638,7 @@ describe("recovery factor notices", () => {
     await expect(caller.addWrapper(replacement)).rejects.toMatchObject({
       code: "CONFLICT",
     });
-    await caller.resetVault();
+    await resetCurrentVault(caller);
 
     expect(notices()).toEqual([
       {
@@ -1750,9 +1841,15 @@ const EIGHT_DAYS_MS = 8 * 24 * 60 * 60 * 1000;
 /** Registers a new passkey through the plugin's two registration requests. */
 async function registerPasskey(
   session: TestSession,
-  options: { beforeVerify?: () => Promise<void>; vaultRootId?: string } = {}
+  options: {
+    beforeVerify?: () => Promise<void>;
+    vaultRootId?: string;
+    invalidSignature?: boolean;
+  } = {}
 ): Promise<{ authenticator: TestAuthenticator; response: Response }> {
-  const authenticator = new TestAuthenticator();
+  const authenticator = new TestAuthenticator({
+    prf: Boolean(options.vaultRootId),
+  });
   const registerOptions = await auth.handler(
     new Request(`${AUTH}/passkey/generate-register-options`, {
       headers: { cookie: session.cookie },
@@ -1768,17 +1865,41 @@ async function registerPasskey(
     .map((value) => value.split(";")[0])
     .join("; ");
   await options.beforeVerify?.();
-  const prepared = options.vaultRootId
+  const prfSalt = Buffer.from(PRF_SALT, "base64");
+  const owner = await db
+    .select({ id: sessions.userId })
+    .from(sessions)
+    .where(eq(sessions.id, session.sessionId))
+    .get();
+  const prepared =
+    options.vaultRootId && owner
+      ? {
+          secretId: options.vaultRootId,
+          credentialId: authenticator.credentialId,
+          kekSource: "prf",
+          wrappedDek: await wrapDek({
+            secretId: options.vaultRootId,
+            credentialId: authenticator.credentialId,
+            userId: owner.id,
+            dek: FIXTURE_DEK,
+            kek: await deriveKekFromPrf(
+              authenticator.evaluatePrf(prfSalt),
+              owner.id,
+              undefined,
+              prfSalt
+            ),
+          }),
+          prfSalt: PRF_SALT,
+        }
+      : null;
+  const proof = prepared ? await fixtureProof(prepared) : undefined;
+  const vaultWrapper = proof
     ? {
-        secretId: options.vaultRootId,
-        credentialId: authenticator.credentialId,
-        kekSource: "prf",
-        wrappedDek: WRAPPED_DEK,
-        prfSalt: PRF_SALT,
+        ...prepared,
+        proof: options.invalidSignature
+          ? { ...proof, signature: "0".repeat(128) }
+          : proof,
       }
-    : null;
-  const vaultWrapper = prepared
-    ? { ...prepared, proof: await fixtureProof(prepared) }
     : undefined;
   const response = await auth.handler(
     new Request(`${AUTH}/passkey/verify-registration`, {
@@ -2015,11 +2136,40 @@ describe("adding a passkey", () => {
       const proved = await proveRecoveryKey(session, verifier);
       expect(proved.status).toBe(200);
       expect(await proved.json()).toMatchObject({ proof: "recovery_key" });
-      const { response } = await registerPasskey(session, {
-        vaultRootId: rootId,
-      });
+      const { authenticator: replacement, response } = await registerPasskey(
+        session,
+        {
+          vaultRootId: rootId,
+        }
+      );
 
       expect(response.status).toBe(200);
+      const wrapper = await db
+        .select()
+        .from(secretWrappers)
+        .where(
+          and(
+            eq(secretWrappers.secretId, rootId),
+            eq(secretWrappers.credentialId, replacement.credentialId)
+          )
+        )
+        .get();
+      expect(wrapper).toBeDefined();
+      const salt = Buffer.from(PRF_SALT, "base64");
+      await expect(
+        unwrapDek({
+          secretId: rootId,
+          credentialId: replacement.credentialId,
+          userId,
+          kek: await deriveKekFromPrf(
+            replacement.evaluatePrf(salt),
+            userId,
+            undefined,
+            salt
+          ),
+          wrappedDek: wrapper?.wrappedDek ?? "",
+        })
+      ).resolves.toEqual(FIXTURE_DEK);
       expect(await enrollmentMethods(userId)).toContain("account_recovery");
       // The key confirmed one recovery, and opens the vault still.
       expect(await recoveryKeyVerifierHash(userId)).toBeNull();
@@ -2052,15 +2202,15 @@ describe("adding a passkey", () => {
         prfSalt: PRF_SALT,
         kekSource: "prf" as const,
       };
-      const keyCheck = FIXTURE_KEY_CHECK;
+      const seed = await deriveVaultSigningSeed(FIXTURE_DEK, rootId);
       await db
         .update(encryptedSecrets)
-        .set({ vaultKeyCheck: keyCheck })
+        .set({ vaultSigningPublicKey: await vaultSigningPublicKey(seed) })
         .where(eq(encryptedSecrets.id, rootId))
         .run();
       await secrets(userId, session).addWrapper({
         ...input,
-        proof: await signWrapperChange(keyCheck, input, {
+        proof: await signWrapperChange(seed, input, {
           expectedVersion: 0,
           credentialVersion: credentialId,
         }),
@@ -2136,6 +2286,21 @@ describe("adding a passkey", () => {
 
       const { response } = await registerPasskey(session);
       expect(response.status).toBe(400);
+      expect(await passkeyCount(userId)).toBe(1);
+      expect(await recoveryKeyVerifierHash(userId)).toBe(before);
+    });
+
+    it("rolls back replacement when the new PRF wrapper signature is rejected", async () => {
+      await addSettledPassword(userId);
+      const { verifier, rootId } = await createVaultWithVerifier(userId);
+      const session = await sessionSignedInWith(userId, "opaque");
+      expect((await proveRecoveryKey(session, verifier)).status).toBe(200);
+      const before = await recoveryKeyVerifierHash(userId);
+      const { response } = await registerPasskey(session, {
+        vaultRootId: rootId,
+        invalidSignature: true,
+      });
+      expect(response.status).toBe(409);
       expect(await passkeyCount(userId)).toBe(1);
       expect(await recoveryKeyVerifierHash(userId)).toBe(before);
     });

@@ -59,7 +59,11 @@ import {
 } from "./catalog";
 import { decryptWithDek, encryptWithDek, generateDek } from "./envelope";
 import { downloadSecretBlob, uploadSecretBlob } from "./storage";
-import { deriveVaultKeyCheck, signWrapperChange } from "./wrapper-proof";
+import {
+  deriveVaultSigningSeed,
+  signWrapperChange,
+  vaultSigningPublicKey,
+} from "./wrapper-proof";
 
 export type { EnrollmentCredential } from "./catalog";
 
@@ -421,7 +425,7 @@ export async function preparePasswordVaultWrapper(
     }
   );
   const proof = await signWrapperChange(
-    await deriveVaultKeyCheck(key, secretId),
+    await deriveVaultSigningSeed(key, secretId),
     {
       secretId,
       credentialId: OPAQUE_CREDENTIAL_ID,
@@ -637,8 +641,10 @@ export async function storeSecretWithCredential(params: {
 
   let vaultRootId: string | undefined;
   let credentialBindingCommitment: string | undefined;
-  let vaultKeyCheck: string | undefined;
-  let proof: Awaited<ReturnType<typeof signWrapperChange>> | undefined;
+  let rootPublicKey: string | undefined;
+  let seed: string;
+  let expectedVersion: number;
+  let credentialVersion: string;
   let wrapper: {
     credentialId: string;
     kekSource: UnlockingKekSource | "vault";
@@ -657,15 +663,10 @@ export async function storeSecretWithCredential(params: {
         : {}),
       ...(await recoveryKeyVerifierHash(material, userId)),
     };
-    vaultKeyCheck = await deriveVaultKeyCheck(dek, secretId);
-    proof = await signWrapperChange(
-      vaultKeyCheck,
-      { secretId, ...wrapper },
-      {
-        expectedVersion: 0,
-        credentialVersion: credentialVersionForMaterial(material),
-      }
-    );
+    seed = await deriveVaultSigningSeed(dek, secretId);
+    rootPublicKey = await vaultSigningPublicKey(seed);
+    expectedVersion = 0;
+    credentialVersion = credentialVersionForMaterial(material);
     const { deriveVaultBindingCommitment } = await import(
       "@/lib/privacy/zk/prove"
     );
@@ -679,6 +680,9 @@ export async function storeSecretWithCredential(params: {
       throw new Error("Set up your encryption keys before saving this data.");
     }
     vaultRootId = vaultKey.secretId;
+    seed = await deriveVaultSigningSeed(vaultKey.key, vaultRootId);
+    expectedVersion = vaultKey.wrapperVersion ?? 0;
+    credentialVersion = vaultRootId;
     const kek = await deriveKekFromVaultKey(vaultKey.key, userId);
     wrapper = {
       credentialId: VAULT_KEY_CREDENTIAL_ID,
@@ -707,6 +711,18 @@ export async function storeSecretWithCredential(params: {
     payload: envelope.encryptedBlob,
   });
 
+  const proof = await signWrapperChange(
+    seed,
+    {
+      secretId,
+      rootId: vaultRootId,
+      secretType: params.secretType,
+      blobHash: blobMetadata.blobHash,
+      ...wrapper,
+    },
+    { expectedVersion, credentialVersion }
+  );
+
   await withPasskeyConfirmation(() =>
     trpc.secrets.storeSecret.mutate({
       secretId,
@@ -717,7 +733,7 @@ export async function storeSecretWithCredential(params: {
       blobSize: blobMetadata.blobSize,
       ...wrapper,
       credentialBindingCommitment,
-      vaultKeyCheck,
+      vaultSigningPublicKey: rootPublicKey,
       proof,
       bundleFingerprint: params.bundleFingerprint,
       metadata: {
@@ -814,7 +830,7 @@ export async function prepareVaultCredential(
   };
   const expectedVersion = vaultKey.wrapperVersion ?? 0;
   const proof = await signWrapperChange(
-    await deriveVaultKeyCheck(vaultKey.key, vaultKey.secretId),
+    await deriveVaultSigningSeed(vaultKey.key, vaultKey.secretId),
     input,
     {
       expectedVersion,
@@ -855,7 +871,7 @@ export async function removeVaultCredential(
     (item) => item.credentialId === credentialId
   );
   const proof = await signWrapperChange(
-    await deriveVaultKeyCheck(vaultKey.key, vaultKey.secretId),
+    await deriveVaultSigningSeed(vaultKey.key, vaultKey.secretId),
     {
       secretId: vaultKey.secretId,
       credentialId,

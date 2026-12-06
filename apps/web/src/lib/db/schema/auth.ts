@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import {
+  type AnySQLiteColumn,
   index,
   integer,
   sqliteTable,
@@ -51,7 +52,10 @@ export const sessions = sqliteTable(
       () => authenticationContexts.id,
       { onDelete: "set null" }
     ),
-    impersonatedBy: text("impersonatedBy"),
+    impersonatedBy: text("impersonatedBy").references(
+      (): AnySQLiteColumn => users.id,
+      { onDelete: "cascade" }
+    ),
     userId: text("userId")
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),

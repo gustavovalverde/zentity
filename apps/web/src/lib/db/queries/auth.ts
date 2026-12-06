@@ -1,4 +1,15 @@
-import { and, desc, eq, isNotNull, lt, ne, or, type SQL } from "drizzle-orm";
+import {
+  and,
+  desc,
+  eq,
+  inArray,
+  isNotNull,
+  lt,
+  ne,
+  or,
+  type SQL,
+  sql,
+} from "drizzle-orm";
 import { cache } from "react";
 import { getAddress, isAddress } from "viem";
 
@@ -10,8 +21,15 @@ import {
 } from "@/lib/privacy/secrets/uploads.server";
 
 import { db } from "../connection";
-import { accounts, users, walletAddresses } from "../schema/auth";
-import { deleteVaultSecrets } from "./privacy";
+import {
+  accounts,
+  sessions,
+  users,
+  verifications,
+  walletAddresses,
+} from "../schema/auth";
+import { invitations } from "../schema/organization";
+import { deleteIdentityData } from "./identity";
 
 /**
  * Updates a user's email, derives a display name from the local part,
@@ -20,12 +38,8 @@ import { deleteVaultSecrets } from "./privacy";
  * Uses raw Drizzle instead of better-auth's API because:
  * - `auth.api.updateUser()` explicitly blocks email changes
  * - `auth.api.changeEmail()` requires an email verification flow
- * - `setSessionCookie()` (which refreshes the cookie cache) is only
- *   available inside better-auth endpoint contexts, not tRPC mutations
  *
- * Callers must refresh the session_data cookie cache after calling this so
- * the dashboard reads fresh data, with
- * `authClient.getSession({ query: { disableCookieCache: true } })`.
+ * Refresh the browser session with `authClient.getSession()` after the update.
  */
 export async function updateUserEmail(
   userId: string,
@@ -161,8 +175,52 @@ async function deleteUsersWithVaults(where: SQL | undefined): Promise<number> {
     throw new Error("User deletion requires a filter.");
   }
   const { blobIds, deleted } = await runSecretBlobTransaction(async (tx) => {
-    const userIds = tx.select({ id: users.id }).from(users).where(where);
-    const { blobIds } = await deleteVaultSecrets(userIds, tx);
+    const owners = await tx
+      .select({ id: users.id, email: users.email })
+      .from(users)
+      .where(where)
+      .all();
+    const blobIds: string[] = [];
+    for (const owner of owners) {
+      const ownedSessionIds = tx
+        .select({ id: sessions.id })
+        .from(sessions)
+        .where(eq(sessions.userId, owner.id));
+      const payload = sql`case when json_valid(${verifications.value}) then ${verifications.value} else '{}' end`;
+      await tx
+        .delete(verifications)
+        .where(
+          or(
+            eq(verifications.value, owner.id),
+            eq(verifications.identifier, owner.email),
+            sql`json_extract(${payload}, '$.userId') = ${owner.id}`,
+            sql`json_extract(${payload}, '$.userData.id') = ${owner.id}`,
+            sql`json_extract(${payload}, '$.user.id') = ${owner.id}`,
+            sql`lower(json_extract(${payload}, '$.email')) = lower(${owner.email})`,
+            inArray(
+              sql`json_extract(${payload}, '$.sessionId')`,
+              ownedSessionIds
+            ),
+            and(
+              inArray(
+                sql`substr(${verifications.identifier}, 1, instr(${verifications.identifier}, ':') - 1)`,
+                ["magic-link-proof", "account-recovery", "passkey-enrollment"]
+              ),
+              inArray(
+                sql`substr(${verifications.identifier}, instr(${verifications.identifier}, ':') + 1)`,
+                ownedSessionIds
+              )
+            )
+          )
+        )
+        .run();
+      await tx
+        .delete(invitations)
+        .where(eq(invitations.email, owner.email))
+        .run();
+      await deletePairwiseSubjectsForUser(owner.id, tx);
+      blobIds.push(...(await deleteIdentityData(owner.id, tx)));
+    }
     const result = await tx.delete(users).where(where).run();
     return { blobIds, deleted: result.rowsAffected ?? 0 };
   });
@@ -170,6 +228,10 @@ async function deleteUsersWithVaults(where: SQL | undefined): Promise<number> {
     await deleteRetiredSecretBlob(id);
   }
   return deleted;
+}
+
+export async function eraseUser(userId: string): Promise<void> {
+  await deleteUsersWithVaults(eq(users.id, userId));
 }
 
 /**
@@ -249,8 +311,7 @@ export async function deleteIncompleteSignup(userId: string): Promise<void> {
   //    - proofArtifacts, encryptedAttributes, signedClaims, encryptedSecrets, secretWrappers (crypto)
   //    - identityBundles, identityVerifications, identityVerificationJobs (identity)
   //    - attestationEvidence, attestationState (attestation)
-  await deletePairwiseSubjectsForUser(userId);
-  await deleteUsersWithVaults(eq(users.id, userId));
+  await eraseUser(userId);
 }
 
 /**

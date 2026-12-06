@@ -12,8 +12,7 @@ import { POST as registerKeys } from "@/app/api/fhe/keys/register/route";
 import { env } from "@/env";
 import { getAccountAssurance } from "@/lib/assurance/posture";
 import { db } from "@/lib/db/connection";
-import { deleteExpiredAnonymousUsers } from "@/lib/db/queries/auth";
-import { deleteIdentityData } from "@/lib/db/queries/identity";
+import { deleteExpiredAnonymousUsers, eraseUser } from "@/lib/db/queries/auth";
 import { recordVaultFheRegistration } from "@/lib/db/queries/privacy";
 import { accounts, users } from "@/lib/db/schema/auth";
 import { identityBundles } from "@/lib/db/schema/identity";
@@ -22,6 +21,7 @@ import {
   encryptedSecrets,
   fheKeyRetirements,
   pendingSecretUploads,
+  retiredSecretBlobs,
 } from "@/lib/db/schema/privacy";
 import { computeInitialStep } from "@/lib/identity/verification/steps";
 import {
@@ -36,8 +36,14 @@ import {
   computeSecretBlobRef,
   secretBlobExists,
 } from "@/lib/privacy/secrets/storage.server";
-import { sweepUnclaimedSecretUploads } from "@/lib/privacy/secrets/uploads.server";
-import { signWrapperChange } from "@/lib/privacy/secrets/wrapper-proof";
+import {
+  receiveSecretBlob,
+  sweepUnclaimedSecretUploads,
+} from "@/lib/privacy/secrets/uploads.server";
+import {
+  signWrapperChange,
+  vaultSigningPublicKey,
+} from "@/lib/privacy/secrets/wrapper-proof";
 import { verifyZkPassportProofs } from "@/lib/privacy/zk/zkpassport-verifier";
 import { identityRouter } from "@/lib/trpc/routers/identity";
 import { passportChipRouter } from "@/lib/trpc/routers/passport-chip";
@@ -64,7 +70,19 @@ vi.mock("@/lib/privacy/zk/zkpassport-verifier", () => ({
 }));
 vi.mock("next/server", { spy: true });
 
+async function resetCurrentVault(
+  caller: ReturnType<typeof secretsRouter.createCaller>
+) {
+  const { secret } = await caller.getSecretBundle({ secretType: "fhe_keys" });
+  return caller.resetVault(
+    secret
+      ? { rootId: secret.id, expectedVersion: secret.wrapperVersion }
+      : { rootId: null, expectedVersion: null }
+  );
+}
+
 const APP = "http://localhost:3000";
+const FIXTURE_SIGNING_SEED = "7e".repeat(32);
 const CIPHERTEXT = new Uint8Array([1, 2, 3]);
 
 function upload(userId: string, secretId: string, secretType = "fhe_keys") {
@@ -118,13 +136,15 @@ async function newUpload(userId: string, secretType = "fhe_keys") {
       .onConflictDoNothing()
       .run();
   }
-  const vaultKeyCheck = "7e".repeat(32);
   return {
     ...input,
-    vaultKeyCheck: secretType === "fhe_keys" ? vaultKeyCheck : undefined,
+    vaultSigningPublicKey:
+      secretType === "fhe_keys"
+        ? await vaultSigningPublicKey(FIXTURE_SIGNING_SEED)
+        : undefined,
     proof:
       secretType === "fhe_keys"
-        ? await signWrapperChange(vaultKeyCheck, input, {
+        ? await signWrapperChange(FIXTURE_SIGNING_SEED, input, {
             expectedVersion: 0,
             credentialVersion: crypto
               .createHash("sha256")
@@ -132,6 +152,31 @@ async function newUpload(userId: string, secretType = "fhe_keys") {
               .digest("hex"),
           })
         : undefined,
+  };
+}
+
+async function prepareProfile(
+  userId: string,
+  rootId: string,
+  expectedVersion = 0
+) {
+  const input = {
+    ...(await newUpload(userId, "profile")),
+    secretType: "profile" as const,
+    credentialId: "vault",
+    kekSource: "vault" as const,
+    vaultRootId: rootId,
+  };
+  return {
+    ...input,
+    proof: await signWrapperChange(
+      FIXTURE_SIGNING_SEED,
+      { ...input, rootId },
+      {
+        expectedVersion,
+        credentialVersion: rootId,
+      }
+    ),
   };
 }
 
@@ -173,6 +218,130 @@ describe("secret blob uploads", () => {
   beforeEach(async () => {
     await resetDatabase();
     userId = await createTestUser();
+  });
+
+  it("requires a root signature for a profile wrapper", async () => {
+    const owner = await caller(userId);
+    const root = await newUpload(userId);
+    await owner.storeSecret(root);
+    await expect(
+      owner.storeSecret({
+        ...(await newUpload(userId, "profile")),
+        secretType: "profile",
+        vaultRootId: root.secretId,
+        credentialId: "vault",
+        kekSource: "vault",
+      })
+    ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    await expect(
+      owner.getSecretBundle({ secretType: "profile" })
+    ).resolves.toMatchObject({ secret: null });
+  });
+
+  it("refuses a delayed profile replacement after another profile was saved", async () => {
+    const owner = await caller(userId);
+    const root = await newUpload(userId);
+    await owner.storeSecret(root);
+    const early = await prepareProfile(userId, root.secretId);
+    const current = await prepareProfile(userId, root.secretId);
+    await owner.storeSecret(current);
+    await expect(owner.storeSecret(early)).rejects.toMatchObject({
+      code: "CONFLICT",
+    });
+    await expect(
+      owner.getSecretBundle({ secretType: "profile" })
+    ).resolves.toMatchObject({
+      secret: { id: current.secretId },
+    });
+  });
+
+  it("stores only the public verification key used by wrapper signatures", async () => {
+    const owner = await caller(userId);
+    const root = await newUpload(userId);
+    await owner.storeSecret(root);
+    const row = await db
+      .select()
+      .from(encryptedSecrets)
+      .where(eq(encryptedSecrets.id, root.secretId))
+      .get();
+    expect(row).not.toHaveProperty("vaultKeyCheck");
+    expect(row).toHaveProperty("vaultSigningPublicKey");
+    expect(root.proof).toHaveProperty("signature");
+  });
+
+  it("refuses a reset confirmed for another root or version", async () => {
+    const owner = await caller(userId);
+    const root = await newUpload(userId);
+    await owner.storeSecret(root);
+    await expect(
+      owner.resetVault({ rootId: root.secretId, expectedVersion: 1 })
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+    await expect(
+      owner.resetVault({ rootId: crypto.randomUUID(), expectedVersion: 0 })
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+    await expect(
+      owner.getSecretBundle({ secretType: "fhe_keys" })
+    ).resolves.toMatchObject({ secret: { id: root.secretId } });
+  });
+
+  it("refuses to reserve an upload after its owner has been erased", async () => {
+    await db.delete(users).where(eq(users.id, userId)).run();
+    const id = crypto.randomUUID();
+    expect((await upload(userId, id)).status).toBe(409);
+    expect(await secretBlobExists(computeSecretBlobRef(id))).toBe(false);
+  });
+
+  it("cancels the reservation for a stream already open when erasure commits", async () => {
+    const started = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const secretId = crypto.randomUUID();
+    const body = new ReadableStream<Uint8Array>(
+      {
+        async pull(controller) {
+          started.resolve();
+          await finish.promise;
+          controller.enqueue(CIPHERTEXT);
+          controller.close();
+        },
+      },
+      { highWaterMark: 0 }
+    );
+    const uploadResult = receiveSecretBlob({ secretId, userId, body });
+    await started.promise;
+    try {
+      await eraseUser(userId);
+      expect(await db.select().from(pendingSecretUploads).all()).toEqual([]);
+    } finally {
+      finish.resolve();
+    }
+    await expect(uploadResult).resolves.toBeNull();
+    await expect(
+      secretBlobExists(computeSecretBlobRef(secretId))
+    ).resolves.toBe(false);
+  });
+
+  it("schedules failed retirements behind later runnable jobs", async () => {
+    const keyIds = Array.from(
+      { length: 11 },
+      (_, i) => `key-${String(i).padStart(2, "0")}`
+    );
+    await db
+      .insert(fheKeyRetirements)
+      .values(keyIds.map((keyId) => ({ keyId })))
+      .run();
+    vi.mocked(retireFheKey).mockImplementation((keyId) =>
+      keyId === keyIds[10]
+        ? Promise.resolve()
+        : Promise.reject(new Error("Service unavailable"))
+    );
+    try {
+      await sweepFheKeyRetirements();
+      expect(retireFheKey).not.toHaveBeenCalledWith(keyIds[10]);
+      await sweepFheKeyRetirements();
+      expect(retireFheKey).toHaveBeenCalledWith(keyIds[10]);
+    } finally {
+      vi.mocked(retireFheKey).mockReset();
+    }
   });
 
   it("deletes the losing upload after CONFLICT and keeps the winning blob", async () => {
@@ -217,7 +386,7 @@ describe("secret blob uploads", () => {
     expect(response.status).toBe(200);
     await expect(response.bytes()).resolves.toEqual(CIPHERTEXT);
 
-    await first.resetVault();
+    await resetCurrentVault(first);
     await expect(secretBlobExists(winner.blobRef)).resolves.toBe(false);
   });
 
@@ -262,7 +431,7 @@ describe("secret blob uploads", () => {
     const pending = await newUpload(userId);
     const other = await newUpload(await createTestUser());
 
-    await owner.resetVault();
+    await resetCurrentVault(owner);
 
     const remaining = await db.select().from(pendingSecretUploads).all();
     expect(remaining.map(({ secretId }) => secretId)).toEqual([other.secretId]);
@@ -290,10 +459,9 @@ describe("secret blob uploads", () => {
             .where(eq(users.id, userId));
           await expect(deleteExpiredAnonymousUsers(60_000)).resolves.toBe(1);
         } else if (operation === "account deletion") {
-          await deleteIdentityData(userId);
-          await db.delete(users).where(eq(users.id, userId));
+          await eraseUser(userId);
         } else {
-          await owner.resetVault();
+          await resetCurrentVault(owner);
           await expect(owner.storeSecret(pending)).rejects.toMatchObject({
             code: "BAD_REQUEST",
           });
@@ -302,7 +470,8 @@ describe("secret blob uploads", () => {
         for (const blob of [root, pending]) {
           await expect(secretBlobExists(blob.blobRef)).resolves.toBe(true);
         }
-        const queued = await db.select().from(pendingSecretUploads).all();
+        expect(await db.select().from(pendingSecretUploads).all()).toEqual([]);
+        const queued = await db.select().from(retiredSecretBlobs).all();
         expect(queued.map(({ secretId }) => secretId)).toEqual(
           expect.arrayContaining([root.secretId, pending.secretId])
         );
@@ -311,13 +480,16 @@ describe("secret blob uploads", () => {
       }
 
       await sweepUnclaimedSecretUploads();
+      await expect(secretBlobExists(root.blobRef)).resolves.toBe(true);
+      await db.update(retiredSecretBlobs).set({ nextAttemptAt: 0 }).run();
+      await sweepUnclaimedSecretUploads();
 
       for (const blob of [root, pending]) {
         await expect(secretBlobExists(blob.blobRef)).resolves.toBe(false);
       }
-      await expect(
-        db.select().from(pendingSecretUploads).all()
-      ).resolves.toEqual([]);
+      await expect(db.select().from(retiredSecretBlobs).all()).resolves.toEqual(
+        []
+      );
     }
   );
 
@@ -357,7 +529,7 @@ describe("secret blob uploads", () => {
       }),
     ]);
     try {
-      await owner.resetVault();
+      await resetCurrentVault(owner);
     } finally {
       finish.resolve();
     }
@@ -372,6 +544,7 @@ describe("secret blob uploads", () => {
     ).resolves.toMatchObject({ keyId });
 
     vi.mocked(retireFheKey).mockResolvedValueOnce(undefined);
+    await db.update(fheKeyRetirements).set({ nextAttemptAt: 0 }).run();
     await sweepFheKeyRetirements();
     expect(retireFheKey).toHaveBeenLastCalledWith(keyId);
     await expect(db.select().from(fheKeyRetirements).all()).resolves.toEqual(
@@ -397,7 +570,7 @@ describe("secret blob uploads", () => {
       ciphertext: Buffer.from([1]),
     });
 
-    await owner.resetVault();
+    await resetCurrentVault(owner);
 
     await expect(
       db
@@ -419,7 +592,7 @@ describe("secret blob uploads", () => {
     const owner = await caller(userId);
     const root = await newUpload(userId);
     await owner.storeSecret(root);
-    await owner.resetVault();
+    await resetCurrentVault(owner);
     await owner.storeSecret(await newUpload(userId));
 
     const profile = {
@@ -491,13 +664,7 @@ describe("secret blob uploads", () => {
       });
     };
     const storeProfile = async (vaultRootId: string) =>
-      owner.storeSecret({
-        ...(await newUpload(userId, "profile")),
-        secretType: "profile",
-        credentialId: "vault",
-        kekSource: "vault",
-        vaultRootId,
-      });
+      owner.storeSecret(await prepareProfile(userId, vaultRootId));
 
     const root = await newUpload(userId);
     await owner.storeSecret(root);
@@ -507,7 +674,7 @@ describe("secret blob uploads", () => {
     await storeProfile(root.secretId);
     expect((await getAccountAssurance(userId)).tier).toBe(3);
 
-    await owner.resetVault();
+    await resetCurrentVault(owner);
     const replacement = await newUpload(userId);
     await owner.storeSecret(replacement);
     const replaced = await getAccountAssurance(userId);
@@ -570,7 +737,7 @@ describe("secret blob uploads", () => {
       }
     });
     vi.mocked(encryptBatchFhe).mockImplementationOnce(async () => {
-      await owner.resetVault();
+      await resetCurrentVault(owner);
       await owner.storeSecret(await newUpload(userId));
       return { dobDaysCiphertext: new Uint8Array([1]) };
     });

@@ -22,6 +22,7 @@ import { encryptedSecrets, secretWrappers } from "@/lib/db/schema/privacy";
 import {
   OPAQUE_CREDENTIAL_ID,
   RECOVERY_KEY_CREDENTIAL_ID,
+  VAULT_KEY_CREDENTIAL_ID,
   VAULT_ROOT_SECRET_TYPE,
 } from "./catalog";
 import { getVaultAccess } from "./vault-access";
@@ -76,7 +77,10 @@ export async function getWrapperCredentialReference(
     if (account) {
       return { passwordAccountId: account.id };
     }
-  } else if (credentialId === RECOVERY_KEY_CREDENTIAL_ID) {
+  } else if (
+    credentialId === RECOVERY_KEY_CREDENTIAL_ID ||
+    credentialId === VAULT_KEY_CREDENTIAL_ID
+  ) {
     return {};
   } else {
     const passkey = await tx
@@ -99,24 +103,28 @@ export async function getWrapperCredentialReference(
   });
 }
 
-export async function requireWrapperProof(
+type RootState = Pick<
+  EncryptedSecretRecord,
+  "id" | "wrapperVersion" | "vaultSigningPublicKey"
+>;
+
+async function requireWrapperProof(
   tx: DbExecutor,
   userId: string,
-  root: { id: string; wrapperVersion: number; vaultKeyCheck: string | null },
+  root: RootState,
   change: WrapperChange,
   proof: WrapperProof | undefined
 ) {
-  if (!(proof && root.vaultKeyCheck)) {
+  if (!(proof && root.vaultSigningPublicKey)) {
     throw new TRPCError({
       code: "BAD_REQUEST",
       message: "Open your vault before changing how it is protected.",
     });
   }
-  const credentialVersion = await readCredentialVersion(
-    tx,
-    userId,
-    change.credentialId
-  );
+  const credentialVersion =
+    change.credentialId === VAULT_KEY_CREDENTIAL_ID
+      ? root.id
+      : await readCredentialVersion(tx, userId, change.credentialId);
   if (
     proof.expectedVersion !== root.wrapperVersion ||
     proof.credentialVersion !== credentialVersion
@@ -126,7 +134,7 @@ export async function requireWrapperProof(
       message: "Your vault or sign-in credential changed. Please try again.",
     });
   }
-  if (!(await verifyWrapperChange(root.vaultKeyCheck, change, proof))) {
+  if (!(await verifyWrapperChange(root.vaultSigningPublicKey, change, proof))) {
     throw new TRPCError({
       code: "FORBIDDEN",
       message: "This operation could not confirm your vault key.",
@@ -134,10 +142,7 @@ export async function requireWrapperProof(
   }
 }
 
-async function reserveWrapperChange(
-  tx: DbExecutor,
-  root: EncryptedSecretRecord
-) {
+async function reserveWrapperChange(tx: DbExecutor, root: RootState) {
   const claimed = await tx
     .update(encryptedSecrets)
     .set({ wrapperVersion: root.wrapperVersion + 1 })
@@ -170,18 +175,33 @@ export async function changeVaultWrapper(
     replacementCredentialVersion?: string | undefined;
     credentialWrite?: (() => Promise<void>) | undefined;
     deleteCredential?: boolean | undefined;
+    store?: {
+      root: RootState;
+      blobHash: string;
+      secretType: string;
+      persist: () => Promise<void>;
+    };
   }
 ): Promise<{
   wrapperVersion: number;
   previous: SecretWrapperRecord | undefined;
   wrapper: SecretWrapperRecord | null;
 }> {
-  const root = await getEncryptedSecretByUserAndType(
+  const current = await getEncryptedSecretByUserAndType(
     userId,
     VAULT_ROOT_SECRET_TYPE,
     tx
   );
-  if (!root || ("add" in change && change.add.secretId !== root.id)) {
+  const store = options.store;
+  const root = current ?? store?.root;
+  const creatingRoot = store?.secretType === VAULT_ROOT_SECRET_TYPE;
+  if (
+    !root ||
+    (store
+      ? store.root.id !== root.id ||
+        (creatingRoot ? Boolean(current) : !current)
+      : "add" in change && change.add.secretId !== root.id)
+  ) {
     throw new TRPCError({
       code: "CONFLICT",
       message: "Your vault changed. Please try again.",
@@ -190,21 +210,26 @@ export async function changeVaultWrapper(
 
   const credentialId =
     "add" in change ? change.add.credentialId : change.remove;
-  const wrappers = await getSecretWrappersBySecretId(root.id, tx);
+  const secretId = "add" in change ? change.add.secretId : root.id;
+  const wrappers = await getSecretWrappersBySecretId(secretId, tx);
   const previous = wrappers.find(
     (wrapper) => wrapper.credentialId === credentialId
   );
-  const source = (
-    "add" in change ? change.add.kekSource : previous?.kekSource
-  ) as keyof typeof WRAPPER_RECOVERY_FACTOR;
-  const factor = WRAPPER_RECOVERY_FACTOR[source];
-  if (!factor) {
+  const source = "add" in change ? change.add.kekSource : previous?.kekSource;
+  const factor =
+    WRAPPER_RECOVERY_FACTOR[source as keyof typeof WRAPPER_RECOVERY_FACTOR];
+  if (factor) {
+    if (!creatingRoot || factor === "recovery_key") {
+      await authorize(factor, credentialId);
+    }
+  } else if (
+    !(store && source === "vault" && credentialId === VAULT_KEY_CREDENTIAL_ID)
+  ) {
     throw new TRPCError({
       code: "NOT_FOUND",
       message: "This credential does not unlock your encrypted data.",
     });
   }
-  await authorize(factor, credentialId);
 
   await requireWrapperProof(
     tx,
@@ -212,14 +237,20 @@ export async function changeVaultWrapper(
     root,
     {
       ...("add" in change ? change.add : undefined),
-      secretId: root.id,
+      secretId,
+      rootId: root.id,
       credentialId,
+      blobHash: store?.blobHash,
+      secretType: store?.secretType,
       replacementCredentialVersion: options.replacementCredentialVersion,
       deleteCredential: options.deleteCredential,
     },
     options.proof
   );
-  await reserveWrapperChange(tx, root);
+  if (!creatingRoot) {
+    await reserveWrapperChange(tx, root);
+  }
+  await store?.persist();
   let wrapper: SecretWrapperRecord | null = null;
   if ("add" in change) {
     await options.credentialWrite?.();
@@ -255,5 +286,9 @@ export async function changeVaultWrapper(
         "Add another way to open your encrypted data before removing this one.",
     });
   }
-  return { previous, wrapper, wrapperVersion: root.wrapperVersion + 1 };
+  return {
+    previous,
+    wrapper,
+    wrapperVersion: root.wrapperVersion + (creatingRoot ? 0 : 1),
+  };
 }

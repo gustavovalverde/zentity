@@ -32,6 +32,7 @@ export interface VaultAccess {
   secretId: string;
   /** Sign-in credentials plus the recovery key that can open the vault. */
   unlockingCount: number;
+  wrapperVersion: number;
 }
 
 /**
@@ -73,6 +74,7 @@ export async function getVaultAccess(
 
   const access: VaultAccess = {
     secretId: root.id,
+    wrapperVersion: root.wrapperVersion,
     passkeys: passkeyRows.map((row) => ({
       ...row,
       createdAt: row.createdAt.toISOString(),

@@ -186,6 +186,7 @@ const access: VaultAccess = {
   recoveryKey: null,
   secretId: "secret-1",
   unlockingCount: 2,
+  wrapperVersion: 0,
 };
 
 const newPasskey = {
@@ -395,6 +396,7 @@ describe("lost passkey recovery", () => {
         ...access,
         password: null,
         unlockingCount: 1,
+        wrapperVersion: 0,
       });
       passkeyMocks.withPasskeyConfirmation.mockImplementation(
         (action: () => Promise<unknown>) => action()

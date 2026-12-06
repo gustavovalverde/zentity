@@ -1,4 +1,3 @@
-import { sql } from "drizzle-orm";
 import {
   blob,
   index,
@@ -132,7 +131,7 @@ export const zkChallenges = sqliteTable(
         onDelete: "cascade",
       }
     ),
-    userId: text("user_id"),
+    userId: text("user_id").references(() => users.id, { onDelete: "cascade" }),
     msgSender: text("msg_sender"),
     audience: text("audience"),
     createdAt: integer("created_at").notNull(),
@@ -181,7 +180,9 @@ export const usedIntentJtis = sqliteTable(
   "used_intent_jtis",
   {
     jti: text("jti").primaryKey(),
-    userId: text("user_id").notNull(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
     expiresAt: integer("expires_at").notNull(),
   },
   (table) => [index("idx_used_intent_jtis_expires_at").on(table.expiresAt)]
@@ -201,7 +202,7 @@ export const encryptedSecrets = sqliteTable(
     blobHash: text("blob_hash").notNull(),
     blobSize: integer("blob_size").notNull(),
     bindingCommitment: text("binding_commitment"),
-    vaultKeyCheck: text("vault_key_check"),
+    vaultSigningPublicKey: text("vault_signing_public_key"),
     wrapperVersion: integer("wrapper_version").notNull().default(0),
     fheRegistrationId: text("fhe_registration_id").unique(),
     fheBundleFingerprint: text("fhe_bundle_fingerprint"),
@@ -226,23 +227,38 @@ export const encryptedSecrets = sqliteTable(
   ]
 );
 
-export const fheKeyRetirements = sqliteTable("fhe_key_retirements", {
-  keyId: text("key_id").primaryKey(),
-  createdAt: text("created_at").notNull().default(isoTimestampNow),
-});
+export const fheKeyRetirements = sqliteTable(
+  "fhe_key_retirements",
+  {
+    keyId: text("key_id").primaryKey(),
+    createdAt: text("created_at").notNull().default(isoTimestampNow),
+    nextAttemptAt: integer("next_attempt_at").notNull().default(0),
+    attempts: integer("attempts").notNull().default(0),
+  },
+  (table) => [index("idx_fhe_retirement_attempt").on(table.nextAttemptAt)]
+);
+
+export const retiredSecretBlobs = sqliteTable(
+  "retired_secret_blobs",
+  {
+    secretId: text("secret_id").primaryKey(),
+    nextAttemptAt: integer("next_attempt_at").notNull().default(0),
+    attempts: integer("attempts").notNull().default(0),
+  },
+  (table) => [index("idx_retired_blob_attempt").on(table.nextAttemptAt)]
+);
 
 export const pendingSecretUploads = sqliteTable(
   "pending_secret_uploads",
   {
     secretId: text("secret_id").primaryKey(),
-    // Cleanup records must survive user deletion.
-    userId: text("user_id").notNull(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
     uploadId: text("upload_id").notNull(),
     uploadedAt: integer("uploaded_at").notNull(),
     blobHash: text("blob_hash"),
     blobSize: integer("blob_size"),
-    // Drizzle Kit treats a literal false default as missing during schema push.
-    retired: integer("retired", { mode: "boolean" }).notNull().default(sql`0`),
   },
   (table) => [index("idx_pending_secret_uploads_age").on(table.uploadedAt)]
 );

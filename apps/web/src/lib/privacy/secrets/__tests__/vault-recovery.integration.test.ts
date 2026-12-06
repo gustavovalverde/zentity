@@ -30,6 +30,17 @@ import {
   resetDatabase,
 } from "@/test-utils/db-test-utils";
 
+async function resetCurrentVault(
+  caller: ReturnType<typeof secretsRouter.createCaller>
+) {
+  const { secret } = await caller.getSecretBundle({ secretType: "fhe_keys" });
+  return caller.resetVault(
+    secret
+      ? { rootId: secret.id, expectedVersion: secret.wrapperVersion }
+      : { rootId: null, expectedVersion: null }
+  );
+}
+
 const state = vi.hoisted(() => ({
   userId: "",
   sessionId: "",
@@ -94,7 +105,7 @@ vi.mock("@/lib/trpc/client", () => ({
           input: Parameters<ReturnType<typeof caller>["removeCredential"]>[0]
         ) => caller().removeCredential(input),
       },
-      resetVault: { mutate: () => caller().resetVault() },
+      resetVault: { mutate: () => resetCurrentVault(caller()) },
     },
   },
 }));
@@ -402,7 +413,7 @@ describe("vault recovery", () => {
       )
     ).rejects.toThrow("Add another way to open your encrypted data");
 
-    await caller().resetVault();
+    await resetCurrentVault(caller());
 
     const remaining = await db
       .select({ id: encryptedSecrets.id })
@@ -468,7 +479,7 @@ describe("vault recovery", () => {
     };
     await storeSecretWithCredential(root);
     state.beforeUpload.mockImplementationOnce(async () => {
-      await caller().resetVault();
+      await resetCurrentVault(caller());
       await storeSecretWithCredential(root);
     });
 

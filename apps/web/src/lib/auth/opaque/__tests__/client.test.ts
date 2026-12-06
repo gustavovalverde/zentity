@@ -210,7 +210,7 @@ describe("opaque client", () => {
             proof: {
               expectedVersion: 0,
               credentialVersion: "record",
-              mac: "mac",
+              signature: "signature",
             },
           });
         });

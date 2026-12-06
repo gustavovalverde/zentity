@@ -56,6 +56,7 @@ it("offers every connected way to unlock an interrupted recovery-key enrollment"
     password: { connected: true },
     recoveryKey: { confirmsRecovery: true, createdAt: "2026-01-01" },
     unlockingCount: 3,
+    wrapperVersion: 0,
   };
   render(
     <FheEnrollmentDialog
@@ -95,6 +96,7 @@ it("offers reset instead of creating a password when PRF is unavailable for a sa
         password: null,
         recoveryKey: null,
         unlockingCount: 1,
+        wrapperVersion: 0,
       }}
     />
   );
@@ -120,6 +122,7 @@ it("offers only the password that opens a saved vault", async () => {
         password: { connected: true },
         recoveryKey: null,
         unlockingCount: 1,
+        wrapperVersion: 0,
       }}
     />
   );
@@ -140,6 +143,7 @@ it("shows current vault options and reset after registration fails", async () =>
     password: { connected: true },
     recoveryKey: null,
     unlockingCount: 1,
+    wrapperVersion: 0,
   });
 
   render(

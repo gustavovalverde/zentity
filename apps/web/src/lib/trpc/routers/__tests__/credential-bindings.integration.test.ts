@@ -13,7 +13,6 @@ import { db } from "@/lib/db/connection";
 import {
   getVaultBindingCommitment,
   recordVaultFheRegistration,
-  updateEncryptedSecretMetadata,
 } from "@/lib/db/queries/privacy";
 import { sessions } from "@/lib/db/schema/auth";
 import { encryptedSecrets } from "@/lib/db/schema/privacy";
@@ -22,8 +21,9 @@ import { poseidon2Hash } from "@/lib/privacy/primitives/barretenberg";
 import { sha256Hex } from "@/lib/privacy/primitives/symmetric";
 import { receiveSecretBlob } from "@/lib/privacy/secrets/uploads.server";
 import {
-  deriveVaultKeyCheck,
+  deriveVaultSigningSeed,
   signWrapperChange,
+  vaultSigningPublicKey,
   type WrapperChange,
 } from "@/lib/privacy/secrets/wrapper-proof";
 import {
@@ -56,11 +56,11 @@ async function rootProof<T extends WrapperChange>(
   input: T,
   expectedVersion = 0
 ) {
-  const vaultKeyCheck = await deriveVaultKeyCheck(ORIGINAL_KEY, input.secretId);
+  const seed = await deriveVaultSigningSeed(ORIGINAL_KEY, input.secretId);
   return {
     ...input,
-    vaultKeyCheck,
-    proof: await signWrapperChange(vaultKeyCheck, input, {
+    vaultSigningPublicKey: await vaultSigningPublicKey(seed),
+    proof: await signWrapperChange(seed, input, {
       expectedVersion,
       credentialVersion: RECOVERY_KEY,
     }),
@@ -384,18 +384,6 @@ describe("vault root identity binding", () => {
     });
   });
 
-  it("reserves the public key fingerprint at the vault write", async () => {
-    const secretId = await enrollWithRecoveryKey(userId, sessionId, commitment);
-    const caller = secretsRouter.createCaller(context(userId, sessionId));
-    await expect(
-      caller.updateSecretMetadata({
-        secretType: "fhe_keys",
-        secretId,
-        metadata: { bundleFingerprint: "b".repeat(64) },
-      })
-    ).rejects.toMatchObject({ code: "BAD_REQUEST" });
-  });
-
   it("requires a server-recorded FHE key registration even with a legacy metadata ID", async () => {
     const secretId = await enrollWithRecoveryKey(userId, sessionId, commitment);
     const ctx = context(userId, sessionId);
@@ -404,20 +392,11 @@ describe("vault root identity binding", () => {
     const identity = identityRouter.createCaller(ctx);
     const keyId = "legacy-key";
 
-    await expect(
-      secrets.updateSecretMetadata({
-        secretId,
-        secretType: "fhe_keys",
-        metadata: { keyId },
-      })
-    ).rejects.toMatchObject({ code: "BAD_REQUEST" });
-
-    await updateEncryptedSecretMetadata({
-      userId,
-      secretId,
-      secretType: "fhe_keys",
-      metadata: { keyId },
-    });
+    await db
+      .update(encryptedSecrets)
+      .set({ metadata: { keyId } })
+      .where(eq(encryptedSecrets.id, secretId))
+      .run();
     await expect(bindings.enrollmentStatus()).resolves.toMatchObject({
       keyId: null,
     });

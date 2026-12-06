@@ -100,17 +100,13 @@ The lifecycle phases show when credential material is consumed. The next section
 
 All three credential types derive a KEK, but they differ in when the source material is available and whether it can be re-obtained after the initial ceremony.
 
-| Credential | At Sign-up | At Sign-in | Cache Lifetime | Re-obtainable? |
-|------------|-----------|-----------|----------------|----------------|
-| **Passkey PRF** | Captured | Not fetched by default | ~15 min TTL (in-memory) | Yes (new WebAuthn prompt) |
-| **OPAQUE Export** | Captured | Captured + cached | ~15 min TTL (in-memory) | No (must re-login) |
-| **Recovery key** | Shown once at creation | Not used for sign-in | Cleared after use (10 min safety TTL) | Yes (user enters the 24 words) |
+| Credential | How verification obtains it | Verification credential cache |
+|------------|-----------------------------|-------------------------------|
+| **Passkey PRF** | A WebAuthn prompt evaluates PRF for a connected passkey. | Up to 10 minutes in browser memory |
+| **OPAQUE export key** | The password verification ceremony derives the export key. | Up to 10 minutes in browser memory |
+| **Recovery key** | The user enters the 24 words. | Up to 10 minutes in browser memory |
 
-### The OPAQUE Constraint
-
-OPAQUE presents a unique challenge. The export key is only available during the login ceremony, as the PAKE protocol derives it as part of the authentication handshake. Once the ceremony completes, the export key exists only in the client's memory cache. If the cache expires or the user closes the browser, OPAQUE users must re-authenticate with their password, while passkey users can re-prompt for PRF and recovery-key users enter their words again.
-
-This constraint is why OPAQUE users see re-authentication requests when their session cache expires but their HTTP session is still valid.
+The verification ceremony caches credential material until proof generation completes. A 10-minute fallback clears unused material, after which the user confirms their passkey, enters their password, or enters their recovery key again. A separate cache keeps the decrypted FHE bundle in browser memory for 15 minutes.
 
 ### Wallet-Only Accounts
 
@@ -159,9 +155,9 @@ Verification starts after the vault root exists and the identity bundle referenc
 
 Registration compares the fingerprint with the submitted public and evaluation keys. The web server signs a reservation for the root's key ID, fingerprint, and expiration using a dedicated signing secret shared by the web and FHE services. The reservation lasts 10 minutes. The FHE service verifies it before writing keys and keeps each retirement record for 24 hours, longer than the lifetime of a reservation.
 
-After enrollment, each wrapper change checks the recovery-factor rule and commits in one transaction. The browser binds the change to the expected root and credential versions with an HKDF-derived confirmation MAC. The server verifies the MAC and both versions before changing the wrapper set. Removing a connected sign-in credential and its wrapper commits together, and ordinary wrapper changes must leave an unlocking method.
+After enrollment, each wrapper change checks the recovery-factor rule and commits in one transaction. The browser binds the change to the expected root and credential versions with an Ed25519 signature from a key derived from the vault key using HKDF. The server stores only the public verification key and verifies the signature and both versions before changing the wrapper set. Removing a connected sign-in credential and its wrapper commits together, and ordinary wrapper changes must leave an unlocking method.
 
-Password rotation commits the new OPAQUE record and replacement wrapper together. An email-only password reset changes sign-in and leaves encrypted data locked if the old password was its only usable wrapper. A connected passkey can open the vault and authorize an authenticated password change. The recovery key can open the vault and supply proof for a new password wrapper.
+Password rotation commits the new OPAQUE record and replacement wrapper together. An email-only password reset changes sign-in and leaves encrypted data locked if the old password was its only usable wrapper. A connected passkey can open the vault and authorize an authenticated password change. The recovery key can open the vault and supply proof for a new password wrapper. Every password change consumes outstanding reset links and revokes other sessions in the same transaction.
 
 When a recovery key authorizes passkey replacement, the verified passkey, its PRF wrapper, and the spend of the specific recovery verifier commit together. The recovery words can still open the vault after the verifier is spent.
 

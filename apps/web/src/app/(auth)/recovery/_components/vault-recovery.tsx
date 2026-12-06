@@ -237,7 +237,12 @@ export function VaultRecovery({
     setBusy(true);
     setError(null);
     try {
-      await withPasskeyConfirmation(() => trpc.secrets.resetVault.mutate());
+      const confirmed = access
+        ? { rootId: access.secretId, expectedVersion: access.wrapperVersion }
+        : { rootId: null, expectedVersion: null };
+      await withPasskeyConfirmation(() =>
+        trpc.secrets.resetVault.mutate(confirmed)
+      );
       const [onlyCandidate, ...others] = lostCandidates(null);
       if (assumeLost && onlyCandidate && others.length === 0) {
         await deletePasskey(onlyCandidate.id);
