@@ -6,8 +6,9 @@ import { APIError } from "better-auth";
 import { z } from "zod";
 
 import {
+  bindCredentialEvidence,
+  type CredentialDocumentEvidence,
   type CredentialHumanityEvidence,
-  recordCredentialHumanityDependency,
 } from "@/lib/db/queries/humanity";
 
 import { loadCredentialClaimsAndHumanity } from "./disclosure/claims";
@@ -19,8 +20,9 @@ const statusEntry = z.object({
   statusListId: z.string(),
   statusListIndex: z.number(),
 });
-const humanityDependency = defineRequestState<{
-  evidence: CredentialHumanityEvidence | null;
+const credentialEvidence = defineRequestState<{
+  documentEvidence: CredentialDocumentEvidence | null;
+  humanityEvidence: CredentialHumanityEvidence | null;
   userId: string;
 } | null>(() => null);
 
@@ -40,14 +42,23 @@ export async function resolveVendoredCredentialClaims({
   user,
   requestedClaims,
 }: ResolveClaimsInput) {
-  const { claims, humanityEvidence } = await loadCredentialClaimsAndHumanity(
-    user.id,
-    requestedClaims
-  );
+  const { claims, humanityEvidence, model } =
+    await loadCredentialClaimsAndHumanity(user.id, requestedClaims);
   if (humanityEvidence === undefined) {
     throw credentialEvidenceChanged();
   }
-  await humanityDependency.set({ evidence: humanityEvidence, userId: user.id });
+  const { verificationId, bundle } = model;
+  const documentEvidence =
+    bundle.validityStatus === "verified" &&
+    verificationId &&
+    bundle.verificationExpiresAt
+      ? { verificationId, expiresAt: bundle.verificationExpiresAt }
+      : null;
+  await credentialEvidence.set({
+    documentEvidence,
+    humanityEvidence,
+    userId: user.id,
+  });
   return claims;
 }
 
@@ -62,15 +73,16 @@ export function bindVendoredCredentialStatus(adapter: DBAdapter): DBAdapter {
       return await create<T, R>(input);
     }
 
-    const dependency = await humanityDependency.get();
+    const dependency = await credentialEvidence.get();
     const entry = await create<T, R>(input);
     const { id, userId, statusListId, statusListIndex } =
       statusEntry.parse(entry);
     try {
       if (
         dependency?.userId !== userId ||
-        !(await recordCredentialHumanityDependency({
-          evidence: dependency.evidence,
+        !(await bindCredentialEvidence({
+          documentEvidence: dependency.documentEvidence,
+          humanityEvidence: dependency.humanityEvidence,
           userId,
           statusListId,
           statusListIndex,

@@ -23,8 +23,10 @@ import {
   humanityChallenges,
   humanityCredentials,
   identityBundles,
+  identityVerifications,
 } from "../schema/identity";
 import { oidc4vciIssuedCredentials } from "../schema/oidc-credentials";
+import { identityVerificationExpiry } from "./identity-validity";
 
 // ─── Errors ──────────────────────────────────────────────────────────
 
@@ -311,37 +313,71 @@ export type CredentialHumanityEvidence = Pick<
   "id" | "updatedAt" | "expiresAt"
 >;
 
-export async function recordCredentialHumanityDependency(args: {
-  evidence: CredentialHumanityEvidence | null;
+export interface CredentialDocumentEvidence {
+  expiresAt: string;
+  verificationId: string;
+}
+
+export async function bindCredentialEvidence(args: {
+  documentEvidence: CredentialDocumentEvidence | null;
+  humanityEvidence: CredentialHumanityEvidence | null;
   statusListId: string;
   statusListIndex: number;
   userId: string;
 }): Promise<boolean> {
-  const { evidence, userId, statusListId, statusListIndex } = args;
+  const {
+    documentEvidence,
+    humanityEvidence,
+    userId,
+    statusListId,
+    statusListIndex,
+  } = args;
   const credential = oidc4vciIssuedCredentials;
-  const currentEvidence =
-    evidence &&
+  const now = new Date().toISOString();
+  const currentHumanity =
+    humanityEvidence &&
     db
       .select({ id: humanityCredentials.id })
       .from(humanityCredentials)
       .where(
         and(
-          eq(humanityCredentials.id, evidence.id),
-          eq(humanityCredentials.updatedAt, evidence.updatedAt),
-          evidence.expiresAt === null
+          eq(humanityCredentials.id, humanityEvidence.id),
+          eq(humanityCredentials.updatedAt, humanityEvidence.updatedAt),
+          humanityEvidence.expiresAt === null
             ? isNull(humanityCredentials.expiresAt)
-            : eq(humanityCredentials.expiresAt, evidence.expiresAt),
-          activeHumanityCredentialsFilter(userId, new Date().toISOString())
+            : eq(humanityCredentials.expiresAt, humanityEvidence.expiresAt),
+          activeHumanityCredentialsFilter(userId, now)
+        )
+      );
+  const currentDocument =
+    documentEvidence &&
+    db
+      .select({ userId: identityBundles.userId })
+      .from(identityBundles)
+      .innerJoin(
+        identityVerifications,
+        eq(identityVerifications.id, identityBundles.effectiveVerificationId)
+      )
+      .where(
+        and(
+          eq(identityBundles.userId, userId),
+          eq(
+            identityBundles.effectiveVerificationId,
+            documentEvidence.verificationId
+          ),
+          eq(identityBundles.validityStatus, "verified"),
+          eq(identityVerificationExpiry, documentEvidence.expiresAt),
+          gt(identityVerificationExpiry, now)
         )
       );
 
-  // Recheck the revision and bind the status in one write so a concurrent
-  // detach either denies issuance or revokes the already-linked entry.
+  // Recheck both evidence snapshots in the write so a concurrent transition
+  // either denies issuance or revokes the already-bound entry.
   const result = await db
     .update(credential)
     .set({
-      humanityEvidenceId: evidence?.id ?? null,
-      humanityIndependent: evidence === null ? true : null,
+      humanityEvidenceId: humanityEvidence?.id ?? null,
+      humanityIndependent: humanityEvidence === null ? true : null,
     })
     .where(
       and(
@@ -349,7 +385,8 @@ export async function recordCredentialHumanityDependency(args: {
         eq(credential.statusListId, statusListId),
         eq(credential.statusListIndex, statusListIndex),
         eq(credential.status, 0),
-        currentEvidence ? exists(currentEvidence) : undefined,
+        currentHumanity ? exists(currentHumanity) : undefined,
+        currentDocument ? exists(currentDocument) : undefined,
         notExists(revokedIdentity(userId, db))
       )
     )

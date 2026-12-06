@@ -24,8 +24,8 @@ import { z } from "zod";
 import { NATIONALITY_GROUP } from "@/lib/blockchain/attestation/policy";
 import { db } from "@/lib/db/connection";
 import {
+  bindCredentialEvidence,
   listActiveHumanityCredentials,
-  recordCredentialHumanityDependency,
 } from "@/lib/db/queries/humanity";
 import { deriveComplianceFromChecks } from "@/lib/identity/verification/compliance";
 import {
@@ -341,9 +341,13 @@ export async function resolveCredentialExpiry({
   ) {
     return new Date(0);
   }
-  const dependencyRecorded = await recordCredentialHumanityDependency({
+  const dependencyRecorded = await bindCredentialEvidence({
     userId,
-    evidence: context.humanityEvidence,
+    documentEvidence: {
+      verificationId: context.verificationId,
+      expiresAt: evidence.expiresAt,
+    },
+    humanityEvidence: context.humanityEvidence,
     statusListId,
     statusListIndex,
   });

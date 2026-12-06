@@ -498,34 +498,35 @@ describe("OIDC4VCI wallet subjects", () => {
     expect(await publishedStatus(issued.credentialClaims)).toBe(0);
   });
 
-  for (const transition of ["expiry", "supersession"] as const) {
-    it(`refuses issuance when ${transition} occurs between claims and status allocation`, async ({
-      skip,
-    }) => {
-      if (!supportsIssuanceContext) {
-        skip();
-        return;
-      }
-      const { expiresAt } = await seedChipEvidence();
-      const keyPair = await createTestDpopKeyPair();
-      const accessToken = await walletToken(await builtInWallet(), keyPair);
-      const loadReadModel = verificationReadModel.loadVerificationReadModel;
-
+  it.each([
+    "stale transition",
+    "supersession",
+    "deadline revision",
+    "expiry without a sweep",
+  ])(
+    "refuses issuance when %s occurs between claims and status allocation",
+    async (change) => {
       vi.useFakeTimers({ toFake: ["Date"] });
       try {
+        const { expiresAt } = await seedChipEvidence();
+        const keyPair = await createTestDpopKeyPair();
+        const accessToken = await walletToken(await builtInWallet(), keyPair);
+        const loadReadModel = verificationReadModel.loadVerificationReadModel;
         vi.spyOn(
           verificationReadModel,
           "loadVerificationReadModel"
-        ).mockImplementationOnce(async (id) => {
-          const model = await loadReadModel(id);
+        ).mockImplementationOnce(async (id, activeHumanity) => {
+          const model = await loadReadModel(id, activeHumanity);
           expect(model.compliance.identity.verified).toBe(true);
-          if (transition === "expiry") {
-            vi.setSystemTime(new Date(expiresAt));
-            expect(await markDueIdentitiesStale()).toMatchObject({
+          if (change === "stale transition") {
+            expect(
+              await markDueIdentitiesStale({ now: expiresAt })
+            ).toMatchObject({
               staleTransitionsCreated: 1,
             });
-          } else {
+          } else if (change === "supersession") {
             const replacement = await seedChipEvidence();
+            expect(replacement.expiresAt).toBe(expiresAt);
             expect(
               await recordValidityTransition({
                 eventKind: "superseded",
@@ -534,6 +535,15 @@ describe("OIDC4VCI wallet subjects", () => {
                 verificationId: replacement.verificationId,
               })
             ).toMatchObject({ event: { eventKind: "superseded" } });
+          } else if (change === "deadline revision") {
+            await upsertIdentityBundle({
+              userId,
+              verificationExpiresAt: new Date(
+                Date.parse(expiresAt) + 1000
+              ).toISOString(),
+            });
+          } else {
+            vi.setSystemTime(new Date(expiresAt));
           }
           return model;
         });
@@ -549,8 +559,8 @@ describe("OIDC4VCI wallet subjects", () => {
       } finally {
         vi.useRealTimers();
       }
-    });
-  }
+    }
+  );
 
   it("denies issuance when the humanity evidence is revised before the expiry hook", async ({
     skip,
