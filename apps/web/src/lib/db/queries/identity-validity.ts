@@ -38,23 +38,41 @@ type IdentityValiditySnapshot = Pick<
   | "verificationExpiresAt"
 > & { validityStatus: ValidityStatus };
 
+const storedVerificationDate = sql`coalesce(${identityBundles.verificationExpiresAt}, ${identityVerifications.verifiedAt}, ${identityBundles.lastVerifiedAt})`;
+const legacyDeadline = isNull(identityBundles.verificationExpiresAt);
+const legacyDatePattern = "dddd-dd-ddTdd:dd:ddZ".replaceAll("d", "[0-9]");
+const canonicalDatePattern = "dddd-dd-ddTdd:dd:dd.dddZ".replaceAll(
+  "d",
+  "[0-9]"
+);
+const canonicalDateFormat = "%Y-%m-%dT%H:%M:%fZ";
+const canonicalVerificationDate = sql`case
+  when ${legacyDeadline}
+    and length(cast(${storedVerificationDate} as blob)) = ${LEGACY_SECOND_TIMESTAMP_LENGTH}
+    and ${storedVerificationDate} glob ${legacyDatePattern}
+  then substr(${storedVerificationDate}, 1, ${LEGACY_SECOND_TIMESTAMP_LENGTH - 1}) || '.000Z'
+  else ${storedVerificationDate}
+end`;
+
+// libSQL can truncate TEXT at a NUL on read. Check byte length in SQLite.
+// The date modifier makes SQLite normalize calendar overflow before comparison.
+export const identityVerificationExpiry = sql<string | null>`case
+  when length(cast(${canonicalVerificationDate} as blob)) = 24
+    and ${canonicalVerificationDate} glob ${canonicalDatePattern}
+    and ${canonicalVerificationDate} = strftime(${canonicalDateFormat}, ${canonicalVerificationDate}, '+0 days')
+  then strftime(${canonicalDateFormat}, ${canonicalVerificationDate},
+    case when ${legacyDeadline} then ${`+${VERIFICATION_FRESHNESS_DAYS} days`} else '+0 days' end)
+end`;
+
 export async function getIdentityValiditySnapshot(
   userId: string,
   executor: DbExecutor = db
-): Promise<
-  | (IdentityValiditySnapshot & {
-      verifiedAt: string | null;
-      lastVerifiedAt: string | null;
-    })
-  | null
-> {
+): Promise<IdentityValiditySnapshot | null> {
   const row = await executor
     .select({
       effectiveVerificationId: identityBundles.effectiveVerificationId,
       freshnessCheckedAt: identityBundles.freshnessCheckedAt,
-      verifiedAt: identityVerifications.verifiedAt,
-      lastVerifiedAt: identityBundles.lastVerifiedAt,
-      verificationExpiresAt: identityBundles.verificationExpiresAt,
+      verificationExpiresAt: identityVerificationExpiry,
       userId: identityBundles.userId,
       validityStatus: identityBundles.validityStatus,
       revokedAt: identityBundles.revokedAt,
@@ -188,14 +206,7 @@ export async function listExpiredIdentityBundles(
   args: { limit?: number; now?: string } = {}
 ): Promise<Array<{ userId: string }>> {
   const now = args.now ?? new Date().toISOString();
-  const storedDate = sql`coalesce(${identityBundles.verificationExpiresAt}, ${identityVerifications.verifiedAt}, ${identityBundles.lastVerifiedAt})`;
-  const legacy = sql`${identityBundles.verificationExpiresAt} is null`;
-  const canonicalDate = sql`case when ${legacy} and length(${storedDate}) = ${LEGACY_SECOND_TIMESTAMP_LENGTH} and substr(${storedDate}, -1) = 'Z'
-    then substr(${storedDate}, 1, ${LEGACY_SECOND_TIMESTAMP_LENGTH - 1}) || '.000Z' else ${storedDate} end`;
-  // Applying a modifier makes SQLite normalize calendar overflow before comparison.
-  const deadline = sql`case when ${canonicalDate} = strftime('%Y-%m-%dT%H:%M:%fZ', ${canonicalDate}, '+0 days') then
-    julianday(${canonicalDate}, case when ${legacy} then ${`+${VERIFICATION_FRESHNESS_DAYS} days`} else '+0 days' end)
-  end`;
+  const deadline = identityVerificationExpiry;
 
   return await db
     .select({ userId: identityBundles.userId })
@@ -207,7 +218,13 @@ export async function listExpiredIdentityBundles(
     .where(
       and(
         eq(identityBundles.validityStatus, "verified"),
-        or(isNull(deadline), lte(deadline, sql`julianday(${now})`))
+        or(
+          isNull(deadline),
+          lte(
+            deadline,
+            sql`strftime(${canonicalDateFormat}, ${now}, '+0 days')`
+          )
+        )
       )
     )
     .orderBy(asc(deadline), asc(identityBundles.userId))

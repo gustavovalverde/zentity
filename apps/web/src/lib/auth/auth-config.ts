@@ -1,5 +1,6 @@
 import type { CibaNotification } from "@better-auth/ciba";
 import type { AuthContext, GenericEndpointContext } from "@better-auth/core";
+import type { Oidc4vciOptions } from "@better-auth/oidc4vci";
 import type { LoginMethod } from "@zentity/sdk/protocol";
 
 import { CIBA_GRANT_TYPE, ciba } from "@better-auth/ciba";
@@ -25,7 +26,8 @@ import {
   type OAuthClaimExtensionInput,
   oauthProvider,
 } from "@better-auth/oauth-provider";
-import { type Oidc4vciOptions, oidc4vci } from "@better-auth/oidc4vci";
+// biome-ignore lint/performance/noNamespaceImport: The vendored release lacks the issuance context export.
+import * as oidc4vciPlugin from "@better-auth/oidc4vci";
 import { oidc4vp } from "@better-auth/oidc4vp";
 import { passkey } from "@better-auth/passkey";
 import { setGlobalConfig as setOpenid4vcConfig } from "@openid4vc/utils";
@@ -100,6 +102,8 @@ import {
   consentScopesMatchApproved,
   filterClaimsByRequest,
   PROOF_DISCLOSURE_KEYS,
+  resolveCredentialClaimEvidence,
+  resolveCredentialExpiry,
 } from "@/lib/auth/oidc/disclosure/claims";
 import {
   AUTHORIZATION_CODE_TTL_MS,
@@ -530,6 +534,27 @@ const oidc4vciCredentialConfigurations: Oidc4vciOptions["credentialConfiguration
         ]
       : []),
   ];
+
+// The symbol attests that the installed plugin strips the context before
+// signing and revalidates it after allocating a status entry.
+const credentialIssuanceContext: unknown = Reflect.get(
+  oidc4vciPlugin,
+  "credentialIssuanceContext"
+);
+const oidc4vciEvidenceOptions =
+  typeof credentialIssuanceContext === "symbol"
+    ? {
+        resolveClaims: async ({ user }: { user: { id: string } }) => {
+          const { claims, issuanceContext } =
+            await resolveCredentialClaimEvidence(user.id);
+          return { ...claims, [credentialIssuanceContext]: issuanceContext };
+        },
+        resolveCredentialExpiry,
+      }
+    : {
+        resolveClaims: ({ user }: { user: { id: string } }) =>
+          buildCredentialClaims(user.id),
+      };
 
 const oidc4vciDeferredIssuance = isOidcE2e
   ? {
@@ -2727,7 +2752,7 @@ export const auth = betterAuth({
     cimd(cimdOptions),
     exactDisclosureClaimsPlugin(),
     verifiedClaimsPlugin(),
-    oidc4vci({
+    oidc4vciPlugin.oidc4vci({
       defaultWalletClientId: BUILT_IN_WALLET_CLIENT_ID,
       credentialIssuer: authIssuer,
       issuerBaseURL: authIssuer,
@@ -2748,8 +2773,8 @@ export const auth = betterAuth({
       ...(x5cChain
         ? { resolveCredentialHeaders: createX5cHeaders(x5cChain) }
         : {}),
-      resolveClaims: async ({ user }: { user: { id: string } }) =>
-        buildCredentialClaims(user.id),
+      statusList: { ttlSeconds: 300 },
+      ...oidc4vciEvidenceOptions,
       ...(oidc4vciDeferredIssuance
         ? { deferredIssuance: oidc4vciDeferredIssuance }
         : {}),

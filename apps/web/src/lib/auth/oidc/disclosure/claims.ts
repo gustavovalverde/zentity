@@ -14,11 +14,15 @@
  */
 
 import type { ComplianceResult } from "@/lib/identity/verification/compliance";
+import type { VerificationReadModel } from "@/lib/identity/verification/read-model";
 
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 
 import { NATIONALITY_GROUP } from "@/lib/blockchain/attestation/policy";
-import { getVerificationReadModel } from "@/lib/identity/verification/read-model";
+import {
+  getVerificationReadModel,
+  loadVerificationReadModel,
+} from "@/lib/identity/verification/read-model";
 import { encodeAad } from "@/lib/privacy/primitives/symmetric";
 
 // ---------------------------------------------------------------------------
@@ -106,9 +110,13 @@ function mapComplianceToClaims(
 export async function buildProofClaims(
   userId: string
 ): Promise<Record<string, unknown>> {
-  const model = await getVerificationReadModel(userId);
+  return proofClaimsFromModel(await getVerificationReadModel(userId));
+}
 
-  const claims: VerificationClaims = mapComplianceToClaims(model.compliance);
+function proofClaimsFromModel(
+  model: VerificationReadModel
+): VerificationClaims {
+  const claims = mapComplianceToClaims(model.compliance);
   if (model.bundle.policyVersion) {
     claims.policy_version = model.bundle.policyVersion;
   }
@@ -147,7 +155,13 @@ function startOfUtcDay(timestamp: string): string | undefined {
 export async function buildCredentialClaims(
   userId: string
 ): Promise<Record<string, unknown>> {
-  const claims = await buildProofClaims(userId);
+  return credentialClaimsFromModel(await getVerificationReadModel(userId));
+}
+
+function credentialClaimsFromModel(
+  model: VerificationReadModel
+): VerificationClaims {
+  const claims = proofClaimsFromModel(model);
   for (const name of CREDENTIAL_TIMESTAMP_CLAIMS) {
     const value = claims[name];
     if (typeof value !== "string") {
@@ -161,6 +175,66 @@ export async function buildCredentialClaims(
     }
   }
   return claims;
+}
+
+function currentCredentialEvidence(model: VerificationReadModel) {
+  const { verificationId, bundle } = model;
+  if (
+    !(verificationId && bundle.verificationExpiresAt) ||
+    bundle.validityStatus !== "verified" ||
+    !model.compliance.identity.verified
+  ) {
+    return null;
+  }
+
+  const evidenceRevision = createHash("sha256")
+    .update(
+      JSON.stringify([
+        bundle.verificationExpiresAt,
+        proofClaimsFromModel(model),
+        model.checks.map((check) => JSON.stringify(check)).sort(),
+        model.proofs.map((proof) => JSON.stringify(proof)).sort(),
+      ])
+    )
+    .digest("hex");
+  return {
+    expiresAt: bundle.verificationExpiresAt,
+    context: { verificationId, evidenceRevision },
+  };
+}
+
+export async function resolveCredentialClaimEvidence(userId: string) {
+  const model = await loadVerificationReadModel(userId);
+  return {
+    claims: credentialClaimsFromModel(model),
+    issuanceContext: currentCredentialEvidence(model)?.context ?? null,
+  };
+}
+
+export async function resolveCredentialExpiry({
+  userId,
+  issuanceContext,
+}: {
+  userId: string;
+  issuanceContext: unknown;
+}): Promise<Date> {
+  if (
+    typeof issuanceContext !== "object" ||
+    issuanceContext === null ||
+    !("verificationId" in issuanceContext) ||
+    !("evidenceRevision" in issuanceContext)
+  ) {
+    return new Date(0);
+  }
+
+  const evidence = currentCredentialEvidence(
+    await loadVerificationReadModel(userId)
+  );
+  return evidence &&
+    evidence.context.verificationId === issuanceContext.verificationId &&
+    evidence.context.evidenceRevision === issuanceContext.evidenceRevision
+    ? new Date(evidence.expiresAt)
+    : new Date(0);
 }
 
 export async function buildOidcVerifiedClaims(userId: string): Promise<{

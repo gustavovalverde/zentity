@@ -357,6 +357,13 @@ describe("verification read model", () => {
     ["duplicate time separator", null, "2027-01-01TT00:00:00Z", "stale"],
     ["nonexistent leap day", null, "2027-02-29T00:00:00.000Z", "stale"],
     ["nonexistent legacy leap day", "2027-02-29", null, "stale"],
+    [
+      "NUL-suffixed deadline",
+      "2026-12-01T00:00:00.000Z",
+      "2028-02-29T00:00:00.000Z\0suffix",
+      "stale",
+    ],
+    ["NUL-suffixed legacy date", "2026-12-01T00:00:00Z\0suffix", null, "stale"],
     ["valid canonical leap day", null, "2028-02-29T00:00:00.000Z", "verified"],
   ] as const)(
     "reports and processes %s chip evidence",

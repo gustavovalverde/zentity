@@ -2,6 +2,8 @@ import type { Session } from "@/lib/auth/auth-config";
 
 import { inflateSync } from "node:zlib";
 
+// biome-ignore lint/performance/noNamespaceImport: The vendored release lacks the issuance context export.
+import * as oidc4vciPlugin from "@better-auth/oidc4vci";
 import { makeSignature } from "better-auth/crypto";
 import { eq } from "drizzle-orm";
 import {
@@ -16,6 +18,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { env } from "@/env";
 import { auth } from "@/lib/auth/auth-config";
 import {
+  resolveCredentialClaimEvidence,
+  resolveCredentialExpiry,
+} from "@/lib/auth/oidc/disclosure/claims";
+import {
   BUILT_IN_WALLET_CLIENT_ID,
   ensureWalletClientExists,
 } from "@/lib/auth/oidc/wallet-dcr";
@@ -29,8 +35,12 @@ import { insertSignedClaim } from "@/lib/db/queries/privacy";
 import { identityValidityEvents } from "@/lib/db/schema/identity";
 import { oauthClients } from "@/lib/db/schema/oauth-provider";
 import { oidc4vciIssuedCredentials } from "@/lib/db/schema/oidc-credentials";
+import { verificationChecks } from "@/lib/db/schema/privacy";
 import { markDueIdentitiesStale } from "@/lib/identity/validity/freshness";
+import { recordValidityTransition } from "@/lib/identity/validity/transition";
 import { materializeVerificationChecks } from "@/lib/identity/verification/materialize";
+// biome-ignore lint/performance/noNamespaceImport: Spy on the claims read before the issuer allocates status.
+import * as verificationReadModel from "@/lib/identity/verification/read-model";
 import { recordProofVerification } from "@/lib/privacy/zk/verification-evidence";
 import { verifyZkPassportProofs } from "@/lib/privacy/zk/zkpassport-verifier";
 import { passportChipRouter } from "@/lib/trpc/routers/passport-chip";
@@ -59,6 +69,8 @@ const CREDENTIAL_URL = `${AUTH_URL}/oidc4vci/credential`;
 const PRE_AUTHORIZED_GRANT_TYPE =
   "urn:ietf:params:oauth:grant-type:pre-authorized_code";
 const CREDENTIAL_CONFIGURATION_ID = "identity_verification";
+const supportsIssuanceContext =
+  typeof Reflect.get(oidc4vciPlugin, "credentialIssuanceContext") === "symbol";
 
 describe("OIDC4VCI wallet subjects", () => {
   let userId: string;
@@ -206,7 +218,7 @@ describe("OIDC4VCI wallet subjects", () => {
     return await ensureWalletClientExists();
   }
 
-  async function issueBeforeChipExpiry() {
+  async function seedChipEvidence() {
     const verifiedAt = new Date().toISOString();
     const expiresAt = new Date(Date.now() + 30_000).toISOString();
     const verificationId = crypto.randomUUID();
@@ -236,6 +248,11 @@ describe("OIDC4VCI wallet subjects", () => {
       verificationExpiresAt: expiresAt,
     });
     await materializeVerificationChecks(userId, verificationId);
+    return { expiresAt, verificationId };
+  }
+
+  async function issueBeforeChipExpiry() {
+    const { expiresAt, verificationId } = await seedChipEvidence();
     const wallet = await builtInWallet();
     const issued = await issueToWallet(wallet);
     return { expiresAt, issued, verificationId, wallet };
@@ -261,6 +278,92 @@ describe("OIDC4VCI wallet subjects", () => {
     const bytes = inflateSync(Buffer.from(lst, "base64url"));
     const byte = bytes.readUInt8(Math.floor(idx / 8));
     return Math.floor(byte / 2 ** (idx % 8)) % 2;
+  }
+
+  it("rechecks the evidence revision even when the verification ID is unchanged", async () => {
+    const { expiresAt, verificationId } = await seedChipEvidence();
+    const { claims, issuanceContext } =
+      await resolveCredentialClaimEvidence(userId);
+    expect(claims).toMatchObject({ chip_verified: true, verified: true });
+    expect(issuanceContext).toMatchObject({ verificationId });
+    const check = () => resolveCredentialExpiry({ userId, issuanceContext });
+    await expect(check()).resolves.toEqual(new Date(expiresAt));
+
+    await db
+      .update(verificationChecks)
+      .set({ evidenceRef: "replacement-evidence" })
+      .where(eq(verificationChecks.verificationId, verificationId))
+      .run();
+
+    await expect(check()).resolves.toEqual(new Date(0));
+  });
+
+  it("caps the signed expiry at the evidence deadline before any sweep", async ({
+    skip,
+  }) => {
+    if (!supportsIssuanceContext) {
+      skip();
+      return;
+    }
+    const { expiresAt, issued } = await issueBeforeChipExpiry();
+    expect(issued.credentialClaims.exp).toBe(
+      Math.floor(Date.parse(expiresAt) / 1000)
+    );
+    expect(await publishedStatus(issued.credentialClaims)).toBe(0);
+  });
+
+  for (const transition of ["expiry", "supersession"] as const) {
+    it(`refuses issuance when ${transition} occurs between claims and status allocation`, async ({
+      skip,
+    }) => {
+      if (!supportsIssuanceContext) {
+        skip();
+        return;
+      }
+      const { expiresAt } = await seedChipEvidence();
+      const keyPair = await createTestDpopKeyPair();
+      const accessToken = await walletToken(await builtInWallet(), keyPair);
+      const loadReadModel = verificationReadModel.loadVerificationReadModel;
+
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        vi.spyOn(
+          verificationReadModel,
+          "loadVerificationReadModel"
+        ).mockImplementationOnce(async (id) => {
+          const model = await loadReadModel(id);
+          expect(model.compliance.identity.verified).toBe(true);
+          if (transition === "expiry") {
+            vi.setSystemTime(new Date(expiresAt));
+            expect(await markDueIdentitiesStale()).toMatchObject({
+              staleTransitionsCreated: 1,
+            });
+          } else {
+            const replacement = await seedChipEvidence();
+            expect(
+              await recordValidityTransition({
+                eventKind: "superseded",
+                source: "system",
+                userId,
+                verificationId: replacement.verificationId,
+              })
+            ).toMatchObject({ event: { eventKind: "superseded" } });
+          }
+          return model;
+        });
+
+        const response = await requestCredential(accessToken, keyPair);
+        expect(response.status).toBe(400);
+        expect(await response.json()).toMatchObject({
+          error: "credential_request_denied",
+        });
+        expect(await db.select().from(oidc4vciIssuedCredentials).all()).toEqual(
+          []
+        );
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   }
 
   it("publishes the issued credential as revoked after the freshness sweep", async () => {
@@ -346,6 +449,7 @@ describe("OIDC4VCI wallet subjects", () => {
       .get();
     expect(client?.subjectType).toBe("pairwise");
 
+    await seedChipEvidence();
     const issued = await issueToWallet(clientId);
 
     expect(issued.tokenClaims.sub).toEqual(expect.any(String));

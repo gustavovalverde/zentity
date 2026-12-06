@@ -51,6 +51,7 @@ import {
   signedClaims,
   zkChallenges,
 } from "../schema/privacy";
+import { identityVerificationExpiry } from "./identity-validity";
 
 export function isChipVerified(v: IdentityVerification | null): boolean {
   return v?.method === "nfc_chip" && v.status === "verified";
@@ -60,6 +61,7 @@ interface AccountIdentity {
   bundle: IdentityBundle | null;
   effectiveVerification: IdentityVerification | null;
   groupedCredentials: IdentityVerification[];
+  verificationExpiresAt: string | null;
 }
 
 export async function createIdentityVerificationSession(
@@ -478,22 +480,26 @@ function getEffectiveVerificationFromBundle(
   );
 }
 
-export const getAccountIdentity = cache(async function getAccountIdentity(
+export async function loadAccountIdentity(
   userId: string,
   executor: DbExecutor = db
 ): Promise<AccountIdentity> {
-  const [bundle, groupedCredentials] = await Promise.all([
-    loadIdentityBundleByUserId(userId, executor),
+  const [snapshot, groupedCredentials] = await Promise.all([
+    executor
+      .select({
+        bundle: identityBundles,
+        verificationExpiresAt: identityVerificationExpiry,
+      })
+      .from(identityBundles)
+      .leftJoin(
+        identityVerifications,
+        eq(identityVerifications.id, identityBundles.effectiveVerificationId)
+      )
+      .where(eq(identityBundles.userId, userId))
+      .get(),
     getVerificationsByUserId(userId, executor),
   ]);
-
-  if (!bundle && groupedCredentials.length === 0) {
-    return {
-      bundle: null,
-      effectiveVerification: null,
-      groupedCredentials: [],
-    };
-  }
+  const bundle = snapshot?.bundle ?? null;
 
   return {
     bundle,
@@ -502,8 +508,11 @@ export const getAccountIdentity = cache(async function getAccountIdentity(
       groupedCredentials
     ),
     groupedCredentials,
+    verificationExpiresAt: snapshot?.verificationExpiresAt ?? null,
   };
-});
+}
+
+export const getAccountIdentity = cache(loadAccountIdentity);
 
 export async function getIdentityDraftById(
   draftId: string

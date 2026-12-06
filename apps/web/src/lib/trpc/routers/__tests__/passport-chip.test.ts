@@ -509,12 +509,13 @@ describe("passportChip.submitResult", () => {
 
   it("rejects when passport chip already verified", async () => {
     mockGetAccountIdentity.mockResolvedValue({
-      bundle: bundleWithFhe,
+      bundle: { ...bundleWithFhe, validityStatus: "verified" },
       effectiveVerification: {
         method: "nfc_chip",
         status: "verified",
       },
       groupedCredentials: [],
+      verificationExpiresAt: chipEvidence.expiresAt,
     });
 
     const caller = await createCaller(authedSession);
@@ -531,7 +532,6 @@ describe("passportChip.submitResult", () => {
         bundle: {
           ...bundleWithFhe,
           validityStatus,
-          verificationExpiresAt: chipEvidence.verifiedAt,
         },
         effectiveVerification: {
           id: "expired-verification",
@@ -540,6 +540,7 @@ describe("passportChip.submitResult", () => {
           chipNullifier: verifiedNullifier,
         },
         groupedCredentials: [],
+        verificationExpiresAt: chipEvidence.verifiedAt,
       });
       const caller = await createCaller(authedSession);
       const result = await caller.submitResult(validInput());
@@ -865,7 +866,7 @@ describe("passportChip.submitResult", () => {
 
   it("allows re-submission when chip-verified but profile secret missing", async () => {
     mockGetAccountIdentity.mockResolvedValue({
-      bundle: bundleWithFhe,
+      bundle: { ...bundleWithFhe, validityStatus: "verified" },
       effectiveVerification: {
         id: "existing-verification-id",
         method: "nfc_chip",
@@ -873,6 +874,7 @@ describe("passportChip.submitResult", () => {
         chipNullifier: verifiedNullifier,
       },
       groupedCredentials: [],
+      verificationExpiresAt: chipEvidence.expiresAt,
     });
     mockHasProfileSecret.mockResolvedValue(false);
 

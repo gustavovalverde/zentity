@@ -14,19 +14,16 @@ import { db } from "@/lib/db/connection";
 import { getBlockchainAttestationsByUserId } from "@/lib/db/queries/attestation";
 import { getActiveHumanityCredentials } from "@/lib/db/queries/humanity";
 import {
-  getAccountIdentity,
   hasProfileSecret,
   isChipVerified,
+  loadAccountIdentity,
 } from "@/lib/db/queries/identity";
 import {
   getEncryptedAttributeTypesByUserId,
   getLatestSignedClaimByUserTypeAndVerification,
 } from "@/lib/db/queries/privacy";
 import { proofArtifacts, verificationChecks } from "@/lib/db/schema/privacy";
-import {
-  currentVerificationStatus,
-  resolveVerificationExpiry,
-} from "@/lib/identity/validity/freshness-deadline";
+import { currentVerificationStatus } from "@/lib/identity/validity/freshness-deadline";
 
 import {
   type ComplianceResult,
@@ -201,15 +198,14 @@ async function checkNeedsReprocessing(
 
 // ─── Empty model ────────────────────────────────────────────────────
 
-type BundleData = Awaited<ReturnType<typeof getAccountIdentity>>["bundle"];
+type BundleData = Awaited<ReturnType<typeof loadAccountIdentity>>["bundle"];
 
 function buildBundle(
   bundle: BundleData,
-  verifiedAt?: string | null
+  verificationExpiresAt: string | null
 ): VerificationReadModel["bundle"] {
   const snapshot = {
-    ...bundle,
-    verifiedAt,
+    verificationExpiresAt,
     validityStatus: bundle?.validityStatus ?? null,
   };
   return {
@@ -217,7 +213,7 @@ function buildBundle(
     fheKeyId: bundle?.fheKeyId ?? null,
     policyVersion: bundle?.policyVersion ?? null,
     attestationExpiresAt: bundle?.attestationExpiresAt ?? null,
-    verificationExpiresAt: resolveVerificationExpiry(snapshot),
+    verificationExpiresAt,
     updatedAt: bundle?.updatedAt ?? null,
     validityStatus: currentVerificationStatus(snapshot),
   };
@@ -235,6 +231,7 @@ function buildEmptyModel(args: {
   humanityCredentials: HumanityCredentialSummary[];
   humanityUsable: boolean;
   profileExists: boolean;
+  verificationExpiresAt: string | null;
 }): VerificationReadModel {
   const compliance = deriveComplianceFromChecks(
     [],
@@ -251,7 +248,7 @@ function buildEmptyModel(args: {
     compliance,
     checks: [],
     proofs: [],
-    bundle: buildBundle(args.bundle),
+    bundle: buildBundle(args.bundle, args.verificationExpiresAt),
     fhe: {
       complete: isFheComplete(args.fheTypes),
       attributeTypes: args.fheTypes,
@@ -265,7 +262,7 @@ function buildEmptyModel(args: {
 }
 
 function buildGroupedIdentity(
-  accountIdentity: Awaited<ReturnType<typeof getAccountIdentity>>
+  accountIdentity: Awaited<ReturnType<typeof loadAccountIdentity>>
 ): VerificationReadModel["groupedIdentity"] {
   const effectiveVerificationId =
     accountIdentity.effectiveVerification?.id ?? null;
@@ -286,93 +283,98 @@ function buildGroupedIdentity(
 
 // ─── Main read function ─────────────────────────────────────────────
 
-export const getVerificationReadModel = cache(
-  async function getVerificationReadModel(
-    userId: string
-  ): Promise<VerificationReadModel> {
-    // Batch 1: independent queries
-    const [accountIdentity, fheTypes, profileExists, attested, humanityRows] =
-      await Promise.all([
-        getAccountIdentity(userId),
-        getEncryptedAttributeTypesByUserId(userId),
-        hasProfileSecret(userId),
-        hasConfirmedAttestation(userId),
-        getActiveHumanityCredentials(userId),
-      ]);
+export async function loadVerificationReadModel(
+  userId: string
+): Promise<VerificationReadModel> {
+  // Batch 1: independent queries
+  const [accountIdentity, fheTypes, profileExists, attested, humanityRows] =
+    await Promise.all([
+      loadAccountIdentity(userId),
+      getEncryptedAttributeTypesByUserId(userId),
+      hasProfileSecret(userId),
+      hasConfirmedAttestation(userId),
+      getActiveHumanityCredentials(userId),
+    ]);
 
-    const verification = accountIdentity.effectiveVerification;
-    const bundle = accountIdentity.bundle;
-    const groupedIdentity = buildGroupedIdentity(accountIdentity);
-    const humanityCredentials: HumanityCredentialSummary[] = humanityRows.map(
-      (row) => ({
-        provider: row.provider,
-        providerSubjectKind: row.providerSubjectKind,
-        attachedAt: row.attachedAt,
-        expiresAt: row.expiresAt ?? null,
-      })
-    );
-    const humanityUsable = isHumanityUsable(humanityRows.length > 0, bundle);
+  const verification = accountIdentity.effectiveVerification;
+  const bundle = accountIdentity.bundle;
+  const groupedIdentity = buildGroupedIdentity(accountIdentity);
+  const humanityCredentials: HumanityCredentialSummary[] = humanityRows.map(
+    (row) => ({
+      provider: row.provider,
+      providerSubjectKind: row.providerSubjectKind,
+      attachedAt: row.attachedAt,
+      expiresAt: row.expiresAt ?? null,
+    })
+  );
+  const humanityUsable = isHumanityUsable(humanityRows.length > 0, bundle);
 
-    if (!verification) {
-      return buildEmptyModel({
-        bundle,
-        fheTypes,
-        profileExists,
-        attested,
-        groupedIdentity,
-        humanityCredentials,
-        humanityUsable,
-      });
-    }
-
-    const verificationId = verification.id;
-    const chipVerified = isChipVerified(verification);
-    const method: "ocr" | "nfc_chip" = chipVerified ? "nfc_chip" : "ocr";
-
-    // Batch 2: verification-dependent queries
-    const secondBatch = [
-      getChecksByVerificationId(verificationId),
-      getProofSummaries(userId, verificationId, method),
-    ] as const;
-    // OCR-only: check if document needs reprocessing
-    const reprocessPromise =
-      method === "ocr"
-        ? checkNeedsReprocessing(userId, verificationId)
-        : Promise.resolve(false);
-
-    const [storedChecks, proofs, needsDocumentReprocessing] = await Promise.all(
-      [...secondBatch, reprocessPromise]
-    );
-
-    const currentBundle = buildBundle(bundle, verification.verifiedAt);
-    const isCurrent = currentBundle.validityStatus === "verified";
-    const checks = isCurrent ? storedChecks : [];
-    const compliance = deriveComplianceFromChecks(
-      checks,
-      isCurrent ? method : null,
-      isCurrent ? verification.birthYearOffset : null,
-      humanityUsable
-    );
-
-    return {
-      method,
-      verificationId,
-      verifiedAt: verification.verifiedAt ?? null,
-      issuerCountry: verification.issuerCountry ?? null,
-      compliance,
-      checks,
-      proofs,
-      bundle: currentBundle,
-      fhe: { complete: isFheComplete(fheTypes), attributeTypes: fheTypes },
-      vault: { hasProfileSecret: profileExists },
-      onChainAttested: attested,
-      needsDocumentReprocessing:
-        compliance.policy.checks.documentVerified && needsDocumentReprocessing,
+  if (!verification) {
+    return buildEmptyModel({
+      bundle,
+      fheTypes,
+      profileExists,
+      attested,
       groupedIdentity,
       humanityCredentials,
-    };
+      humanityUsable,
+      verificationExpiresAt: accountIdentity.verificationExpiresAt,
+    });
   }
-);
+
+  const verificationId = verification.id;
+  const chipVerified = isChipVerified(verification);
+  const method: "ocr" | "nfc_chip" = chipVerified ? "nfc_chip" : "ocr";
+
+  // Batch 2: verification-dependent queries
+  const secondBatch = [
+    getChecksByVerificationId(verificationId),
+    getProofSummaries(userId, verificationId, method),
+  ] as const;
+  // OCR-only: check if document needs reprocessing
+  const reprocessPromise =
+    method === "ocr"
+      ? checkNeedsReprocessing(userId, verificationId)
+      : Promise.resolve(false);
+
+  const [storedChecks, proofs, needsDocumentReprocessing] = await Promise.all([
+    ...secondBatch,
+    reprocessPromise,
+  ]);
+
+  const currentBundle = buildBundle(
+    bundle,
+    accountIdentity.verificationExpiresAt
+  );
+  const isCurrent = currentBundle.validityStatus === "verified";
+  const checks = isCurrent ? storedChecks : [];
+  const compliance = deriveComplianceFromChecks(
+    checks,
+    isCurrent ? method : null,
+    isCurrent ? verification.birthYearOffset : null,
+    humanityUsable
+  );
+
+  return {
+    method,
+    verificationId,
+    verifiedAt: verification.verifiedAt ?? null,
+    issuerCountry: verification.issuerCountry ?? null,
+    compliance,
+    checks,
+    proofs,
+    bundle: currentBundle,
+    fhe: { complete: isFheComplete(fheTypes), attributeTypes: fheTypes },
+    vault: { hasProfileSecret: profileExists },
+    onChainAttested: attested,
+    needsDocumentReprocessing:
+      compliance.policy.checks.documentVerified && needsDocumentReprocessing,
+    groupedIdentity,
+    humanityCredentials,
+  };
+}
+
+export const getVerificationReadModel = cache(loadVerificationReadModel);
 
 export function currentIdentityStrength(
   model: VerificationReadModel

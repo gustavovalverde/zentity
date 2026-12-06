@@ -21,6 +21,7 @@ import {
   identityVerifications,
 } from "../schema/identity";
 import { verificationChecks } from "../schema/privacy";
+import { identityVerificationExpiry } from "./identity-validity";
 
 export async function upsertAttestationEvidence(
   args: {
@@ -131,9 +132,7 @@ export async function getCurrentMirrorComplianceLevel(
       checkType: verificationChecks.checkType,
       passed: verificationChecks.passed,
       validityStatus: identityBundles.validityStatus,
-      verificationExpiresAt: identityBundles.verificationExpiresAt,
-      verifiedAt: identityVerifications.verifiedAt,
-      lastVerifiedAt: identityBundles.lastVerifiedAt,
+      verificationExpiresAt: identityVerificationExpiry,
     })
     .from(identityBundles)
     .leftJoin(
