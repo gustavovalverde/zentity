@@ -170,6 +170,8 @@ const { payload } = await verifier.verify(accessToken, {
 });
 ```
 
+Use the `algorithms` option to restrict accepted signatures. For example, `algorithms: ["ML-DSA-65"]` requires a runtime with ML-DSA-65 Web Crypto support. A mixed JWKS can also verify classical tokens on a runtime that only supports their signing algorithms.
+
 This checks the token, not the request. A DPoP-bound access token (`cnf.jkt` set) must also arrive with a valid DPoP proof, so a relying party that accepts DPoP-bound tokens verifies the proof as RFC 9449 §4.3 requires:
 
 - The proof is an ES256 `dpop+jwt` signed with the key in its own `jwk` header.

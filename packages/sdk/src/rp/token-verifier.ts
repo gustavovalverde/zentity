@@ -1,6 +1,7 @@
 import {
   type CryptoKey,
   createRemoteJWKSet,
+  decodeProtectedHeader,
   type JWTPayload,
   type JWTVerifyOptions,
   type JWTVerifyResult,
@@ -35,6 +36,24 @@ export interface OpenIdTokenVerifierOptions {
   issuerUrl: string | URL;
 }
 
+function throwVerificationError(token: string, error: unknown): never {
+  if (
+    error instanceof Error &&
+    (error.name === "NotSupportedError" ||
+      (error.cause instanceof Error &&
+        error.cause.name === "NotSupportedError"))
+  ) {
+    const { alg } = decodeProtectedHeader(token);
+    if (alg === "ML-DSA-44" || alg === "ML-DSA-65" || alg === "ML-DSA-87") {
+      throw new Error(
+        `This runtime does not support Web Crypto verification with ${alg}`,
+        { cause: error }
+      );
+    }
+  }
+  throw error;
+}
+
 function toUrl(value: string | URL): URL {
   return value instanceof URL ? value : new URL(value);
 }
@@ -55,7 +74,7 @@ export function createJwksTokenVerifier(options: JwksTokenVerifierOptions) {
         options.issuer
           ? { ...verifyOptions, issuer: options.issuer }
           : verifyOptions
-      );
+      ).catch((error: unknown) => throwVerificationError(token, error));
     },
   } satisfies TokenVerifier;
 }
@@ -99,7 +118,7 @@ export function createOpenIdTokenVerifier(options: OpenIdTokenVerifierOptions) {
       return jwtVerify<T, CryptoKey>(token, context.jwks, {
         ...verifyOptions,
         issuer: context.issuer,
-      });
+      }).catch((error: unknown) => throwVerificationError(token, error));
     },
   } satisfies TokenVerifier;
 }
