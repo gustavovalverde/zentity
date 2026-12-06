@@ -590,7 +590,9 @@ describe("recovery factor changes on a passkey account", () => {
       await expect(caller.resetVault()).rejects.toMatchObject({
         code: "FORBIDDEN",
       });
-      await expect(caller.storeSecret(newRoot())).rejects.toMatchObject({
+      await expect(
+        caller.storeSecret({ ...newRoot(), replaceVaultRootId: rootId })
+      ).rejects.toMatchObject({
         code: "FORBIDDEN",
       });
       expect(await vaultRootId(userId)).toBe(rootId);
@@ -648,7 +650,7 @@ describe("recovery factor changes on a passkey account", () => {
 
       await caller.addWrapper({ secretId: rootId, ...RECOVERY_KEY_WRAPPER });
       await caller.removeCredential({ credentialId: "recovery_key" });
-      await caller.storeSecret(newRoot());
+      await caller.storeSecret({ ...newRoot(), replaceVaultRootId: rootId });
       await caller.resetVault();
 
       expect(await vaultRootId(userId)).toBeUndefined();
@@ -777,6 +779,7 @@ describe("recovery factor changes on a passkey account", () => {
     const rootId = await createVault(userId);
     const rewrite = {
       ...newRoot(),
+      replaceVaultRootId: rootId,
       secretId: rootId,
       blobRef: computeSecretBlobRef(rootId),
       blobHash: "c".repeat(64),
@@ -1116,8 +1119,14 @@ describe("recovery factor notices", () => {
 
     await caller.removeCredential({ credentialId: "recovery_key" });
     await caller.addWrapper({ secretId: rootId, ...RECOVERY_KEY_WRAPPER });
-    await caller.addWrapper({ secretId: rootId, ...RECOVERY_KEY_WRAPPER });
-    await caller.storeSecret(newRoot());
+    const replacement = {
+      secretId: rootId,
+      ...RECOVERY_KEY_WRAPPER,
+      verifierHash: "e".repeat(64),
+    };
+    const rotated = await caller.addWrapper(replacement);
+    await expect(caller.addWrapper(replacement)).resolves.toEqual(rotated);
+    await caller.storeSecret({ ...newRoot(), replaceVaultRootId: rootId });
     await caller.resetVault();
 
     expect(notices()).toEqual([

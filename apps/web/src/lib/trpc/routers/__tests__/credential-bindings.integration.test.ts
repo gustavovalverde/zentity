@@ -241,6 +241,31 @@ describe("credentialBindings.register with a recovery key", () => {
     expect(await bindingAccepts(userId, commitment)).toBe(true);
   });
 
+  it("preserves the winning vault and binding when another enrollment tries to create a root", async () => {
+    const secretId = await enrollWithRecoveryKey(userId, sessionId);
+    const commitment = await baseCommitment(vaultKey, userId);
+    await register(userId, sessionId, secretId, commitment);
+
+    const otherSession = await walletSession(userId);
+    await expect(
+      enrollWithRecoveryKey(userId, otherSession)
+    ).rejects.toMatchObject({
+      code: "CONFLICT",
+    });
+
+    await expect(
+      secretsRouter
+        .createCaller(context(userId, otherSession))
+        .getSecretBundle({
+          secretType: "fhe_keys",
+        })
+    ).resolves.toMatchObject({
+      secret: { id: secretId },
+      wrappers: [{ credentialId: RECOVERY_KEY }],
+    });
+    expect(await bindingAccepts(userId, commitment)).toBe(true);
+  });
+
   it("requires fresh sign-in before registering a recovery key binding", async () => {
     const secretId = await enrollWithRecoveryKey(userId, sessionId);
     const agedSession = await walletSession(userId, 6 * 60 * 1000);
@@ -250,7 +275,8 @@ describe("credentialBindings.register with a recovery key", () => {
       register(userId, agedSession, secretId, commitment)
     ).rejects.toMatchObject({
       code: "FORBIDDEN",
-      message: "Credential confirmation expired. Please try again.",
+      message:
+        "Sign in again, then return here and enter the same recovery words.",
     });
     expect(await getActiveCredentialBindingCommitments(userId)).toEqual([]);
   });

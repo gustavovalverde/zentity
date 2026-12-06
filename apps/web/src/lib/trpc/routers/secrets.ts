@@ -206,6 +206,7 @@ export const secretsRouter = router({
     .input(
       z.object({
         secretId: z.string().min(1),
+        replaceVaultRootId: z.string().min(1).optional(),
         secretType: secretTypeSchema,
         blobRef: z.string().min(1),
         blobHash: sha256HexSchema,
@@ -246,25 +247,22 @@ export const secretsRouter = router({
         await requireRecoveryFactorChange(ctx, "recovery_key");
       }
       const isRoot = input.secretType === VAULT_ROOT_SECRET_TYPE;
-      let mayReplaceRoot = false;
-      if (isRoot) {
-        const root = await getEncryptedSecretByUserAndType(
-          ctx.userId,
-          VAULT_ROOT_SECRET_TYPE
-        );
-        if (root?.id === input.secretId) {
-          // A new vault key takes a new id, and a new credential takes
-          // `addWrapper`; rewriting the root in place would do either unchecked.
+      const { replaceVaultRootId } = input;
+      if (replaceVaultRootId) {
+        if (!isRoot) {
           throw new TRPCError({
-            code: "CONFLICT",
-            message: "Encryption keys changed. Please try again.",
+            code: "BAD_REQUEST",
+            message: "Only a vault root can be explicitly replaced.",
           });
         }
-        if (root) {
-          await requireRecoveryFactorChange(ctx, "vault_root");
-          mayReplaceRoot = true;
+        if (replaceVaultRootId === input.secretId) {
+          throw new TRPCError({
+            code: "CONFLICT",
+            message: "A replacement vault needs a new secret ID.",
+          });
         }
-      } else {
+        await requireRecoveryFactorChange(ctx, "vault_root");
+      } else if (!isRoot) {
         await requireVaultRoot(ctx.userId);
       }
 
@@ -284,14 +282,10 @@ export const secretsRouter = router({
           .get();
 
         let replaced: string[] = [];
-        if (
-          isRoot &&
-          existing &&
-          !(mayReplaceRoot && existing.id !== input.secretId)
-        ) {
+        if (isRoot && existing?.id !== replaceVaultRootId) {
           throw new TRPCError({
             code: "CONFLICT",
-            message: "Encryption keys changed. Please try again.",
+            message: "Your vault changed. Continue with the current vault.",
           });
         }
         if (existing && existing.id !== input.secretId) {
@@ -365,7 +359,7 @@ export const secretsRouter = router({
           .filter((id) => id !== input.secretId)
           .map((id) => deleteSecretBlob(computeSecretBlobRef(id)))
       );
-      if (mayReplaceRoot) {
+      if (replaceVaultRootId) {
         await notifyRecoveryFactorChange({
           notice: "vault_root_replaced",
           userId: ctx.userId,
@@ -430,7 +424,8 @@ export const secretsRouter = router({
         ? await getAuthenticationStateBySessionId(ctx.session.session.id)
         : null;
 
-      const { wrapper, replacing } = await db.transaction(async (tx) => {
+      const verifierHash = input.verifierHash?.toLowerCase();
+      const { wrapper, notice } = await db.transaction(async (tx) => {
         const enrollment = await getVaultEnrollment(ctx.userId, tx);
         if (enrollment?.secretId !== input.secretId) {
           throw new TRPCError({
@@ -438,11 +433,9 @@ export const secretsRouter = router({
             message: "Encryption keys changed. Please try again.",
           });
         }
-        const replacing =
-          writesRecoveryKey &&
-          Boolean(
-            await tx
-              .select({ id: secretWrappers.id })
+        const previous = writesRecoveryKey
+          ? await tx
+              .select()
               .from(secretWrappers)
               .where(
                 and(
@@ -451,24 +444,28 @@ export const secretsRouter = router({
                 )
               )
               .get()
-          );
+          : undefined;
+        const sameRecoveryKey =
+          previous && previous.verifierHash === verifierHash;
         if (commitment && !enrollment.commitments.includes(commitment)) {
           requireFreshCredentialBindingConfirmation(
             authContext ? authContext.authenticatedAt * 1000 : null
           );
         }
-        const wrapper = await upsertSecretWrapper(
-          {
-            secretId: input.secretId,
-            userId: ctx.userId,
-            credentialId: input.credentialId,
-            wrappedDek: input.wrappedDek,
-            prfSalt: input.prfSalt,
-            kekSource: input.kekSource,
-            verifierHash: input.verifierHash?.toLowerCase(),
-          },
-          tx
-        );
+        const wrapper = sameRecoveryKey
+          ? previous
+          : await upsertSecretWrapper(
+              {
+                secretId: input.secretId,
+                userId: ctx.userId,
+                credentialId: input.credentialId,
+                wrappedDek: input.wrappedDek,
+                prfSalt: input.prfSalt,
+                kekSource: input.kekSource,
+                verifierHash,
+              },
+              tx
+            );
         if (commitment) {
           await upsertCredentialBindingCommitment(
             {
@@ -483,11 +480,17 @@ export const secretsRouter = router({
             tx
           );
         }
-        return { wrapper, replacing };
+        const change = previous
+          ? "recovery_key_replaced"
+          : "recovery_key_added";
+        return {
+          wrapper,
+          notice: writesRecoveryKey && !sameRecoveryKey ? change : null,
+        } as const;
       });
-      if (writesRecoveryKey) {
+      if (notice) {
         await notifyRecoveryFactorChange({
-          notice: replacing ? "recovery_key_replaced" : "recovery_key_added",
+          notice,
           userId: ctx.userId,
         });
       }

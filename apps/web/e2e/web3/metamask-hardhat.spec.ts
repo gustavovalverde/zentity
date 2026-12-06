@@ -257,6 +257,7 @@ test.describe("MetaMask wallet (Hardhat)", () => {
     // seeded session, so it comes back afterwards.
     const seededCookies = await context.cookies();
     await context.clearCookies();
+    let stalePage: Page | undefined;
     try {
       await page.bringToFront();
       await page.goto(appUrl("/sign-up"));
@@ -313,6 +314,19 @@ test.describe("MetaMask wallet (Hardhat)", () => {
       await page
         .getByRole("checkbox", { name: SAVED_RECOVERY_KEY_CHECKBOX })
         .click();
+      stalePage = await context.newPage();
+      await stalePage.goto(appUrl("/dashboard/verify"));
+      await stalePage
+        .getByRole("button", { name: CREATE_RECOVERY_KEY_BUTTON })
+        .click({ timeout: 60_000 });
+      await expect(
+        stalePage.getByTestId("recovery-key-words").getByRole("listitem")
+      ).toHaveCount(24);
+      await stalePage
+        .getByRole("checkbox", { name: SAVED_RECOVERY_KEY_CHECKBOX })
+        .click();
+      await page.bringToFront();
+
       const saveRecoveryKey = page.getByRole("button", {
         name: SAVE_RECOVERY_KEY_BUTTON,
       });
@@ -351,7 +365,24 @@ test.describe("MetaMask wallet (Hardhat)", () => {
         { kekSource: "recovery_key", hasVerifier: true },
       ]);
       expect(record.bindingKinds).toEqual(["recovery_key"]);
+
+      await stalePage.bringToFront();
+      await stalePage
+        .getByRole("button", { name: SAVE_RECOVERY_KEY_BUTTON })
+        .click();
+      await expect(
+        stalePage
+          .getByText("These recovery words aren't active.", { exact: false })
+          .first()
+      ).toBeVisible();
+      await expect(stalePage.getByTestId("recovery-key-words")).toHaveCount(0);
+      await expect(
+        stalePage.getByRole("button", { name: CREATE_RECOVERY_KEY_BUTTON })
+      ).toHaveCount(0);
+      await expect(stalePage.getByText(KEYS_SECURED_TEXT)).toHaveCount(0);
+      expect(await readVaultRecord(address ?? "")).toEqual(record);
     } finally {
+      await stalePage?.close();
       await context.clearCookies();
       await context.addCookies(seededCookies);
     }

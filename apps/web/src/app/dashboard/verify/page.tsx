@@ -108,6 +108,7 @@ export default async function VerifyPage() {
         hasPasskeys={posture.capabilities.hasPasskeys}
         hasPassword={hasPassword}
         initialStep={result.step}
+        key={result.step}
         pendingRecoveryKey={pendingRecoveryKey}
         zkPassportEnabled={zkPassportEnabled}
       />

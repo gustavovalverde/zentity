@@ -287,6 +287,8 @@ async function unwrapForCredential(
   });
 }
 
+export class VaultCredentialMismatchError extends Error {}
+
 const MISMATCH_MESSAGES: Record<VaultCredentialMaterial["type"], string> = {
   passkey: "This passkey can't open your encrypted data.",
   opaque: "This password can't open your encrypted data.",
@@ -367,7 +369,7 @@ export async function unlockVaultKey(
   const credentialId = vaultCredentialId(material);
   const wrapper = bundle.wrappers.find((w) => w.credentialId === credentialId);
   if (!wrapper) {
-    throw new Error(MISMATCH_MESSAGES[material.type]);
+    throw new VaultCredentialMismatchError(MISMATCH_MESSAGES[material.type]);
   }
 
   let key: Uint8Array;
@@ -378,7 +380,7 @@ export async function unlockVaultKey(
       wrappedDek: wrapper.wrappedDek,
     });
   } catch {
-    throw new Error(MISMATCH_MESSAGES[material.type]);
+    throw new VaultCredentialMismatchError(MISMATCH_MESSAGES[material.type]);
   }
 
   return {
@@ -508,6 +510,7 @@ export async function storeSecretWithCredential(params: {
   credential: EnrollmentCredential;
   envelopeFormat: EnvelopeFormat;
   metadata?: Record<string, unknown> | null | undefined;
+  replaceVaultRootId?: string | undefined;
 }): Promise<{ secretId: string; envelopeFormat: EnvelopeFormat }> {
   const material = materialFromEnrollment(params.credential);
   const userId = params.credential.context.userId;
@@ -569,6 +572,7 @@ export async function storeSecretWithCredential(params: {
   await withPasskeyConfirmation(() =>
     trpc.secrets.storeSecret.mutate({
       secretId,
+      replaceVaultRootId: params.replaceVaultRootId,
       secretType: params.secretType,
       blobRef: blobMetadata.blobRef,
       blobHash: blobMetadata.blobHash,

@@ -47,9 +47,13 @@ import { startBackgroundKeygen } from "@/lib/privacy/fhe/background-keygen";
 import {
   completeSavedFheEnrollment,
   enrollFheKeys,
+  VaultEnrollmentConflictError,
 } from "@/lib/privacy/fhe/enrollment";
 import { prewarmTfheWorker } from "@/lib/privacy/fhe/keygen-client";
-import { vaultPasskeySalts } from "@/lib/privacy/secrets/vault";
+import {
+  VaultCredentialMismatchError,
+  vaultPasskeySalts,
+} from "@/lib/privacy/secrets/vault";
 
 type EnrollmentMethod =
   | "passkey"
@@ -229,11 +233,6 @@ export function FheEnrollmentDialog({
       if (!signInResult.ok) {
         throw new Error(signInResult.message);
       }
-      if (!signInResult.prfOutput) {
-        throw new Error(
-          "Your passkey didn't return the expected data. Please try again or use a different sign-in method."
-        );
-      }
       if (!signInResult.credentialId) {
         throw new Error("Missing passkey credential ID.");
       }
@@ -243,6 +242,11 @@ export function FheEnrollmentDialog({
       if (!prfSalt) {
         throw new Error(
           "Use a passkey that already opens your encrypted data."
+        );
+      }
+      if (!signInResult.prfOutput) {
+        throw new Error(
+          "Your passkey didn't return the expected data. Please try again or use a different sign-in method."
         );
       }
       const prfOutput = signInResult.prfOutput;
@@ -364,16 +368,19 @@ export function FheEnrollmentDialog({
 
   const enrollRecoveryKey = useCallback(
     async (userId: string, recoveryKey: Uint8Array) => {
-      setCachedBindingMaterial({
-        mode: "recovery_key",
-        recoveryKey: recoveryKey.slice(),
-      });
-
       const credential: EnrollmentCredential = {
         type: "recovery_key",
         context: { userId, recoveryKey },
       };
-      return await enrollFheKeys({ credential, onStage: advanceStage });
+      const vaultKey = await enrollFheKeys({
+        credential,
+        onStage: advanceStage,
+      });
+      setCachedBindingMaterial({
+        mode: "recovery_key",
+        recoveryKey: recoveryKey.slice(),
+      });
+      return vaultKey;
     },
     [advanceStage]
   );
@@ -408,7 +415,7 @@ export function FheEnrollmentDialog({
           throw new Error("Please sign in to continue.");
         }
 
-        if (await completeSavedFheEnrollment()) {
+        if (method !== "recovery-key" && (await completeSavedFheEnrollment())) {
           finishTiming("ok");
           setStage("done");
           toast.success("Encryption keys secured.");
@@ -465,9 +472,12 @@ export function FheEnrollmentDialog({
         await runEnrollment(method);
       } catch (err) {
         setError(formatEnrollmentError(err));
+        if (err instanceof VaultEnrollmentConflictError) {
+          router.refresh();
+        }
       }
     },
-    [stage, runEnrollment]
+    [stage, runEnrollment, router]
   );
 
   const saveRecoveryKey = useCallback(
@@ -475,10 +485,23 @@ export function FheEnrollmentDialog({
       try {
         await runEnrollment("recovery-key", recoveryKey);
       } catch (err) {
-        throw new Error(formatEnrollmentError(err));
+        if (
+          creatingRecoveryKey &&
+          (err instanceof VaultCredentialMismatchError ||
+            err instanceof VaultEnrollmentConflictError)
+        ) {
+          const message =
+            "These recovery words aren't active. Continue with the credential that opens your existing vault.";
+          setCreatingRecoveryKey(false);
+          setError(message);
+          toast.error(message);
+          router.refresh();
+          throw new Error(message, { cause: err });
+        }
+        throw new Error(formatEnrollmentError(err), { cause: err });
       }
     },
-    [runEnrollment]
+    [creatingRecoveryKey, router, runEnrollment]
   );
 
   useEffect(() => {
@@ -581,13 +604,14 @@ export function FheEnrollmentDialog({
     );
   }
 
+  const enrollmentError = error ? (
+    <Alert variant="destructive">
+      <AlertDescription>{error}</AlertDescription>
+    </Alert>
+  ) : null;
   const body = recoveryBody ?? (
     <>
-      {error && (
-        <Alert variant="destructive">
-          <AlertDescription>{error}</AlertDescription>
-        </Alert>
-      )}
+      {enrollmentError}
 
       {isRunning ? (
         <div className="flex items-center justify-center py-8">
@@ -712,7 +736,10 @@ export function FheEnrollmentDialog({
           </CardTitle>
           <CardDescription>{description}</CardDescription>
         </CardHeader>
-        <CardContent>{body}</CardContent>
+        <CardContent>
+          {recoveryBody && enrollmentError}
+          {body}
+        </CardContent>
       </Card>
     );
   }
@@ -727,6 +754,7 @@ export function FheEnrollmentDialog({
           </DialogTitle>
           <DialogDescription>{description}</DialogDescription>
         </DialogHeader>
+        {recoveryBody && enrollmentError}
         {body}
       </DialogContent>
     </Dialog>

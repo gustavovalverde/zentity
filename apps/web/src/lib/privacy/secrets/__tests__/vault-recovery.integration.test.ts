@@ -409,6 +409,7 @@ describe("vault recovery", () => {
     const newPassword = opaqueMaterial();
     const { secretId } = await storeSecretWithCredential({
       secretType: "fhe_keys",
+      replaceVaultRootId: oldRootId,
       plaintext: new Uint8Array(crypto.randomBytes(64)),
       credential: {
         type: "opaque",

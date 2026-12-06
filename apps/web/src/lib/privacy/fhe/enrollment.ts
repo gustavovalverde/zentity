@@ -5,6 +5,8 @@ import "client-only";
 import type { EnrollmentCredential } from "@/lib/privacy/secrets/catalog";
 import type { VaultKey } from "@/lib/privacy/secrets/vault";
 
+import { TRPCClientError } from "@trpc/client";
+
 import {
   materialFromEnrollment,
   unlockVaultKey,
@@ -20,6 +22,8 @@ import {
   storeFheKeysWithCredential,
 } from "./key-store";
 import { generateFheKeyMaterialForStorage } from "./keygen-client";
+
+export class VaultEnrollmentConflictError extends Error {}
 
 async function completeFheEnrollment(secretId: string, fheKeyId: string) {
   await trpc.identity.setFheStatus.mutate({
@@ -51,13 +55,31 @@ export async function enrollFheKeys(params: {
   const vaultMaterial = materialFromEnrollment(credential);
   const existing = await trpc.credentialBindings.enrollmentStatus.query();
 
-  if (!existing?.hasUnlockingWrapper) {
+  if (existing && !existing.hasUnlockingWrapper) {
+    throw new Error(
+      "Open Encrypted Data recovery to reset your vault before continuing."
+    );
+  }
+  if (!existing) {
     onStage("generating");
     const material =
       (await getPreGeneratedKeys()) ??
       (await generateFheKeyMaterialForStorage());
     onStage("encrypting");
-    await storeFheKeysWithCredential({ keys: material.storedKeys, credential });
+    try {
+      await storeFheKeysWithCredential({
+        keys: material.storedKeys,
+        credential,
+      });
+    } catch (error) {
+      if (error instanceof TRPCClientError && error.data?.code === "CONFLICT") {
+        throw new VaultEnrollmentConflictError(
+          "Your vault changed. Continue with the credential that opens it.",
+          { cause: error }
+        );
+      }
+      throw error;
+    }
   }
 
   const vaultKey = await unlockVaultKey(vaultMaterial, { userId });

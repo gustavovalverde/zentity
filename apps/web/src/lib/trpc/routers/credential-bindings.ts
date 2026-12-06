@@ -63,7 +63,8 @@ async function credentialConfirmedAt(params: {
 }
 
 export function requireFreshCredentialBindingConfirmation(
-  confirmedAtMs: number | null
+  confirmedAtMs: number | null,
+  options: { recoveryKey?: boolean } = {}
 ) {
   if (confirmedAtMs === null) {
     throw new TRPCError({
@@ -74,7 +75,9 @@ export function requireFreshCredentialBindingConfirmation(
   if (Date.now() - confirmedAtMs > CREDENTIAL_BINDING_FRESHNESS_MS) {
     throw new TRPCError({
       code: "FORBIDDEN",
-      message: "Credential confirmation expired. Please try again.",
+      message: options.recoveryKey
+        ? "Sign in again, then return here and enter the same recovery words."
+        : "Credential confirmation expired. Please try again.",
     });
   }
 }
@@ -122,7 +125,9 @@ export const credentialBindingsRouter = router({
         credentialKind: input.credentialKind,
         userId: ctx.userId,
       });
-      requireFreshCredentialBindingConfirmation(confirmedAtMs);
+      requireFreshCredentialBindingConfirmation(confirmedAtMs, {
+        recoveryKey: input.credentialKind === "recovery_key",
+      });
 
       return await db.transaction(async (tx) => {
         const wrapper = await tx

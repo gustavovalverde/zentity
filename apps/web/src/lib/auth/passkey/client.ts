@@ -271,14 +271,17 @@ export async function signInWithPasskey(params?: {
       };
     }
     const webauthn = "webauthn" in result ? result.webauthn : null;
-    return {
-      ok: true,
-      data: result.data,
-      credentialId: webauthn?.response.id ?? null,
-      prfOutput: extractPrfOutputFromClientResults({
-        clientExtensionResults: webauthn?.clientExtensionResults,
-      }),
-    };
+    const credentialId = webauthn?.response.id ?? null;
+    const prfSalt = credentialId ? byCredential[credentialId] : undefined;
+    const prfOutput = prfSalt
+      ? await resolvePrfOutput({
+          prfSalt,
+          credentialId,
+          clientExtensionResults: webauthn?.clientExtensionResults,
+          allowFallback: params?.allowPrfFallback ?? true,
+        })
+      : null;
+    return { ok: true, data: result.data, credentialId, prfOutput };
   }
 
   const prfSalt = params?.prfSalt;
@@ -583,7 +586,10 @@ export async function withPasskeyConfirmation<T>(
     if (choice === "passkey" || choice === "email_link") {
       const confirmation = await signInWithPasskey(
         options.credentialIdToSalt
-          ? { credentialIdToSalt: options.credentialIdToSalt }
+          ? {
+              credentialIdToSalt: options.credentialIdToSalt,
+              allowPrfFallback: false,
+            }
           : undefined
       );
       if (!confirmation.ok) {
