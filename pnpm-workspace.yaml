@@ -53,7 +53,11 @@ minimumReleaseAgeExclude:
 overrides:
   # Keep the fork plugins on the same core peer instance as Better Auth.
   'better-call@1.4.5': 1.4.6
-  'tar@<7.5.22': 7.5.23
+  # Both installer versions need the patches below to use tar 8's extraction API.
+  '@tensorflow/tfjs-node@4.22.0>tar': 8.1.3
+  '@mapbox/node-pre-gyp@1.0.9>tar': 8.1.3
+  'cross-spawn@>=7.0.0 <7.1.1': 7.1.2
+  'mermaid>dompurify@<3.5.0': 3.5.1
   'ws@>=8.0.0 <8.22.0': 8.23.0
   'glob@>=9.0.0 <14.0.2': 14.0.6
   'minimatch@>=7.0.0 <11.0.1': 11.0.9
@@ -66,3 +70,7 @@ overrides:
   'esbuild@>=0.27.3 <0.28.1': 0.28.2
   '@openzeppelin/confidential-contracts@>=0.3.0 <0.3.2': 0.3.2
   'uuid@<11.1.1': 11.1.1
+
+patchedDependencies:
+  '@mapbox/node-pre-gyp@1.0.9': apps/web/patches/@mapbox__node-pre-gyp@1.0.9.patch
+  '@tensorflow/tfjs-node@4.22.0': apps/web/patches/@tensorflow__tfjs-node@4.22.0.patch

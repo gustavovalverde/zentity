@@ -1,0 +1,31 @@
+diff --git a/scripts/resources.js b/scripts/resources.js
+index 0611d8f9a39552c79d588b27c7460df609d722b2..b868d89828f5e25d703020fd8d4884db98a70f39 100644
+--- a/scripts/resources.js
++++ b/scripts/resources.js
+@@ -79,12 +79,22 @@ async function downloadAndUnpackResource(uri, destPath, callback) {
+             }
+           });
+     } else if (uri.endsWith('.tar.gz')) {
+-      response.on('data', chunk => bar.tick(chunk.length))
+-          .pipe(tar.x({C: destPath, strict: true}))
+-          .on('close', () => {
++      async function* trackProgress() {
++        for await (const chunk of response) {
++          bar.tick(chunk.length);
++          yield chunk;
++        }
++      }
++
++      tar.extract({input: trackProgress(), cwd: destPath, strict: true})
++          .then(() => {
+             if (callback !== undefined) {
+-              callback();
++              return callback();
+             }
++          })
++          .catch(error => {
++            console.error(error);
++            process.exitCode = 1;
+           });
+     } else {
+       throw new Error(`Unsupported packed resource: ${uri}`);
