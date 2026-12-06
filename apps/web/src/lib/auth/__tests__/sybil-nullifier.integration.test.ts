@@ -428,10 +428,11 @@ describe("sybil nullifier disclosure", () => {
         chainAttestationId: "7",
         txHash: `0x${"d".repeat(64)}`,
         status: "confirmed",
-        permitSignatureHash: "0xfingerprint",
+        permitHash: "0xfingerprint",
         permitDeadline: 1_800_000_000,
         permitNonce: "0",
-        calldataDigest: "0xdigest",
+        consentReceipt: "0xconsent",
+        consentScope: "0x0c",
         confirmingBlockHash: "0xblock",
         blockNumber: 9,
       })
@@ -447,6 +448,7 @@ describe("sybil nullifier disclosure", () => {
     registry.getLogs.mockResolvedValueOnce([]).mockResolvedValueOnce([
       {
         args: { user: wallet },
+        address: chain.contracts.identityRegistry,
         blockNumber: 10n,
         blockHash,
         removed: false,

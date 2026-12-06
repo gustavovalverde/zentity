@@ -116,6 +116,7 @@ async function replacePendingAttestation(
     issuanceId: expect.any(String),
     permit: {
       proofSetHash: expect.stringMatching(BYTES32_PATTERN),
+      consentDigest: expect.stringMatching(BYTES32_PATTERN),
       policyVersion: 1,
       deadline: expect.any(Number),
       v: expect.any(Number),

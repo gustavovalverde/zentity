@@ -72,7 +72,7 @@ describe("attestation queries", () => {
     await expect(
       getBlockchainAttestationByUserAndNetwork(userId, "sepolia")
     ).resolves.toMatchObject({
-      status: "submitted",
+      status: "pending",
       submissionHash: "0xtx",
       txHash: null,
     });
@@ -82,13 +82,14 @@ describe("attestation queries", () => {
       .update(blockchainAttestations)
       .set({
         status: "confirmed",
-        permitSignatureHash: "0xfingerprint",
+        permitHash: "0xfingerprint",
         registryAddress: REGISTRY,
         issuedCommitment: "0xcommitment",
         issuedVerificationId: crypto.randomUUID(),
         permitDeadline: 1_800_000_000,
         confirmingBlockHash: "0xblock",
-        calldataDigest: "0xdigest",
+        consentReceipt: "0xconsent",
+        consentScope: "0x0c",
         permitNonce: "0",
         txHash: "0xtx2",
         chainAttestationId: "1",
@@ -157,14 +158,15 @@ describe("attestation queries", () => {
         {
           ...sepolia,
           status: "confirmed",
-          permitSignatureHash: "0xfingerprint",
+          permitHash: "0xfingerprint",
           blockNumber: 123,
           confirmingBlockHash: "0xblock",
-          calldataDigest: "0xdigest",
+          consentReceipt: "0xconsent",
+          consentScope: "0x0c",
           chainAttestationId: "19",
           txHash: "0xconfirmed",
         },
-        { ...sepolia, status: "submitted", submissionHash: "0xtx" },
+        { ...sepolia, status: "pending", submissionHash: "0xtx" },
         { ...sepolia, status: "expired" },
         { ...sepolia, networkId: "hardhat", chainId: 31_337 },
       ])
@@ -257,9 +259,10 @@ describe("attestation queries", () => {
       registryAddress: "0x0000000000000000000000000000000000000001",
       commitment: "issued",
       nonce: 0n,
-      permitSignatureHash: "0xsignature",
+      permitHash: "0xsignature",
       deadline: 1_800_000_000,
-      calldataDigest: "calldata",
+      consentReceipt: "0xconsent",
+      consentScope: "0x0c",
     };
     await expect(recordAttestationIssuance(permit)).resolves.toBe(true);
     await expect(
@@ -270,6 +273,7 @@ describe("attestation queries", () => {
         ...permit,
         id: crypto.randomUUID(),
         registryAddress: "0x0000000000000000000000000000000000000002",
+        permitHash: "0xother-permit",
       })
     ).resolves.toBe(true);
     await upsertAttestationEvidence({

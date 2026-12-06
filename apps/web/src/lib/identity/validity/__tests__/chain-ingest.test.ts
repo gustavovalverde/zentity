@@ -1,14 +1,7 @@
 import crypto from "node:crypto";
 
-import { identityRegistryAbi } from "@zentity/contracts";
 import { eq, sql } from "drizzle-orm";
-import {
-  encodeFunctionData,
-  keccak256,
-  pad,
-  toEventSelector,
-  zeroHash,
-} from "viem";
+import { keccak256 } from "viem";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const {
@@ -80,7 +73,6 @@ vi.mock("@/lib/blockchain/networks", async () => {
   };
 });
 
-import { hashPermitSignature } from "@/lib/blockchain/attestation/signature";
 import { db } from "@/lib/db/connection";
 import {
   getCurrentBlockchainAttestations,
@@ -111,8 +103,8 @@ const ISSUED_COMMITMENT = `0x${"a".repeat(64)}` as const;
 const ATTESTATION_TX =
   "0x00000000000000000000000000000000000000000000000000000000000000bb";
 
-function permitSignatureHash(commitment: string) {
-  return hashPermitSignature({ v: 27, r: commitment, s: zeroHash });
+function permitHash(commitment: string) {
+  return keccak256(commitment as `0x${string}`);
 }
 
 const SECOND_COMMITMENT = `0x${"b".repeat(64)}` as const;
@@ -152,10 +144,9 @@ async function seedIssuance(
       issuedCommitment: commitment,
       permitDeadline: 1_800_000_000,
       permitNonce: "0",
-      permitSignatureHash: permitSignatureHash(commitment),
-      calldataDigest: chainAttestationId
-        ? zeroHash
-        : keccak256(attestationInput(commitment as `0x${string}`)),
+      permitHash: permitHash(commitment),
+      consentReceipt: "0xsignedconsent",
+      consentScope: "0x0c",
       ...(chainAttestationId
         ? {
             chainAttestationId,
@@ -178,61 +169,31 @@ function seedLink(userId: string) {
     .run();
 }
 
-function attestationInput(commitment: `0x${string}`, attributeMask = 12) {
-  return encodeFunctionData({
-    abi: identityRegistryAbi,
-    functionName: "attestWithPermit",
-    args: [
-      {
-        proofSetHash: commitment,
-        policyVersion: 1,
-        deadline: 1_800_000_000n,
-        v: 27,
-        r: commitment,
-        s: zeroHash,
-      },
-      27,
-      `0x${"1".repeat(64)}`,
-      `0x${"2".repeat(64)}`,
-      attributeMask,
-      1_800_000_000n,
-      {
-        complianceLevel: zeroHash,
-        isBlacklisted: zeroHash,
-        inputProof: "0x01",
-      },
-    ],
-  });
-}
+let observedPermitHash = permitHash(ISSUED_COMMITMENT);
 
-function setAttestationTransaction(
-  commitment: `0x${string}`,
-  attributeMask = 12
-) {
-  mockGetTransaction.mockResolvedValue({
-    from: WALLET_ADDRESS,
-    to: mockNetwork.contracts.identityRegistry,
-    input: attestationInput(commitment, attributeMask),
-  });
+function setAttestationPermit(commitment: `0x${string}`) {
+  observedPermitHash = permitHash(commitment);
 }
 
 const BLOCK_HASH = `0x${"1".repeat(64)}` as const;
 const PARENT_HASH = `0x${"2".repeat(64)}` as const;
 const GRANDPARENT_HASH = `0x${"3".repeat(64)}` as const;
 
-function log(transactionHash: `0x${string}`, logIndex: number) {
+function log(
+  transactionHash: `0x${string}`,
+  logIndex: number,
+  attestationId = 31n,
+  digest = observedPermitHash
+) {
   return {
-    args: { user: WALLET_ADDRESS },
+    args: { user: WALLET_ADDRESS, attestationId, permitHash: digest },
+    address: mockNetwork.contracts.identityRegistry,
     blockHash: BLOCK_HASH as `0x${string}`,
     blockNumber: 10n,
     logIndex,
     transactionHash,
     removed: false,
   };
-}
-
-function scannedAttestationLogs(): Promise<ReturnType<typeof log>[]> {
-  return mockGetLogs.mock.results.at(-2)?.value;
 }
 
 beforeEach(async () => {
@@ -252,34 +213,7 @@ beforeEach(async () => {
     timestamp: 1_799_999_999n,
     parentHash: blockHash === PARENT_HASH ? GRANDPARENT_HASH : PARENT_HASH,
   }));
-  mockGetContractEvents.mockImplementation(async ({ blockHash }) =>
-    (await scannedAttestationLogs()).filter(
-      (event) => event.blockHash === blockHash
-    )
-  );
-  mockGetTransactionReceipt.mockImplementation(async ({ hash }) => {
-    const event = (await scannedAttestationLogs()).find(
-      (candidate) => candidate.transactionHash === hash
-    );
-    return (
-      event && {
-        ...event,
-        status: "success",
-        from: WALLET_ADDRESS,
-        logs: [
-          {
-            ...event,
-            address: mockNetwork.contracts.identityRegistry,
-            topics: [
-              toEventSelector("IdentityAttested(address)"),
-              pad(WALLET_ADDRESS),
-            ],
-            data: "0x",
-          },
-        ],
-      }
-    );
-  });
+  observedPermitHash = permitHash(ISSUED_COMMITMENT);
 });
 
 async function scanRevocation(tx: `0x${string}` = REVOCATION_TX) {
@@ -379,7 +313,7 @@ describe("ingestChainValidityEvents", () => {
       const rows = await db.select().from(blockchainAttestations).all();
       expect(rows.find(({ id }) => id === source.id)?.status).toBe("revoked");
       expect(rows.find(({ id }) => id === sibling.id)?.status).toBe(
-        "revocation_pending"
+        "confirmed"
       );
       expect(rows.find(({ id }) => id === current.id)?.status).toBe(
         currentRevoked ? "revoked" : "confirmed"
@@ -391,13 +325,10 @@ describe("ingestChainValidityEvents", () => {
     const userId = await createTestUser();
     await seedIssuance(userId, await seedIdentity(userId), ISSUED_COMMITMENT);
     mockReadContract.mockResolvedValue(29n);
-    mockGetTransaction.mockResolvedValue({
-      from: WALLET_ADDRESS,
-      to: "0x0000000000000000000000000000000000000022",
-      input: "0x",
-    });
     mockGetLogs
-      .mockResolvedValueOnce([log(ATTESTATION_TX, 0)])
+      .mockResolvedValueOnce([
+        log(ATTESTATION_TX, 0, 31n, permitHash(SECOND_COMMITMENT)),
+      ])
       .mockResolvedValueOnce([log(REVOCATION_TX, 1)]);
 
     await expect(
@@ -483,7 +414,7 @@ describe("ingestChainValidityEvents", () => {
       SECOND_COMMITMENT
     );
     await seedLink(newUserId);
-    setAttestationTransaction(SECOND_COMMITMENT);
+    setAttestationPermit(SECOND_COMMITMENT);
     mockGetLogs
       .mockResolvedValueOnce([log(ATTESTATION_TX, 2)])
       .mockResolvedValueOnce([log(REVOCATION_TX, 1)]);
@@ -502,7 +433,7 @@ describe("ingestChainValidityEvents", () => {
     ).resolves.toMatchObject({ status: "confirmed", chainAttestationId: "31" });
   });
 
-  it("binds a hashless permit to the receipt block's ID even if the height resolves elsewhere", async () => {
+  it("binds a hashless permit to the attestation ID emitted by the registry", async () => {
     const userId = await createTestUser();
     const issuance = await seedIssuance(
       userId,
@@ -510,28 +441,19 @@ describe("ingestChainValidityEvents", () => {
       ISSUED_COMMITMENT
     );
     await seedLink(userId);
-    setAttestationTransaction(ISSUED_COMMITMENT);
-    mockReadContract.mockResolvedValue(7n);
     mockGetLogs
-      .mockResolvedValueOnce([log(ATTESTATION_TX, 1)])
+      .mockResolvedValueOnce([log(ATTESTATION_TX, 0, 92n)])
       .mockResolvedValueOnce([]);
     await expect(
       ingestChainValidityEvents({ networkId: mockNetwork.id, fromBlock: 10 })
     ).resolves.toMatchObject({ attestationsConfirmed: 1 });
-    expect(mockReadContract).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ blockHash: BLOCK_HASH, requireCanonical: true })
-    );
     await expect(
       db
         .select()
         .from(blockchainAttestations)
         .where(eq(blockchainAttestations.id, issuance.id))
         .get()
-    ).resolves.toMatchObject({
-      status: "confirmed",
-      chainAttestationId: "7",
-      txHash: ATTESTATION_TX,
-    });
+    ).resolves.toMatchObject({ status: "confirmed", chainAttestationId: "92" });
   });
 
   it("rejects a revocation on an orphaned child block even when its parent is canonical", async () => {
@@ -553,7 +475,7 @@ describe("ingestChainValidityEvents", () => {
     );
   });
 
-  it("does not claim an attestation from a different commitment", async () => {
+  it("does not bind a different permit for a known commitment", async () => {
     const userId = await createTestUser();
     const issuance = await seedIssuance(
       userId,
@@ -561,7 +483,7 @@ describe("ingestChainValidityEvents", () => {
       ISSUED_COMMITMENT
     );
     await seedLink(userId);
-    setAttestationTransaction(SECOND_COMMITMENT);
+    setAttestationPermit(SECOND_COMMITMENT);
     mockGetLogs
       .mockResolvedValueOnce([log(ATTESTATION_TX, 1)])
       .mockResolvedValueOnce([]);
@@ -594,23 +516,9 @@ describe("ingestChainValidityEvents", () => {
       if (scenario !== "lost report") {
         await recordAttestationSubmissionHint(issuance.id, ATTESTATION_TX);
       }
-      const mined = log(`0x${"c".repeat(64)}`, 1);
+      const mined = log(`0x${"c".repeat(64)}`, 1, 8n);
       mockReadContract.mockResolvedValue(8n);
-      setAttestationTransaction(ISSUED_COMMITMENT);
-      // A replacement may make the original hash unindexable. A reverting
-      // second broadcast emits no event, even when it follows the successful call.
-      mockGetTransaction.mockImplementation(({ hash }) => {
-        if (hash !== mined.transactionHash) {
-          throw new Error(
-            "Unindexed or reverted transaction must not be queried"
-          );
-        }
-        return {
-          from: WALLET_ADDRESS,
-          to: mockNetwork.contracts.identityRegistry,
-          input: attestationInput(ISSUED_COMMITMENT),
-        };
-      });
+      setAttestationPermit(ISSUED_COMMITMENT);
       mockGetLogs.mockResolvedValueOnce([mined]).mockResolvedValueOnce([]);
       await expect(
         ingestChainValidityEvents({ networkId: mockNetwork.id, fromBlock: 10 })
@@ -628,33 +536,27 @@ describe("ingestChainValidityEvents", () => {
         confirmingBlockHash: BLOCK_HASH,
         submissionHash: scenario === "lost report" ? null : ATTESTATION_TX,
       });
-      expect(mockGetTransactionReceipt).toHaveBeenCalledExactlyOnceWith({
-        hash: mined.transactionHash,
-      });
+      expect(mockGetTransactionReceipt).not.toHaveBeenCalled();
     }
   );
 
-  it("binds a wrapped consumption from the registry event and refuses its consent", async () => {
+  it("confirms a delegated wallet from its event without inspecting sender code or transaction shape", async () => {
     const userId = await createTestUser();
     const issuance = await seedIssuance(
       userId,
       await seedIdentity(userId),
       ISSUED_COMMITMENT
     );
-    mockGetTransaction.mockResolvedValue({
-      from: "0x0000000000000000000000000000000000000010",
-      to: "0x0000000000000000000000000000000000000020",
-      input: "0x",
-    });
-    mockReadContract.mockImplementation(({ functionName }) =>
-      functionName === "proofSetHashes" ? ISSUED_COMMITMENT : 31n
+    await seedLink(userId);
+    mockGetCode.mockResolvedValue(
+      "0xef01001234567890123456789012345678901234567890"
     );
     mockGetLogs
-      .mockResolvedValueOnce([log(ATTESTATION_TX, 0)])
+      .mockResolvedValueOnce([log(ATTESTATION_TX, 0, 31n)])
       .mockResolvedValueOnce([]);
     await expect(
       ingestChainValidityEvents({ networkId: mockNetwork.id, fromBlock: 10 })
-    ).resolves.toMatchObject({ attestationsMarkedForRevocation: 1 });
+    ).resolves.toMatchObject({ attestationsConfirmed: 1 });
     await expect(
       db
         .select()
@@ -662,53 +564,35 @@ describe("ingestChainValidityEvents", () => {
         .where(eq(blockchainAttestations.id, issuance.id))
         .get()
     ).resolves.toMatchObject({
-      status: "calldata_mismatch",
+      status: "confirmed",
       chainAttestationId: "31",
-      consentReceipt: null,
+      consentReceipt: "0xsignedconsent",
     });
+    expect(mockGetCode).not.toHaveBeenCalled();
+    expect(mockGetTransaction).not.toHaveBeenCalled();
   });
 
-  it("binds an earlier forwarded issuance overwritten within its transaction", async () => {
+  it("binds an overwritten forwarded issuance without trace support", async () => {
     const userId = await createTestUser();
     const issuance = await seedIssuance(
       userId,
       await seedIdentity(userId),
       ISSUED_COMMITMENT
     );
-    const events = [log(ATTESTATION_TX, 0), log(ATTESTATION_TX, 1)];
-    mockGetTransaction.mockResolvedValue({ input: "0x" });
-    mockReadContract.mockImplementation(({ functionName }) =>
-      functionName === "proofSetHashes" ? SECOND_COMMITMENT : 31n
-    );
-    mockGetLogs.mockResolvedValueOnce(events).mockResolvedValueOnce([]);
-    mockGetTransactionReceipt.mockResolvedValue({
-      ...events[0],
-      status: "success",
-      logs: events.map((event) => ({
-        ...event,
-        address: mockNetwork.contracts.identityRegistry,
-        topics: [
-          toEventSelector("IdentityAttested(address)"),
-          pad(WALLET_ADDRESS),
-        ],
-        data: "0x",
-      })),
-    });
-    mockRequest.mockResolvedValue({
-      from: "0x0000000000000000000000000000000000000100",
-      to: WALLET_ADDRESS,
-      input: "0x",
-      calls: [ISSUED_COMMITMENT, SECOND_COMMITMENT].map((commitment) => ({
-        from: WALLET_ADDRESS,
-        to: mockNetwork.contracts.identityRegistry,
-        input: attestationInput(commitment),
-      })),
-    });
+    await seedLink(userId);
+    mockRequest.mockRejectedValue(new Error("method not found"));
+    mockGetLogs
+      .mockResolvedValueOnce([
+        log(ATTESTATION_TX, 0, 30n),
+        log(ATTESTATION_TX, 1, 31n, permitHash(SECOND_COMMITMENT)),
+      ])
+      .mockResolvedValueOnce([]);
     await expect(
       ingestChainValidityEvents({ networkId: mockNetwork.id, fromBlock: 10 })
     ).resolves.toMatchObject({
-      attestationsMarkedForRevocation: 1,
+      attestationsConfirmed: 1,
       skippedUnknownAttestation: 1,
+      cursorAdvancedTo: 10,
     });
     await expect(
       db
@@ -717,9 +601,11 @@ describe("ingestChainValidityEvents", () => {
         .where(eq(blockchainAttestations.id, issuance.id))
         .get()
     ).resolves.toMatchObject({
-      status: "calldata_mismatch",
+      status: "superseded",
       chainAttestationId: "30",
+      consentReceipt: "0xsignedconsent",
     });
+    expect(mockRequest).not.toHaveBeenCalled();
   });
 
   it("supersedes a confirmed issuance when a different registry ID becomes active", async () => {
@@ -730,7 +616,7 @@ describe("ingestChainValidityEvents", () => {
       ISSUED_COMMITMENT,
       "30"
     );
-    setAttestationTransaction(SECOND_COMMITMENT);
+    setAttestationPermit(SECOND_COMMITMENT);
     mockGetLogs
       .mockResolvedValueOnce([log(ATTESTATION_TX, 0)])
       .mockResolvedValueOnce([]);
@@ -745,39 +631,6 @@ describe("ingestChainValidityEvents", () => {
         .where(eq(blockchainAttestations.id, previous.id))
         .get()
     ).resolves.toMatchObject({ status: "superseded" });
-  });
-
-  it("binds a consumed permit with different consent and marks it for revocation", async () => {
-    const userId = await createTestUser();
-    const issuance = await seedIssuance(
-      userId,
-      await seedIdentity(userId),
-      ISSUED_COMMITMENT
-    );
-    await seedLink(userId);
-    setAttestationTransaction(ISSUED_COMMITMENT, 8);
-    mockGetLogs
-      .mockResolvedValueOnce([log(ATTESTATION_TX, 0)])
-      .mockResolvedValueOnce([]);
-    await expect(
-      ingestChainValidityEvents({ networkId: mockNetwork.id, fromBlock: 10 })
-    ).resolves.toMatchObject({
-      attestationsConfirmed: 0,
-      attestationsMarkedForRevocation: 1,
-      skippedUnknownAttestation: 0,
-    });
-    await expect(
-      db
-        .select()
-        .from(blockchainAttestations)
-        .where(eq(blockchainAttestations.id, issuance.id))
-        .get()
-    ).resolves.toMatchObject({
-      status: "calldata_mismatch",
-      chainAttestationId: "31",
-      txHash: ATTESTATION_TX,
-      consentReceipt: null,
-    });
   });
 
   it.each(["cancelled", "reverted", "unreported"])(
@@ -809,7 +662,7 @@ describe("ingestChainValidityEvents", () => {
           .where(eq(blockchainAttestations.id, issuance.id))
           .get();
       await expect(row()).resolves.toMatchObject({
-        status: scenario === "unreported" ? "pending" : "submitted",
+        status: "pending",
       });
       mockGetBlockNumber.mockResolvedValue(11n);
       mockGetBlock.mockResolvedValue({
@@ -835,7 +688,7 @@ describe("ingestChainValidityEvents", () => {
       ISSUED_COMMITMENT
     );
     await seedLink(userId);
-    setAttestationTransaction(ISSUED_COMMITMENT);
+    setAttestationPermit(ISSUED_COMMITMENT);
     mockGetLogs
       .mockResolvedValueOnce([log(ATTESTATION_TX, 0)])
       .mockResolvedValueOnce([]);
@@ -884,7 +737,7 @@ describe("ingestChainValidityEvents", () => {
     );
     const open = await seedIssuance(userId, verificationId, SECOND_COMMITMENT);
     await seedLink(userId);
-    setAttestationTransaction(SECOND_COMMITMENT);
+    setAttestationPermit(SECOND_COMMITMENT);
     let finalized = 9n;
     let latestHash = PARENT_HASH;
     mockGetBlock.mockImplementation(({ blockNumber, blockTag }) => {
@@ -952,11 +805,11 @@ describe("ingestChainValidityEvents", () => {
         .update(blockchainAttestations)
         .set({
           registryAddress: otherRegistry,
-          calldataDigest: keccak256(attestationInput(SECOND_COMMITMENT, 8)),
+          consentScope: "0x08",
         })
         .where(eq(blockchainAttestations.id, second.id))
         .run();
-      setAttestationTransaction(ISSUED_COMMITMENT);
+      setAttestationPermit(ISSUED_COMMITMENT);
       mockGetLogs
         .mockResolvedValueOnce([log(ATTESTATION_TX, 0)])
         .mockResolvedValueOnce([])
@@ -966,7 +819,7 @@ describe("ingestChainValidityEvents", () => {
         ingestChainValidityEvents({ networkId: mockNetwork.id, fromBlock: 10 })
       ).resolves.toMatchObject({ attestationsConfirmed: 1 });
       mockNetwork.contracts.identityRegistry = otherRegistry;
-      setAttestationTransaction(SECOND_COMMITMENT, 8);
+      setAttestationPermit(SECOND_COMMITMENT);
       mockGetLogs
         .mockResolvedValueOnce([log(REVOCATION_TX, 0)])
         .mockResolvedValueOnce([]);
@@ -1038,7 +891,7 @@ describe("ingestChainValidityEvents", () => {
       ISSUED_COMMITMENT
     );
     await deleteIdentityData(userId);
-    setAttestationTransaction(ISSUED_COMMITMENT);
+    setAttestationPermit(ISSUED_COMMITMENT);
     mockGetLogs
       .mockResolvedValueOnce([log(ATTESTATION_TX, 0)])
       .mockResolvedValueOnce([]);
@@ -1056,12 +909,13 @@ describe("ingestChainValidityEvents", () => {
         .get()
     ).resolves.toMatchObject({
       userId: null,
-      status: "revocation_pending",
+      status: "confirmed",
+      revocationRequestedAt: expect.any(String),
       chainAttestationId: "31",
       txHash: null,
       blockNumber: 10,
       permitDeadline: null,
-      permitSignatureHash: null,
+      permitHash: null,
       consentReceipt: null,
     });
   });
@@ -1079,7 +933,7 @@ describe("ingestChainValidityEvents", () => {
       ISSUED_COMMITMENT
     );
     await seedLink(userId);
-    setAttestationTransaction(ISSUED_COMMITMENT);
+    setAttestationPermit(ISSUED_COMMITMENT);
     try {
       mockGetLogs.mockImplementation(({ address, event }) => {
         if (address === retiredAddress) {
@@ -1159,7 +1013,7 @@ describe("ingestChainValidityEvents", () => {
     "issuedCommitment",
     "issuedVerificationId",
     "permitDeadline",
-    "permitSignatureHash",
+    "permitHash",
   ] as const)("requires %s on a confirmed issuance", async (field) => {
     const userId = await createTestUser();
     const row = await seedIssuance(
@@ -1291,7 +1145,7 @@ describe("ingestChainValidityEvents", () => {
       mockGetLogs.mockImplementation(({ address, event }) =>
         Promise.resolve(
           address === original && event.name === "IdentityRevoked"
-            ? [log(REVOCATION_TX, 1)]
+            ? [{ ...log(REVOCATION_TX, 1), address: original }]
             : []
         )
       );
@@ -1357,14 +1211,8 @@ describe("atomic chain confirmation", () => {
     await seedLink(userId);
     const args = {
       attestation: issuance,
-      commitment: ISSUED_COMMITMENT,
       blockHash: BLOCK_HASH,
-      calldataDigest: keccak256(attestationInput(ISSUED_COMMITMENT)),
-      permit: {
-        deadline: 1_800_000_000,
-        permitSignatureHash: permitSignatureHash(ISSUED_COMMITMENT),
-      },
-      consent: null,
+      permitHash: permitHash(ISSUED_COMMITMENT),
       chainAttestationId: "31",
       blockNumber: 10,
       txHash: ATTESTATION_TX,
@@ -1423,14 +1271,8 @@ describe("atomic chain confirmation", () => {
     });
     const args = {
       attestation: issuance,
-      commitment: ISSUED_COMMITMENT,
       blockHash: BLOCK_HASH,
-      calldataDigest: keccak256(attestationInput(ISSUED_COMMITMENT)),
-      permit: {
-        deadline: 1_800_000_000,
-        permitSignatureHash: permitSignatureHash(ISSUED_COMMITMENT),
-      },
-      consent: null,
+      permitHash: permitHash(ISSUED_COMMITMENT),
       chainAttestationId: "31",
       blockNumber: 10,
       txHash: ATTESTATION_TX,

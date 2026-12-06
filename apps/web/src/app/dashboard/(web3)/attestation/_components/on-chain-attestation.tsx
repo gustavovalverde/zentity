@@ -195,14 +195,8 @@ export function OnChainAttestation({
   // The refresh mutation checks the actual blockchain and updates the DB
   useEffect(() => {
     const pendingNetworkIds =
-      networks
-        ?.filter(
-          (n) =>
-            n.hasSubmittedAttestations ||
-            (n.attestation?.status === "calldata_mismatch" &&
-              !n.attestation.revokedAt)
-        )
-        .map((n) => n.id) ?? [];
+      networks?.filter((n) => n.hasSubmittedAttestations).map((n) => n.id) ??
+      [];
     if (pendingNetworkIds.length === 0) {
       return;
     }
@@ -381,6 +375,7 @@ export function OnChainAttestation({
         args: [
           {
             proofSetHash: permit.proofSetHash as `0x${string}`,
+            consentDigest: permit.consentDigest,
             policyVersion: permit.policyVersion,
             deadline: BigInt(permit.deadline),
             v: permit.v,
@@ -581,11 +576,9 @@ const STATUS_VARIANT: Record<
   revoked: "warning",
   superseded: "warning",
   revocation_pending: "warning",
-  calldata_mismatch: "destructive",
 };
 
 const STATUS_LABEL: Partial<Record<string, string>> = {
-  calldata_mismatch: "Calldata mismatch",
   revocation_pending: "Revocation pending",
 };
 
@@ -600,7 +593,6 @@ interface ApiNetworkStatus {
       | "expired"
       | "revoked"
       | "revocation_pending"
-      | "calldata_mismatch"
       | "superseded"
       | null;
     txHash: string | null;
@@ -918,18 +910,6 @@ const NetworkActions = memo(function NetworkActions({
       </AlertDescription>
     </Alert>
   ) : null;
-
-  if (attestation?.status === "calldata_mismatch" && !attestation.revokedAt) {
-    return (
-      <Alert variant="warning">
-        <AlertTriangle className="size-5" />
-        <AlertTitle>Attestation did not match the permit</AlertTitle>
-        <AlertDescription>
-          The registry is revoking this attestation.
-        </AlertDescription>
-      </Alert>
-    );
-  }
 
   if (attestation?.status === "revocation_pending") {
     return (

@@ -1,4 +1,3 @@
-import { type Log, pad, toEventSelector } from "viem";
 import { generatePrivateKey } from "viem/accounts";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -68,6 +67,7 @@ function setup() {
       policyVersion: 1,
       nonce: 7n,
       proofSetHash: COMMITMENT,
+      consentDigest: COMMITMENT,
       identityData: { complianceLevel: 3, isBlacklisted: false },
       verificationExpiresAt: new Date(expiry).toISOString(),
     });
@@ -127,6 +127,7 @@ describe("AttestationProvider permit deadlines", () => {
       policyVersion: 1,
       nonce: status.nonce,
       proofSetHash: COMMITMENT,
+      consentDigest: COMMITMENT,
       identityData: { complianceLevel: 3, isBlacklisted: false },
       verificationExpiresAt: new Date(
         BLOCK_TIME * 1000 + 10 * MINUTE_MS
@@ -225,73 +226,5 @@ describe("AttestationProvider permit deadlines", () => {
       signPermit(BLOCK_TIME * 1000 + 10 * MINUTE_MS)
     ).rejects.toBeInstanceOf(AttestationEvidenceExpiryError);
     expect(signTypedData).not.toHaveBeenCalled();
-  });
-});
-
-describe("AttestationProvider issuance receipts", () => {
-  it("uses the receipt's log index to recover an ID replaced in the same block", async () => {
-    const { provider, readContract } = setup();
-    const wallet = provider.getWalletClient();
-    const txHash = `0x${"b".repeat(64)}` as const;
-    const blockHash = `0x${"c".repeat(64)}` as const;
-    const receiptLog: Log<bigint, number, false> = {
-      address: REGISTRY,
-      blockHash,
-      blockNumber: 54n,
-      data: "0x",
-      topics: [toEventSelector("IdentityAttested(address)"), pad(WALLET)],
-      logIndex: 5,
-      transactionHash: txHash,
-      transactionIndex: 2,
-      removed: false,
-    };
-    vi.spyOn(wallet, "getTransactionReceipt").mockResolvedValue({
-      ...receiptLog,
-      status: "success",
-      from: WALLET,
-      to: REGISTRY,
-      contractAddress: null,
-      cumulativeGasUsed: 200_000n,
-      effectiveGasPrice: 1n,
-      gasUsed: 100_000n,
-      logs: [receiptLog, { ...receiptLog, address: WALLET, logIndex: 4 }],
-      logsBloom: "0x",
-      type: "eip1559",
-    });
-    const issuanceLog = {
-      ...receiptLog,
-      args: { user: WALLET },
-      eventName: "IdentityAttested",
-    };
-    const getContractEvents = vi
-      .spyOn(wallet, "getContractEvents")
-      .mockResolvedValue([
-        { ...issuanceLog, logIndex: 1, transactionHash: COMMITMENT },
-        issuanceLog,
-        { ...issuanceLog, logIndex: 9, transactionHash: COMMITMENT },
-        { ...issuanceLog, logIndex: 13, transactionHash: COMMITMENT },
-      ]);
-    readContract.mockResolvedValue(9n);
-
-    await expect(provider.checkTransaction(txHash)).resolves.toMatchObject({
-      confirmed: true,
-      blockNumber: 54,
-      attestationId: 7n,
-    });
-    expect(readContract).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({
-        address: REGISTRY,
-        functionName: "latestAttestationId",
-        blockHash,
-        requireCanonical: true,
-      })
-    );
-    expect(getContractEvents).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({
-        address: REGISTRY,
-        eventName: "IdentityAttested",
-        blockHash,
-      })
-    );
   });
 });

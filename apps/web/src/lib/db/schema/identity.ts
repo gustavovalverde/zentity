@@ -606,22 +606,14 @@ export const attestationEvidence = sqliteTable(
   ]
 );
 
-export type AttestationStatus =
-  | "pending"
-  | "submitted"
-  | "confirmed"
-  | "expired"
-  | "revoked"
-  | "revocation_pending"
-  | "calldata_mismatch"
-  | "superseded";
+export const liveIssuanceStatuses = ["pending", "confirmed"] as const;
 
 export function attestationDisplayOrder(
   status: SQLWrapper,
   chainAttestationId: SQLWrapper
 ) {
   return [
-    sql`case ${status} when 'confirmed' then 0 when 'submitted' then 1 else 2 end`,
+    sql`case ${status} when 'confirmed' then 0 when 'pending' then 1 else 2 end`,
     sql`case when ${status} = 'confirmed' then length(${chainAttestationId}) end desc`,
     sql`case when ${status} = 'confirmed' then ${chainAttestationId} end desc`,
   ];
@@ -639,26 +631,20 @@ export const blockchainAttestations = sqliteTable(
     chainId: integer("chain_id").notNull(),
     registryAddress: text("registry_address"),
     status: text("status", {
-      enum: [
-        "pending",
-        "submitted",
-        "confirmed",
-        "expired",
-        "revoked",
-        "revocation_pending",
-        "calldata_mismatch",
-        "superseded",
-      ],
-    }).default("pending"),
+      enum: [...liveIssuanceStatuses, "expired", "revoked", "superseded"],
+    })
+      .notNull()
+      .default("pending"),
+    version: integer("version").notNull().default(0),
+    revocationRequestedAt: text("revocation_requested_at"),
     issuedCommitment: text("issued_commitment"),
     issuedVerificationId: text("issued_verification_id"),
     permitNonce: text("permit_nonce"),
-    permitSignatureHash: text("permit_signature_hash"),
+    permitHash: text("permit_hash"),
     permitDeadline: integer("permit_deadline"),
     chainAttestationId: text("chain_attestation_id"),
     submissionHash: text("submission_hash"),
     mirrorGeneration: text("mirror_generation"),
-    calldataDigest: text("calldata_digest"),
     consentReceipt: text("consent_receipt"),
     consentScope: text("consent_scope"),
     confirmingBlockHash: text("confirming_block_hash"),
@@ -677,14 +663,20 @@ export const blockchainAttestations = sqliteTable(
       "attestation_receipt_binding",
       sql`(${table.userId} is null or (${table.chainAttestationId} is null) = (${table.txHash} is null))
         and (${table.status} != 'confirmed' or (
-          ${table.userId} is not null and ${table.txHash} is not null and ${table.blockNumber} is not null
-          and ${table.confirmingBlockHash} is not null and ${table.permitNonce} is not null
-          and ${table.calldataDigest} is not null and ${table.chainAttestationId} is not null
-          and ${table.registryAddress} is not null and ${table.issuedCommitment} is not null
-          and ${table.issuedVerificationId} is not null and ${table.permitDeadline} is not null
-          and ${table.permitSignatureHash} is not null
+          ${table.blockNumber} is not null and ${table.chainAttestationId} is not null and ${table.registryAddress} is not null
+          and (
+            (${table.userId} is null and ${table.revocationRequestedAt} is not null)
+            or (
+              ${table.userId} is not null and ${table.txHash} is not null and ${table.confirmingBlockHash} is not null
+              and ${table.permitNonce} is not null and ${table.issuedCommitment} is not null
+              and ${table.issuedVerificationId} is not null and ${table.permitDeadline} is not null
+              and ${table.permitHash} is not null
+              and ${table.consentReceipt} is not null and ${table.consentScope} is not null
+            )
+          )
         ))`
     ),
+    uniqueIndex("idx_attestations_permit").on(table.permitHash),
     index("idx_attestations_user_status").on(table.userId, table.status),
     index("idx_attestations_user_issuance").on(table.userId, table.id),
     index("idx_attestations_user_network_status_issuance").on(
@@ -732,10 +724,13 @@ export const registrarMintReservations = sqliteTable(
     chainId: integer("chain_id").notNull(),
     tokenAddress: text("token_address").notNull().$type<`0x${string}`>(),
     amount: text("amount").notNull(),
-    status: text("status", { enum: ["pending", "succeeded", "reverted"] })
+    status: text("status", {
+      enum: ["pending", "succeeded", "reverted", "failed"],
+    })
       .notNull()
       .default("pending"),
     minedHash: text("mined_hash").$type<`0x${string}`>(),
+    failureReason: text("failure_reason"),
     createdAt: text("created_at").notNull().default(isoTimestampNow),
   },
   (table) => [
@@ -776,6 +771,9 @@ export const registrarTransactions = sqliteTable(
       () => blockchainAttestations.id,
       { onDelete: "set null" }
     ),
+    mirrorSourceHeights: text("mirror_source_heights", { mode: "json" }).$type<
+      { chainId: number; height: number }[]
+    >(),
   },
   (table) => [
     uniqueIndex("registrar_transactions_signer_nonce").on(

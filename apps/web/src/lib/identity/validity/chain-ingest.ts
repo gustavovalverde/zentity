@@ -1,21 +1,13 @@
 import "server-only";
 
-import type { Address, EIP1193RequestFn, Hash, Hex } from "viem";
-
 import { identityRegistryAbi } from "@zentity/contracts";
-import { and, eq, ne } from "drizzle-orm";
+import { and, eq, ne, sql } from "drizzle-orm";
 import { parseAbiItem } from "viem";
-import { recoverAuthorizationAddress } from "viem/utils";
 
 import {
   assertFinalizedHead,
   observeFinalizedHead,
 } from "@/lib/blockchain/attestation/finalized-head";
-import {
-  decodeAttestationCall,
-  type OnChainConsentReceipt,
-  readAttestationReceipt,
-} from "@/lib/blockchain/attestation/providers";
 import {
   createNetworkPublicClient,
   getNetworkById,
@@ -54,7 +46,7 @@ import {
 
 const MAX_BLOCK_RANGE = 50_000;
 const IDENTITY_ATTESTED_EVENT = parseAbiItem(
-  "event IdentityAttested(address indexed user)"
+  "event IdentityAttested(address indexed user, uint256 indexed attestationId, bytes32 indexed permitHash)"
 );
 const IDENTITY_REVOKED_EVENT = parseAbiItem(
   "event IdentityRevoked(address indexed user)"
@@ -264,7 +256,6 @@ async function scanRegistry(
         kind: "attested";
         scope: RegistryWallet;
         binding: AttestationReceipt;
-        consent: OnChainConsentReceipt | null;
       }
     | { kind: "revoked"; revocation: ChainRevocation }
   )[] = [];
@@ -284,12 +275,27 @@ async function scanRegistry(
       continue;
     }
     const { blockHash, logIndex, transactionHash } = log;
-    if (!blockHash || logIndex === null || log.removed) {
+    if (
+      !blockHash ||
+      logIndex === null ||
+      log.removed ||
+      log.address.toLowerCase() !== registry ||
+      log.blockNumber < BigInt(fromBlock) ||
+      log.blockNumber > BigInt(toBlock)
+    ) {
       throw new Error(
         "Chain validity log is missing a canonical block position"
       );
     }
     if (eventBlockHash !== blockHash) {
+      // The event block must be canonical, even when its parent is still canonical.
+      await client.readContract({
+        abi: identityRegistryAbi,
+        address: registry,
+        functionName: "latestAttestationId",
+        blockHash,
+        requireCanonical: true,
+      });
       eventBlockHash = blockHash;
       activeIssuances.clear();
       parentHash = undefined;
@@ -298,53 +304,26 @@ async function scanRegistry(
     const blockNumber = getLogBlockNumber(log);
 
     if (kind === "attested") {
-      const receipt = await readAttestationReceipt(
-        client,
-        registry,
-        transactionHash,
-        wallet,
-        { blockHash, logIndex }
-      );
-      if (!receipt.confirmed || receipt.attestationId === undefined) {
-        throw new Error(
-          "Attestation log is missing a matching issuance receipt"
-        );
+      const { attestationId, permitHash } = log.args;
+      if (attestationId === undefined || !permitHash) {
+        throw new Error("Finalized registry event lacks issuance identity");
       }
-      const chainAttestationId = String(receipt.attestationId);
+      const chainAttestationId = String(attestationId);
       activeIssuances.set(walletKey, chainAttestationId);
-      const event = { blockHash, transactionHash, logIndex };
-      const evidence = await readIssuanceEvidence(
-        client,
-        registry,
-        wallet,
-        receipt.attestationId,
-        event,
-        attestationLogs
-      );
       observations.push({
         kind,
         scope: { ...scope, walletAddress: wallet },
         binding: {
           chainAttestationId,
+          permitHash,
           blockHash,
           txHash: transactionHash,
           blockNumber: Number(log.blockNumber),
-          ...evidence.binding,
         },
-        consent: evidence.consent,
       });
       continue;
     }
 
-    // The parent can still be canonical when its child was orphaned.
-    // Check the event block before using either parent state or same-block logs.
-    await client.readContract({
-      abi: identityRegistryAbi,
-      address: registry,
-      functionName: "latestAttestationId",
-      blockHash,
-      requireCanonical: true,
-    });
     let issuance = activeIssuances.get(walletKey);
     if (issuance === undefined) {
       parentHash ??= (await client.getBlock({ blockHash })).parentHash;
@@ -427,16 +406,12 @@ async function scanRegistry(
           {
             ...observation.binding,
             attestation,
-            consent: observation.consent,
           },
           tx
         );
         if (result.status === "unmatched") {
           skippedUnknownAttestation += 1;
-        } else if (
-          result.status === "calldata_mismatch" ||
-          result.status === "revocation_pending"
-        ) {
+        } else if (result.status === "revocation_pending") {
           attestationsMarkedForRevocation += 1;
           if (result.eventCreated) {
             transitionsCreated += 1;
@@ -492,149 +467,6 @@ async function scanRegistry(
   };
 }
 
-interface TraceCall {
-  calls?: TraceCall[];
-  error?: string;
-  from: Address;
-  input: Hex;
-  to?: Address;
-}
-
-function findTracedPermits(
-  frame: TraceCall,
-  registry: Address,
-  wallet: Address
-): NonNullable<ReturnType<typeof decodeAttestationCall>>[] {
-  if (frame.error) {
-    return [];
-  }
-  const permit =
-    frame.to?.toLowerCase() === registry.toLowerCase() &&
-    frame.from.toLowerCase() === wallet.toLowerCase()
-      ? decodeAttestationCall(frame.input)
-      : null;
-  return [
-    ...(permit ? [permit] : []),
-    ...(frame.calls ?? []).flatMap((call) =>
-      findTracedPermits(call, registry, wallet)
-    ),
-  ];
-}
-
-async function readIssuanceEvidence(
-  client: ReturnType<typeof createNetworkPublicClient>,
-  registry: Address,
-  wallet: Address,
-  attestationId: bigint,
-  event: { blockHash: Hash; transactionHash: Hash; logIndex: number },
-  logs: (ChainLogMetadata & {
-    args: { user?: Address };
-    blockHash: Hash | null;
-  })[]
-): Promise<{
-  binding: Pick<AttestationReceipt, "commitment" | "calldataDigest" | "permit">;
-  consent: OnChainConsentReceipt | null;
-}> {
-  const [transaction, walletCode] = await Promise.all([
-    client.getTransaction({ hash: event.transactionHash }),
-    client.getCode({
-      address: wallet,
-      blockHash: event.blockHash,
-      requireCanonical: true,
-    }),
-  ]);
-  const direct =
-    (!walletCode || walletCode === "0x") && transaction.type !== "eip7702"
-      ? decodeAttestationCall(transaction.input)
-      : null;
-  if (
-    direct &&
-    !(await walletAuthorizationInBlock(client, event.blockHash, wallet))
-  ) {
-    return {
-      binding: {
-        commitment: direct.commitment,
-        calldataDigest: direct.calldataDigest,
-        permit: direct,
-      },
-      consent: direct.consent,
-    };
-  }
-  const state = {
-    address: registry,
-    abi: identityRegistryAbi,
-    args: [wallet] as const,
-    blockHash: event.blockHash,
-    requireCanonical: true,
-  };
-  if (
-    (await client.readContract({
-      ...state,
-      functionName: "currentAttestationId",
-    })) === attestationId
-  ) {
-    const commitment = await client.readContract({
-      ...state,
-      functionName: "proofSetHashes",
-    });
-    return { binding: { commitment, calldataDigest: null }, consent: null };
-  }
-
-  // A later call can overwrite this wallet's commitment before the end of the block.
-  const request = client.request as EIP1193RequestFn<
-    [
-      {
-        Method: "debug_traceTransaction";
-        Parameters: [Hash, { tracer: "callTracer" }];
-        ReturnType: TraceCall;
-      },
-    ]
-  >;
-  const trace = await request({
-    method: "debug_traceTransaction",
-    params: [event.transactionHash, { tracer: "callTracer" }],
-  });
-  const permits = findTracedPermits(trace, registry, wallet);
-  const related = logs
-    .filter(
-      (log) =>
-        log.transactionHash === event.transactionHash &&
-        log.blockHash === event.blockHash &&
-        log.args.user?.toLowerCase() === wallet.toLowerCase()
-    )
-    .sort(compareLogPosition);
-  const permit =
-    permits[related.findIndex((log) => log.logIndex === event.logIndex)];
-  if (!permit || permits.length !== related.length) {
-    throw new Error("Trace does not resolve the registry issuance commitment");
-  }
-  return {
-    binding: { commitment: permit.commitment, calldataDigest: null, permit },
-    consent: null,
-  };
-}
-
-async function walletAuthorizationInBlock(
-  client: ReturnType<typeof createNetworkPublicClient>,
-  blockHash: Hash,
-  wallet: Address
-) {
-  const block = await client.getBlock({ blockHash, includeTransactions: true });
-  for (const transaction of block.transactions ?? []) {
-    if (transaction.type === "eip7702") {
-      for (const authorization of transaction.authorizationList) {
-        const signer = await recoverAuthorizationAddress({
-          authorization,
-        }).catch(() => undefined);
-        if (signer?.toLowerCase() === wallet.toLowerCase()) {
-          return true;
-        }
-      }
-    }
-  }
-  return false;
-}
-
 type ChainRevocation = RegistryWallet & {
   id: string;
   blockNumber: number | null;
@@ -647,13 +479,7 @@ async function applyRegistryRevocation(
   tx: DbExecutor
 ) {
   const attestation = await getRegistryIssuance(revocation, tx);
-  if (
-    !(
-      attestation?.chainAttestationId &&
-      attestation.issuedVerificationId &&
-      attestation.userId
-    )
-  ) {
+  if (!attestation) {
     return "unknown";
   }
   if (
@@ -663,7 +489,21 @@ async function applyRegistryRevocation(
   ) {
     throw new Error("Finalized registry revocation predates its issuance");
   }
-  if (attestation.status === "calldata_mismatch") {
+  if (!(attestation.userId && attestation.issuedVerificationId)) {
+    await tx
+      .update(blockchainAttestations)
+      .set({
+        status: "revoked",
+        revokedAt: revocation.occurredAt,
+        version: sql`${blockchainAttestations.version} + 1`,
+      })
+      .where(
+        and(
+          eq(blockchainAttestations.id, attestation.id),
+          ne(blockchainAttestations.status, "revoked")
+        )
+      )
+      .run();
     return "already_revoked";
   }
   const existing = await tx
@@ -692,6 +532,7 @@ async function applyRegistryRevocation(
     .update(blockchainAttestations)
     .set({
       status: "revoked",
+      version: sql`${blockchainAttestations.version} + 1`,
       revokedAt: revocation.occurredAt,
       updatedAt: revocation.occurredAt,
     })

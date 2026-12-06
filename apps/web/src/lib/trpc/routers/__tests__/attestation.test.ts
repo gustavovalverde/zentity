@@ -202,7 +202,6 @@ const WALLET_A = "0x0000000000000000000000000000000000000001";
 const WALLET_B = "0x0000000000000000000000000000000000000002";
 const IDENTITY_REGISTRY = "0x00000000000000000000000000000000000000aa";
 const CONSENT_RECEIPT = `0x${"4".repeat(128)}1b`;
-const CALLDATA_DIGEST_PATTERN = /^0x[0-9a-f]{64}$/;
 const TX_HASH = `0x${"1".repeat(64)}` as const;
 const PROOF_SET_HASH = `0x${"a".repeat(64)}` as const;
 const VERIFICATION_EXPIRES_AT = new Date(
@@ -245,13 +244,8 @@ function createProviderMock(overrides: Record<string, unknown> = {}) {
       .mockResolvedValue({ status: "submitted", txHash: TX_HASH }),
     signPermit: vi.fn().mockResolvedValue({
       permit: createPermit(),
+      permitHash: TX_HASH,
       encryptedAttributes,
-    }),
-    checkTransaction: vi.fn().mockResolvedValue({
-      confirmed: true,
-      failed: false,
-      blockNumber: 123,
-      attestationId: 7n,
     }),
     ...overrides,
   };
@@ -524,8 +518,9 @@ describe("attestation router", () => {
       commitment: proofSetHash,
       nonce: 7n,
       deadline: 1_700_000_000,
-      calldataDigest: expect.stringMatching(CALLDATA_DIGEST_PATTERN),
-      permitSignatureHash: expect.stringMatching(CALLDATA_DIGEST_PATTERN),
+      permitHash: TX_HASH,
+      consentReceipt: CONSENT.signature,
+      consentScope: "0x0c",
     });
     expect(mockUpsertAttestationEvidence).toHaveBeenCalledExactlyOnceWith({
       userId: "test-user",
@@ -764,7 +759,8 @@ describe("attestation router", () => {
     mockGetRegistryIssuance.mockResolvedValue({
       userId: authedSession.user.id,
       issuedVerificationId: "v-1",
-      status: "calldata_mismatch",
+      status: "confirmed",
+      revocationRequestedAt: "2026-04-22T12:00:00Z",
     });
     const caller = await createCaller(authedSession);
     await expect(

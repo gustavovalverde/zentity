@@ -5,6 +5,7 @@ import type { Address, Chain, Hex } from "viem";
 import { identityRegistryMirrorAbi } from "@zentity/contracts";
 import { and, eq, isNull, max } from "drizzle-orm";
 import {
+  BaseError,
   createWalletClient,
   http,
   keccak256,
@@ -16,7 +17,7 @@ import {
 import { privateKeyToAccount } from "viem/accounts";
 
 import { env } from "@/env";
-import { db } from "@/lib/db/connection";
+import { type DbExecutor, db } from "@/lib/db/connection";
 import { isoTimestampNow } from "@/lib/db/schema/auth";
 import {
   blockchainAttestations,
@@ -50,7 +51,9 @@ export interface RegistrarCall {
   data: Hex;
   mintReservationId?: string;
   mirrorIssuanceId?: string;
+  mirrorSourceHeights?: NonNullable<Reservation["mirrorSourceHeights"]>;
   to: Address;
+  validateReservation?: (tx: DbExecutor) => Promise<void>;
 }
 
 type Reservation = typeof registrarTransactions.$inferSelect;
@@ -367,6 +370,50 @@ export function submitRegistrarCall(
   );
 }
 
+async function prepareRegistrarCall(
+  client: RegistrarClient,
+  call: RegistrarCall
+) {
+  const request = await client.prepareTransactionRequest({
+    to: call.to,
+    data: call.data,
+    account: client.account,
+    type: "eip1559",
+  });
+  if (request.maxFeePerGas > feeCap()) {
+    throw new Error("Estimated registrar fee exceeds its configured cap");
+  }
+  return request;
+}
+
+async function failUnsignedMint(
+  mintReservationId: string,
+  reason: string,
+  chainId: number,
+  height: bigint
+) {
+  await db.transaction(async (tx) => {
+    await assertFinalizedHead(chainId, height, tx);
+    const signed = await tx
+      .select({ id: registrarTransactions.id })
+      .from(registrarTransactions)
+      .where(eq(registrarTransactions.mintReservationId, mintReservationId))
+      .get();
+    if (!signed) {
+      await tx
+        .update(registrarMintReservations)
+        .set({ status: "failed", failureReason: reason })
+        .where(
+          and(
+            eq(registrarMintReservations.id, mintReservationId),
+            eq(registrarMintReservations.status, "pending")
+          )
+        )
+        .run();
+    }
+  });
+}
+
 export async function reconcileRegistrarAccount(
   client: RegistrarClient,
   wallet: Address,
@@ -406,16 +453,28 @@ export async function reconcileRegistrarAccount(
   if (!call) {
     return null;
   }
-  const request = await client.prepareTransactionRequest({
-    ...call,
-    account: client.account,
-    type: "eip1559",
-  });
-  if (request.maxFeePerGas > feeCap()) {
-    throw new Error("Estimated registrar fee exceeds its configured cap");
-  }
+  const request = await prepareRegistrarCall(client, call).catch(
+    async (error: unknown) => {
+      if (call.mintReservationId) {
+        const fallback =
+          error instanceof Error ? error.message : "Mint preparation failed";
+        const message =
+          error instanceof BaseError ? error.shortMessage : fallback;
+        const reason =
+          message.split("\n")[0]?.slice(0, 300) || "Mint preparation failed";
+        await failUnsignedMint(
+          call.mintReservationId,
+          reason,
+          client.chain.id,
+          height
+        );
+      }
+      throw error;
+    }
+  );
   const reserved = await db.transaction(async (tx) => {
     await assertFinalizedHead(client.chain.id, height, tx);
+    await call.validateReservation?.(tx);
     if (await tx.select().from(registrarTransactions).where(target).get()) {
       return null;
     }
@@ -456,6 +515,7 @@ export async function reconcileRegistrarAccount(
         variants: [variant],
         mintReservationId: call.mintReservationId,
         mirrorIssuanceId: call.mirrorIssuanceId,
+        mirrorSourceHeights: call.mirrorSourceHeights,
       })
       .returning()
       .get();

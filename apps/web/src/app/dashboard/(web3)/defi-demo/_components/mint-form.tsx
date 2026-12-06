@@ -44,7 +44,6 @@ export function MintForm({
   walletAddress,
 }: Readonly<MintFormProps>) {
   const [amount, setAmount] = useState("");
-  const [mintId, setMintId] = useState<string>();
   const [amountError, setAmountError] = useState<string | null>(null);
   const trpc = useTRPC();
   const queryClient = useQueryClient();
@@ -59,23 +58,24 @@ export function MintForm({
 
   const mintMutation = useMutation(
     trpc.compliantToken.mint.mutationOptions({
-      onError: () => {
+      onSuccess: (reservation) => {
+        queryClient.setQueryData(
+          trpc.compliantToken.mintStatus.queryKey(),
+          reservation
+        );
+      },
+      onSettled: () => {
         mintStatus.refetch().catch(reportRejection);
       },
     })
   );
   const mintStatus = useQuery(
-    trpc.compliantToken.mintStatus.queryOptions(
-      { networkId, id: mintId },
-      {
-        refetchInterval: (query) =>
-          query.state.data?.status === "pending" ? 2000 : false,
-      }
-    )
+    trpc.compliantToken.mintStatus.queryOptions(undefined, {
+      refetchInterval: (query) =>
+        query.state.data?.status === "pending" ? 2000 : false,
+    })
   );
-  const mint =
-    mintStatus.data ??
-    (mintMutation.data?.id === mintId ? mintMutation.data : null);
+  const mint = mintStatus.data;
   const isPending = mintMutation.isPending || mint?.status === "pending";
 
   useEffect(() => {
@@ -123,13 +123,12 @@ export function MintForm({
       return;
     }
 
-    const reservation = await mintMutation.mutateAsync({
+    await mintMutation.mutateAsync({
       networkId,
       walletAddress,
       amount: parseUnits(trimmed, TOKEN_DECIMALS).toString(),
     });
 
-    setMintId(reservation.id);
     setAmount("");
     setAmountError(null);
   };
@@ -213,7 +212,16 @@ export function MintForm({
             <AlertDescription>The mint transaction reverted.</AlertDescription>
           </Alert>
         ) : null}
-        {mint?.status === "succeeded" ? (
+        {mint?.status === "failed" ? (
+          <Alert variant="destructive">
+            <AlertDescription>
+              {mint.failureReason ?? "The mint could not be prepared."}
+            </AlertDescription>
+          </Alert>
+        ) : null}
+        {mint?.status === "succeeded" &&
+        !mintStatus.isFetching &&
+        !mintMutation.isPending ? (
           <Alert variant="success">
             <CheckCircle className="h-4 w-4" />
             <AlertDescription>
@@ -233,7 +241,9 @@ export function MintForm({
           </Alert>
         ) : null}
 
-        {mintMutation.error && mint?.status !== "pending" ? (
+        {mintMutation.error &&
+        !mintStatus.isFetching &&
+        mint?.status !== "pending" ? (
           <Alert variant="destructive">
             <AlertDescription>{mintMutation.error.message}</AlertDescription>
           </Alert>

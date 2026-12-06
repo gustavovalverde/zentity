@@ -11,9 +11,9 @@ import {
   exists,
   gte,
   inArray,
+  isNotNull,
   isNull,
   lte,
-  or,
   sql,
 } from "drizzle-orm";
 import { getAddress } from "viem";
@@ -33,6 +33,7 @@ import {
   blockchainAttestations,
   identityBundles,
   identityVerifications,
+  liveIssuanceStatuses,
   registrarMintReservations,
 } from "../schema/identity";
 import { verificationChecks } from "../schema/privacy";
@@ -256,7 +257,8 @@ export async function hasConfirmedBlockchainAttestation(
     .where(
       and(
         eq(blockchainAttestations.userId, userId),
-        eq(blockchainAttestations.status, "confirmed")
+        eq(blockchainAttestations.status, "confirmed"),
+        isNull(blockchainAttestations.revocationRequestedAt)
       )
     );
   const row = await db.get<{ found: number }>(
@@ -266,14 +268,19 @@ export async function hasConfirmedBlockchainAttestation(
 }
 
 function openPermit() {
-  return and(
-    isNull(blockchainAttestations.chainAttestationId),
-    inArray(blockchainAttestations.status, [
-      "pending",
-      "submitted",
-      "revocation_pending",
-    ])
-  );
+  return eq(blockchainAttestations.status, "pending");
+}
+
+export function attestationDisplayStatus(attestation: BlockchainAttestation) {
+  if (
+    attestation.revocationRequestedAt &&
+    (attestation.status === "pending" || attestation.status === "confirmed")
+  ) {
+    return "revocation_pending" as const;
+  }
+  return attestation.status === "pending" && attestation.submissionHash
+    ? ("submitted" as const)
+    : attestation.status;
 }
 
 export async function getOpenAttestationPermit(
@@ -345,26 +352,9 @@ export async function getRegistryIssuance(
 export interface AttestationReceipt {
   blockHash: string;
   blockNumber: number;
-  calldataDigest: string | null;
   chainAttestationId: string;
-  commitment: string;
-  permit?: { deadline: number; permitSignatureHash: string };
+  permitHash: string;
   txHash: string;
-}
-
-function observedPermit(receipt: AttestationReceipt) {
-  return and(
-    eq(blockchainAttestations.issuedCommitment, receipt.commitment),
-    receipt.permit
-      ? and(
-          eq(
-            blockchainAttestations.permitSignatureHash,
-            receipt.permit.permitSignatureHash
-          ),
-          eq(blockchainAttestations.permitDeadline, receipt.permit.deadline)
-        )
-      : undefined
-  );
 }
 
 export function supersedeOlderIssuances(
@@ -376,7 +366,10 @@ export function supersedeOlderIssuances(
   const id = blockchainAttestations.chainAttestationId;
   return executor
     .update(blockchainAttestations)
-    .set({ status: "superseded" })
+    .set({
+      status: "superseded",
+      version: sql`${blockchainAttestations.version} + 1`,
+    })
     .where(
       and(
         registryWalletFilter(scope),
@@ -402,22 +395,19 @@ export async function updateIssuanceBinding(
         .update(blockchainAttestations)
         .set({
           userId: null,
-          status: "revocation_pending",
-          issuedCommitment: retainPermit ? issuance.issuedCommitment : null,
+          revocationRequestedAt: isoTimestampNow,
+          version: sql`${blockchainAttestations.version} + 1`,
+          issuedCommitment: null,
           issuedVerificationId: null,
           permitNonce: null,
-          permitSignatureHash: retainPermit
-            ? issuance.permitSignatureHash
-            : null,
+          permitHash: retainPermit ? issuance.permitHash : null,
           permitDeadline: retainPermit ? issuance.permitDeadline : null,
           submissionHash: null,
-          calldataDigest: null,
           consentReceipt: null,
           consentScope: null,
           txHash: null,
           confirmingBlockHash: null,
           confirmedAt: null,
-          revokedAt: null,
           createdAt: isoTimestampNow,
         })
         .where(id)
@@ -438,7 +428,7 @@ export async function updateIssuanceBinding(
         ...(attached
           ? {}
           : {
-              permitSignatureHash: null,
+              permitHash: null,
               permitDeadline: null,
               issuedCommitment: null,
             }),
@@ -447,7 +437,7 @@ export async function updateIssuanceBinding(
         and(
           id,
           isNull(blockchainAttestations.chainAttestationId),
-          observedPermit(receipt)
+          eq(blockchainAttestations.permitHash, receipt.permitHash)
         )
       )
       .returning()
@@ -463,7 +453,12 @@ export function findAttestationPermit(
   return executor
     .select()
     .from(blockchainAttestations)
-    .where(and(registryWalletFilter(scope), observedPermit(receipt)))
+    .where(
+      and(
+        registryWalletFilter(scope),
+        eq(blockchainAttestations.permitHash, receipt.permitHash)
+      )
+    )
     .get();
 }
 
@@ -494,7 +489,10 @@ export async function expireAttestationPermits(
     .run();
   await executor
     .update(blockchainAttestations)
-    .set({ status: "expired" })
+    .set({
+      status: "expired",
+      version: sql`${blockchainAttestations.version} + 1`,
+    })
     .where(expired)
     .run();
 }
@@ -510,7 +508,7 @@ export function listActiveIssuanceRegistries(
       and(
         eq(blockchainAttestations.networkId, networkId),
         eq(blockchainAttestations.chainId, chainId),
-        or(openPermit(), eq(blockchainAttestations.status, "confirmed"))
+        inArray(blockchainAttestations.status, liveIssuanceStatuses)
       )
     )
     .all();
@@ -532,13 +530,8 @@ export async function hasPendingWalletRevocation(
           input.registryAddress.toLowerCase()
         ),
         sql`lower(${blockchainAttestations.walletAddress}) = ${input.walletAddress.toLowerCase()}`,
-        or(
-          eq(blockchainAttestations.status, "revocation_pending"),
-          and(
-            eq(blockchainAttestations.status, "calldata_mismatch"),
-            isNull(blockchainAttestations.revokedAt)
-          )
-        )
+        inArray(blockchainAttestations.status, liveIssuanceStatuses),
+        isNotNull(blockchainAttestations.revocationRequestedAt)
       )
     )
     .get();
@@ -555,9 +548,10 @@ export function recordAttestationIssuance(input: {
   verificationId: string;
   commitment: string;
   nonce: bigint;
-  permitSignatureHash: string;
+  permitHash: string;
   deadline: number;
-  calldataDigest: string;
+  consentReceipt: string;
+  consentScope: string;
 }): Promise<boolean> {
   const wallet = getAddress(input.walletAddress);
   return db.transaction(async (tx) => {
@@ -598,9 +592,10 @@ export function recordAttestationIssuance(input: {
         issuedVerificationId: input.verificationId,
         issuedCommitment: input.commitment,
         permitNonce: input.nonce.toString(),
-        permitSignatureHash: input.permitSignatureHash,
+        permitHash: input.permitHash,
         permitDeadline: input.deadline,
-        calldataDigest: input.calldataDigest,
+        consentReceipt: input.consentReceipt,
+        consentScope: input.consentScope,
       })
       .run();
     return true;
@@ -613,13 +608,8 @@ export async function recordAttestationSubmissionHint(
 ) {
   await db
     .update(blockchainAttestations)
-    .set({ submissionHash: txHash, status: "submitted" })
-    .where(
-      and(
-        eq(blockchainAttestations.id, id),
-        inArray(blockchainAttestations.status, ["pending", "submitted"])
-      )
-    )
+    .set({ submissionHash: txHash })
+    .where(and(eq(blockchainAttestations.id, id), openPermit()))
     .run();
 }
 
@@ -650,24 +640,15 @@ export function getOpenMintReservation(
     .get();
 }
 
-export function getMintReservation(
-  userId: string,
-  selector: { id?: string; networkId: string }
-) {
+export function getLatestMintReservation(userId: string) {
   return db
     .select()
     .from(registrarMintReservations)
-    .where(
-      and(
-        eq(registrarMintReservations.userId, userId),
-        selector.id
-          ? eq(registrarMintReservations.id, selector.id)
-          : eq(registrarMintReservations.networkId, selector.networkId)
-      )
-    )
+    .where(eq(registrarMintReservations.userId, userId))
     .orderBy(
+      sql`case when ${registrarMintReservations.status} = 'pending' then 0 else 1 end`,
       desc(registrarMintReservations.createdAt),
-      desc(registrarMintReservations.id)
+      sql`rowid desc`
     )
     .get();
 }
@@ -714,7 +695,7 @@ export async function detachAttestationsForRevocation(
     if (
       issuance.chainAttestationId ||
       (issuance.status !== "expired" &&
-        issuance.permitSignatureHash &&
+        issuance.permitHash &&
         issuance.permitDeadline)
     ) {
       await updateIssuanceBinding(issuance, null, tx);

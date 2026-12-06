@@ -35,7 +35,7 @@ import {
 import {
   createMintReservation,
   getBlockchainAttestationByUserAndNetwork,
-  getMintReservation,
+  getLatestMintReservation,
   getOpenMintReservation,
 } from "@/lib/db/queries/attestation";
 import { reconcileChainState } from "@/lib/identity/validity/chain-reconciliation";
@@ -62,7 +62,8 @@ const REQUIRED_COMPLIANCE_ATTRIBUTES = ATTR.COMPLIANCE | ATTR.BLACKLIST;
 function mintView(mint: {
   id: string;
   networkId: string;
-  status: "pending" | "succeeded" | "reverted";
+  status: "pending" | "succeeded" | "reverted" | "failed";
+  failureReason: string | null;
   minedHash: string | null;
 }) {
   return {
@@ -70,6 +71,7 @@ function mintView(mint: {
     networkId: mint.networkId,
     status: mint.status,
     minedHash: mint.minedHash,
+    failureReason: mint.failureReason,
     explorerUrl: mint.minedHash
       ? getExplorerTxUrl(mint.networkId, mint.minedHash)
       : undefined,
@@ -170,7 +172,10 @@ export const compliantTokenRouter = router({
         ctx.userId,
         input.networkId
       );
-      if (attestation?.status !== "confirmed") {
+      if (
+        attestation?.status !== "confirmed" ||
+        attestation.revocationRequestedAt
+      ) {
         throw new TRPCError({
           code: "PRECONDITION_FAILED",
           message: "Register your identity on-chain before minting tokens",
@@ -263,15 +268,13 @@ export const compliantTokenRouter = router({
       return mintView(mint);
     }),
 
-  mintStatus: protectedProcedure
-    .input(z.object({ networkId: z.string(), id: z.string().optional() }))
-    .query(async ({ ctx, input }) => {
-      const mint = await getMintReservation(ctx.userId, input);
-      if (mint?.status === "pending") {
-        after(reconcileChainState);
-      }
-      return mint ? mintView(mint) : null;
-    }),
+  mintStatus: protectedProcedure.query(async ({ ctx }) => {
+    const mint = await getLatestMintReservation(ctx.userId);
+    if (mint?.status === "pending") {
+      after(reconcileChainState);
+    }
+    return mint ? mintView(mint) : null;
+  }),
 
   /**
    * Check if an address is attested on a network.

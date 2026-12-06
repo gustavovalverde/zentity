@@ -22,17 +22,7 @@ import {
   getAttestPermitMessage,
   identityRegistryAbi,
 } from "@zentity/contracts";
-import {
-  createWalletClient,
-  decodeFunctionData,
-  http,
-  keccak256,
-  parseEventLogs,
-  publicActions,
-  serializeSignature,
-  TransactionNotFoundError,
-  TransactionReceiptNotFoundError,
-} from "viem";
+import { createWalletClient, hashTypedData, http, publicActions } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 
 import { env } from "@/env";
@@ -54,13 +44,14 @@ import {
   AttestationEvidenceExpiryError,
   getAttestationPermitDeadline,
 } from "./permit-deadline";
-import { hashPermitSignature, toContractSignature } from "./signature";
+import { toContractSignature } from "./signature";
 
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
 
 interface PermitInput {
+  consentDigest: `0x${string}`;
   identityData: IdentityAttributesForAttestation;
   nonce: bigint;
   policyVersion: number;
@@ -72,6 +63,7 @@ interface PermitInput {
 export interface PermitResult {
   encryptedAttributes: EncryptedIdentityAttributes;
   permit: AttestPermitData;
+  permitHash: `0x${string}`;
 }
 
 export interface AttestationStatus {
@@ -85,77 +77,7 @@ export interface AttestationStatus {
   revision: bigint;
 }
 
-export interface TransactionStatus {
-  attestationId?: bigint;
-  blockHash?: `0x${string}`;
-  blockNumber?: number;
-  confirmed: boolean;
-  error?: string;
-  failed: boolean;
-}
-
-export interface OnChainConsentReceipt {
-  attributeMask: number;
-  deadline: number;
-  signature: `0x${string}`;
-}
-
-interface AttestationCall {
-  calldataDigest: `0x${string}`;
-  commitment: `0x${string}`;
-  consent: OnChainConsentReceipt | null;
-  deadline: number;
-  permitSignatureHash: `0x${string}`;
-}
-
-export function decodeAttestationCall(
-  input: `0x${string}`
-): AttestationCall | null {
-  try {
-    const decoded = decodeFunctionData({
-      abi: identityRegistryAbi,
-      data: input,
-    });
-    if (decoded.functionName !== "attestWithPermit") {
-      return null;
-    }
-    const [
-      permit,
-      consentV,
-      consentR,
-      consentS,
-      attributeMask,
-      consentDeadline,
-    ] = decoded.args;
-    return {
-      calldataDigest: keccak256(input),
-      commitment: permit.proofSetHash,
-      deadline: Number(permit.deadline),
-      permitSignatureHash: hashPermitSignature(permit),
-      consent:
-        consentV === 0
-          ? null
-          : {
-              attributeMask,
-              deadline: Number(consentDeadline),
-              signature: serializeSignature({
-                r: consentR,
-                s: consentS,
-                v: BigInt(consentV),
-              }),
-            },
-    };
-  } catch {
-    return null;
-  }
-}
-
 export interface IAttestationProvider {
-  checkTransaction(
-    txHash: string,
-    userAddress?: string
-  ): Promise<TransactionStatus>;
-  readonly config: NetworkConfig;
   getAttestationStatus(
     userAddress: string,
     atBlock?: bigint | `0x${string}`
@@ -171,117 +93,6 @@ export interface IAttestationProvider {
 
 export function toHexPrefixed(value: string): `0x${string}` {
   return (value.startsWith("0x") ? value : `0x${value}`) as `0x${string}`;
-}
-
-function isTransactionNotFoundError(error: unknown): boolean {
-  return (
-    error instanceof TransactionNotFoundError ||
-    error instanceof TransactionReceiptNotFoundError
-  );
-}
-
-export async function readAttestationReceipt(
-  client: Pick<
-    ReturnType<typeof createNetworkPublicClient>,
-    "getTransactionReceipt" | "getContractEvents" | "readContract"
-  >,
-  address: `0x${string}`,
-  txHash: string,
-  userAddress?: string,
-  expectedLog?: { blockHash: `0x${string}`; logIndex: number }
-): Promise<TransactionStatus> {
-  try {
-    const receipt = await client.getTransactionReceipt({
-      hash: txHash as `0x${string}`,
-    });
-
-    if (!receipt) {
-      return { confirmed: false, failed: false };
-    }
-
-    if (
-      receipt.transactionHash !== txHash ||
-      (expectedLog && expectedLog.blockHash !== receipt.blockHash)
-    ) {
-      throw new Error(
-        "Transaction receipt does not match the requested transaction or block"
-      );
-    }
-
-    if (receipt.status === "success") {
-      const eventsInReceipt = parseEventLogs({
-        abi: identityRegistryAbi,
-        eventName: "IdentityAttested",
-        logs: receipt.logs.filter(
-          (log) => log.address.toLowerCase() === address.toLowerCase()
-        ),
-      });
-      const event = eventsInReceipt.find(
-        (entry) =>
-          (expectedLog === undefined ||
-            entry.logIndex === expectedLog.logIndex) &&
-          (userAddress === undefined ||
-            entry.args.user.toLowerCase() === userAddress.toLowerCase())
-      );
-      let attestationId: bigint | undefined;
-      if (event && (expectedLog || eventsInReceipt.length === 1)) {
-        const registry = {
-          address,
-          abi: identityRegistryAbi,
-          blockHash: receipt.blockHash,
-        };
-        const [latestAttestationId, events] = await Promise.all([
-          client.readContract({
-            ...registry,
-            functionName: "latestAttestationId",
-            requireCanonical: true,
-          }),
-          client.getContractEvents({
-            ...registry,
-            eventName: "IdentityAttested",
-            strict: true,
-          }),
-        ]);
-
-        // The registry increments the counter once before each issuance log.
-        const laterIssuances = BigInt(
-          events.filter(
-            (log) => log.logIndex !== null && log.logIndex > event.logIndex
-          ).length
-        );
-        if (
-          latestAttestationId <= laterIssuances ||
-          events.some(
-            (log) => log.blockHash !== receipt.blockHash || log.removed
-          ) ||
-          !events.some(
-            (log) =>
-              log.logIndex === event.logIndex &&
-              log.transactionHash === receipt.transactionHash
-          )
-        ) {
-          throw new Error(
-            "Inconsistent registry issuance logs for the receipt block"
-          );
-        }
-        attestationId = latestAttestationId - laterIssuances;
-      }
-      return {
-        confirmed: true,
-        failed: false,
-        blockNumber: Number(receipt.blockNumber),
-        blockHash: receipt.blockHash,
-        ...(attestationId === undefined ? {} : { attestationId }),
-      };
-    }
-
-    return { confirmed: false, failed: true, error: "Transaction reverted" };
-  } catch (error) {
-    if (isTransactionNotFoundError(error)) {
-      return { confirmed: false, failed: false };
-    }
-    throw error;
-  }
 }
 
 export class AttestationProvider implements IAttestationProvider {
@@ -402,38 +213,30 @@ export class AttestationProvider implements IAttestationProvider {
       user,
       encryptedAttributes,
       proofSetHash: params.proofSetHash,
+      consentDigest: params.consentDigest,
       policyVersion: params.policyVersion,
       nonce: params.nonce,
       deadline,
     });
-    const signature = await client.account.signTypedData({
+    const typedPermit = {
       domain: getAttestPermitDomain(this.config.chainId, contractAddress),
       types: ATTEST_PERMIT_TYPES,
-      primaryType: "AttestPermit",
+      primaryType: "AttestPermit" as const,
       message,
-    });
+    };
+    const signature = await client.account.signTypedData(typedPermit);
 
     return {
       encryptedAttributes,
+      permitHash: hashTypedData(typedPermit),
       permit: {
         proofSetHash: message.proofSetHash,
+        consentDigest: message.consentDigest,
         policyVersion: message.policyVersion,
         deadline: Number(deadline),
         ...toContractSignature(signature),
       },
     };
-  }
-
-  checkTransaction(
-    txHash: string,
-    userAddress?: string
-  ): Promise<TransactionStatus> {
-    return readAttestationReceipt(
-      this.getWalletClient(),
-      this.getContractAddress(),
-      txHash,
-      userAddress
-    );
   }
 
   async getAttestationStatus(

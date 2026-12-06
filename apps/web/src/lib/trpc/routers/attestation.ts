@@ -13,16 +13,11 @@ import type { BlockchainAttestation } from "@/lib/db/schema/identity";
 import { TRPCError } from "@trpc/server";
 import {
   CONSENT_TYPES,
+  getAttestConsentDigest,
   getAttestPermitDomain,
   getConsentRevision,
-  identityRegistryAbi,
 } from "@zentity/contracts";
-import {
-  encodeFunctionData,
-  getAddress,
-  keccak256,
-  verifyTypedData,
-} from "viem";
+import { getAddress, verifyTypedData } from "viem";
 import z from "zod";
 
 import {
@@ -46,16 +41,14 @@ import {
   canCreateProvider,
   createProvider,
 } from "@/lib/blockchain/attestation/providers";
-import {
-  hashPermitSignature,
-  toContractSignature,
-} from "@/lib/blockchain/attestation/signature";
+import { toContractSignature } from "@/lib/blockchain/attestation/signature";
 import {
   getEnabledNetworks,
   getExplorerTxUrl,
   getNetworkById,
 } from "@/lib/blockchain/networks";
 import {
+  attestationDisplayStatus,
   getBlockchainAttestationById,
   getBlockchainAttestationByUserAndNetwork,
   getCurrentBlockchainAttestations,
@@ -108,8 +101,8 @@ function matchesIssuingRegistry(
 
 function attestationRefreshState(attestation: BlockchainAttestation) {
   return {
-    status: attestation.status,
-    ...(["pending", "submitted"].includes(attestation.status ?? "") && {
+    status: attestationDisplayStatus(attestation),
+    ...(attestation.status === "pending" && {
       pending: true,
     }),
     ...(attestation.status === "expired" && { error: EXPIRED_PERMIT_MESSAGE }),
@@ -198,7 +191,7 @@ export const attestationRouter = router({
           attestation: attestation
             ? {
                 id: attestation.id,
-                status: attestation.status,
+                status: attestationDisplayStatus(attestation),
                 txHash: attestation.txHash,
                 submissionHash: attestation.submissionHash,
                 submissionExplorerUrl,
@@ -235,8 +228,12 @@ export const attestationRouter = router({
         : undefined;
 
       return {
-        attested: attestation.status === "confirmed",
-        attestation: { ...attestation, explorerUrl },
+        attested: attestationDisplayStatus(attestation) === "confirmed",
+        attestation: {
+          ...attestation,
+          status: attestationDisplayStatus(attestation),
+          explorerUrl,
+        },
       };
     }),
 
@@ -336,7 +333,7 @@ export const attestationRouter = router({
         if (
           issuance?.userId === ctx.userId &&
           issuance.issuedVerificationId === model.verificationId &&
-          issuance.status === "confirmed"
+          attestationDisplayStatus(issuance) === "confirmed"
         ) {
           const txHash = issuance.txHash ?? undefined;
           return {
@@ -444,6 +441,14 @@ export const attestationRouter = router({
       );
 
       // Sign EIP-712 permit
+      const { v, r, s } = toContractSignature(consent.signature);
+      const consentDigest = getAttestConsentDigest({
+        v,
+        r,
+        s,
+        attributeMask: consent.attributeMask,
+        deadline: consent.deadline,
+      });
       const permitResult = await provider
         .signPermit({
           userAddress: input.walletAddress,
@@ -454,6 +459,7 @@ export const attestationRouter = router({
           policyVersion: ON_CHAIN_POLICY_VERSION,
           nonce: chainStatus.nonce,
           proofSetHash,
+          consentDigest,
           verificationExpiresAt: new Date(
             Math.min(Date.parse(verificationExpiresAt), consent.deadline * 1000)
           ).toISOString(),
@@ -465,30 +471,7 @@ export const attestationRouter = router({
           throw error;
         });
 
-      const { permit, encryptedAttributes } = permitResult;
-      const { v, r, s } = toContractSignature(consent.signature);
-      const calldataDigest = keccak256(
-        encodeFunctionData({
-          abi: identityRegistryAbi,
-          functionName: "attestWithPermit",
-          args: [
-            {
-              proofSetHash,
-              r: permit.r as `0x${string}`,
-              s: permit.s as `0x${string}`,
-              v: permit.v,
-              policyVersion: permit.policyVersion,
-              deadline: BigInt(permit.deadline),
-            },
-            v,
-            r,
-            s,
-            consent.attributeMask,
-            BigInt(consent.deadline),
-            encryptedAttributes,
-          ],
-        })
-      );
+      const { permit, encryptedAttributes, permitHash } = permitResult;
 
       if (
         !(await recordAttestationIssuance({
@@ -501,9 +484,10 @@ export const attestationRouter = router({
           verificationId: model.verificationId,
           commitment: proofSetHash,
           nonce: chainStatus.nonce,
-          permitSignatureHash: hashPermitSignature(permit),
+          permitHash,
           deadline: permit.deadline,
-          calldataDigest,
+          consentReceipt: consent.signature,
+          consentScope: `0x${consent.attributeMask.toString(16).padStart(2, "0")}`,
         }))
       ) {
         throw new TRPCError({
@@ -522,8 +506,8 @@ export const attestationRouter = router({
 
       return {
         issuanceId,
-        permit: permitResult.permit,
-        encryptedAttributes: permitResult.encryptedAttributes,
+        permit,
+        encryptedAttributes,
         networkConfig: {
           chainId: network.chainId,
           registryAddress: network.contracts.identityRegistry,

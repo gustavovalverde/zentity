@@ -257,12 +257,13 @@ describe("identity revocation cascade", () => {
         id: attestationId,
         userId,
         status: "confirmed",
-        permitSignatureHash: "0xfingerprint",
+        permitHash: "0xfingerprint",
         registryAddress: "0x0000000000000000000000000000000000000001",
         issuedCommitment: "0xcommitment",
         permitDeadline: 1_800_000_000,
         permitNonce: "0",
-        calldataDigest: "0xdigest",
+        consentReceipt: "0xconsent",
+        consentScope: "0x0c",
         confirmingBlockHash: "0xblock",
         blockNumber: 9,
         issuedVerificationId: bundle?.effectiveVerificationId,
@@ -288,7 +289,10 @@ describe("identity revocation cascade", () => {
       .where(eq(blockchainAttestations.userId, userId))
       .get();
     // No provider available in test env → status is revocation_pending
-    expect(attestation?.status).toBe("revocation_pending");
+    expect(attestation).toMatchObject({
+      status: "confirmed",
+      revocationRequestedAt: expect.any(String),
+    });
   });
 
   it("cancels pending CIBA requests without sending logout tokens", async () => {

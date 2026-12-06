@@ -7,16 +7,7 @@ import {
   identityRegistryAbi,
   identityRegistryMirrorAbi,
 } from "@zentity/contracts";
-import {
-  and,
-  desc,
-  eq,
-  inArray,
-  isNotNull,
-  isNull,
-  or,
-  sql,
-} from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { encodeFunctionData } from "viem";
 import { baseSepolia } from "viem/chains";
 
@@ -36,11 +27,11 @@ import {
   getEnabledNetworks,
   getViemChain,
 } from "@/lib/blockchain/networks";
-import { db } from "@/lib/db/connection";
+import { type DbExecutor, db } from "@/lib/db/connection";
 import { getCurrentMirrorComplianceLevel } from "@/lib/db/queries/attestation";
-import { isoTimestampNow } from "@/lib/db/schema/auth";
 import {
   blockchainAttestations,
+  liveIssuanceStatuses,
   registrarMintReservations,
   registrarTransactions,
 } from "@/lib/db/schema/identity";
@@ -57,22 +48,38 @@ interface FinalizedBlock {
   number: bigint;
 }
 
-interface MirrorCandidate {
+interface SourceHead {
   chainId: number;
   height: bigint;
+}
+
+interface MirrorCandidate {
   id: string;
+  version: number;
+}
+
+interface SourceVersion {
+  id: string;
+  status: string;
+  version: number;
+}
+
+function sourceChanged(expected: SourceVersion[], current: SourceVersion[]) {
+  return (
+    current.length !== expected.length ||
+    current.some(
+      (row, index) =>
+        row.id !== expected[index]?.id ||
+        row.version !== expected[index]?.version ||
+        row.status !== expected[index]?.status
+    )
+  );
 }
 
 interface MirrorObservation {
   generation: bigint;
   height: bigint;
 }
-
-const revocable = [
-  "revocation_pending",
-  "revoked",
-  "calldata_mismatch",
-] as const;
 
 export async function reconcileRegistryAccount(
   client: RegistrarClient,
@@ -118,7 +125,10 @@ export async function reconcileRegistryAccount(
     (row) => row.chainAttestationId === String(activeId)
   );
   const detached = rows.filter(
-    (row) => row.userId === null && row.chainAttestationId !== String(activeId)
+    (row) =>
+      row.userId === null &&
+      (row.status === "revoked" || row.status === "superseded") &&
+      row.chainAttestationId !== String(activeId)
   );
   const mirror =
     detached.length && readMirror
@@ -133,34 +143,6 @@ export async function reconcileRegistryAccount(
     if (mirror) {
       await assertFinalizedHead(baseSepolia.id, mirror.height, tx);
     }
-    for (const row of rows) {
-      if (row.id === active?.id) {
-        continue;
-      }
-      const id = eq(blockchainAttestations.id, row.id);
-      if (row.status === "confirmed") {
-        await tx
-          .update(blockchainAttestations)
-          .set({ status: "superseded" })
-          .where(and(id, eq(blockchainAttestations.status, "confirmed")))
-          .run();
-      } else if (row.status === "revocation_pending") {
-        await tx
-          .update(blockchainAttestations)
-          .set({ status: "revoked", revokedAt: isoTimestampNow })
-          .where(
-            and(id, eq(blockchainAttestations.status, "revocation_pending"))
-          )
-          .run();
-      } else if (row.status === "calldata_mismatch" && !row.revokedAt) {
-        await tx
-          .update(blockchainAttestations)
-          .set({ revokedAt: isoTimestampNow })
-          .where(id)
-          .run();
-      }
-    }
-
     for (const row of detached) {
       if (readMirror && !mirror) {
         continue;
@@ -211,7 +193,8 @@ export async function reconcileRegistryAccount(
         .where(
           and(
             eq(blockchainAttestations.id, row.id),
-            isNull(blockchainAttestations.userId)
+            isNull(blockchainAttestations.userId),
+            inArray(blockchainAttestations.status, ["revoked", "superseded"])
           )
         )
         .run();
@@ -221,12 +204,16 @@ export async function reconcileRegistryAccount(
       return null;
     }
     const current = await tx
-      .select({ status: blockchainAttestations.status })
+      .select({
+        status: blockchainAttestations.status,
+        version: blockchainAttestations.version,
+        revocationRequestedAt: blockchainAttestations.revocationRequestedAt,
+      })
       .from(blockchainAttestations)
       .where(eq(blockchainAttestations.id, active.id))
       .get();
-    return current?.status === "confirmed"
-      ? { id: active.id, chainId: client.chain.id, height: block.number }
+    return current?.status === "confirmed" && !current.revocationRequestedAt
+      ? { id: active.id, version: current.version }
       : null;
   });
 
@@ -244,7 +231,7 @@ export async function reconcileRegistryAccount(
         .where(
           and(
             eq(blockchainAttestations.id, active.id),
-            inArray(blockchainAttestations.status, revocable)
+            isNotNull(blockchainAttestations.revocationRequestedAt)
           )
         )
         .get();
@@ -270,36 +257,53 @@ export async function reconcileRegistryAccount(
   return candidate;
 }
 
+function mirrorSources(wallet: Address, executor: DbExecutor = db) {
+  return executor
+    .select()
+    .from(blockchainAttestations)
+    .where(
+      and(
+        sql`lower(${blockchainAttestations.walletAddress}) = ${wallet.toLowerCase()}`,
+        inArray(blockchainAttestations.status, liveIssuanceStatuses)
+      )
+    )
+    .orderBy(asc(blockchainAttestations.id))
+    .all();
+}
+
 export async function reconcileMirrorAccount(
   client: RegistrarClient,
   registry: Address,
   block: FinalizedBlock,
   wallet: Address,
-  candidates: MirrorCandidate[]
+  candidates: MirrorCandidate[],
+  sourceHeads: SourceHead[],
+  observedSource?: SourceVersion[]
 ) {
   await reconcileRegistrarAccount(client, wallet, block.number, async () => {
-    for (const candidate of candidates) {
-      await assertFinalizedHead(candidate.chainId, candidate.height);
+    const source = await mirrorSources(wallet);
+    if (observedSource && sourceChanged(observedSource, source)) {
+      throw new Error("Mirror sources changed during registry observation");
     }
-    const desired = candidates.length
-      ? await db
-          .select()
-          .from(blockchainAttestations)
-          .where(
-            and(
-              inArray(
-                blockchainAttestations.id,
-                candidates.map(({ id }) => id)
-              ),
-              eq(blockchainAttestations.status, "confirmed")
-            )
-          )
-          .orderBy(
-            desc(blockchainAttestations.confirmedAt),
-            desc(blockchainAttestations.id)
-          )
-          .get()
-      : null;
+    const eligible = candidates.map((candidate) => {
+      const row = source.find(({ id }) => id === candidate.id);
+      if (
+        !(
+          row?.status === "confirmed" &&
+          row.version === candidate.version &&
+          !row.revocationRequestedAt
+        )
+      ) {
+        throw new Error("Mirror source issuance changed during reconciliation");
+      }
+      return row;
+    });
+    eligible.sort(
+      (left, right) =>
+        (right.confirmedAt ?? "").localeCompare(left.confirmedAt ?? "") ||
+        right.id.localeCompare(left.id)
+    );
+    const desired = eligible[0];
     const level = desired?.userId
       ? await getCurrentMirrorComplianceLevel(desired.userId)
       : null;
@@ -311,12 +315,26 @@ export async function reconcileMirrorAccount(
       level,
       desired?.mirrorGeneration
     );
-    for (const candidate of candidates) {
-      await assertFinalizedHead(candidate.chainId, candidate.height);
+    if (!call) {
+      return null;
     }
-    return call && level !== null && desired
-      ? { ...call, mirrorIssuanceId: desired.id }
-      : call;
+    return {
+      ...call,
+      mirrorIssuanceId: level === null ? undefined : desired?.id,
+      mirrorSourceHeights: sourceHeads.map(({ chainId, height }) => ({
+        chainId,
+        height: Number(height),
+      })),
+      validateReservation: async (tx: DbExecutor) => {
+        for (const head of sourceHeads) {
+          await assertFinalizedHead(head.chainId, head.height, tx);
+        }
+        const current = await mirrorSources(wallet, tx);
+        if (sourceChanged(source, current)) {
+          throw new Error("Mirror source issuance changed before reservation");
+        }
+      },
+    };
   });
 }
 
@@ -402,8 +420,9 @@ async function reconcileNetwork(
         eq(blockchainAttestations.chainId, network.chainId),
         isNotNull(blockchainAttestations.chainAttestationId),
         or(
-          inArray(blockchainAttestations.status, revocable),
-          eq(blockchainAttestations.status, "confirmed")
+          inArray(blockchainAttestations.status, liveIssuanceStatuses),
+          isNull(blockchainAttestations.userId),
+          isNotNull(blockchainAttestations.revocationRequestedAt)
         )
       )
     )
@@ -459,6 +478,7 @@ async function reconcileNetwork(
     }
   }
   await reconcileMints(client, network.id, block);
+  return { chainId: client.chain.id, height: block.number };
 }
 
 async function runReconciliation() {
@@ -502,12 +522,34 @@ async function runReconciliation() {
         }
       : undefined;
 
+  const observedSources = new Map<string, SourceVersion[]>();
+  if (mirrorClient) {
+    const rows = await db
+      .select({
+        wallet: sql<string>`lower(${blockchainAttestations.walletAddress})`,
+        id: blockchainAttestations.id,
+        version: blockchainAttestations.version,
+        status: blockchainAttestations.status,
+      })
+      .from(blockchainAttestations)
+      .where(inArray(blockchainAttestations.status, liveIssuanceStatuses))
+      .orderBy(asc(blockchainAttestations.id))
+      .all();
+    for (const { wallet, ...row } of rows) {
+      const current = observedSources.get(wallet) ?? [];
+      current.push(row);
+      observedSources.set(wallet, current);
+    }
+  }
   const candidates = new Map<string, MirrorCandidate[]>();
   const uncertain = new Set<string>();
+  const sourceHeads: SourceHead[] = [];
   let registryUnavailable = false;
   for (const network of getEnabledNetworks()) {
     try {
-      await reconcileNetwork(network, candidates, uncertain, readMirror);
+      sourceHeads.push(
+        await reconcileNetwork(network, candidates, uncertain, readMirror)
+      );
     } catch (error) {
       registryUnavailable = true;
       logError(error, {
@@ -542,7 +584,9 @@ async function runReconciliation() {
           registry,
           block,
           address as Address,
-          candidates.get(address) ?? []
+          candidates.get(address) ?? [],
+          sourceHeads,
+          observedSources.get(address) ?? []
         );
       } catch (error) {
         logError(error, { path: "validity.mirror-reconciliation" });

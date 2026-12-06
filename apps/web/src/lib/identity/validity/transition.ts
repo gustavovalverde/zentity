@@ -1,6 +1,5 @@
 import "server-only";
 
-import type { OnChainConsentReceipt } from "@/lib/blockchain/attestation/providers";
 import type {
   IdentityValidityEvent,
   ValidityEventKind,
@@ -8,7 +7,7 @@ import type {
   ValidityTransitionSource,
 } from "@/lib/db/schema/identity";
 
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { getAddress } from "viem";
 
 import { type DbExecutor, db } from "@/lib/db/connection";
@@ -177,7 +176,6 @@ function drainValidityEvent(eventId: string, operation: string): void {
 export async function recordChainAttestationConfirmed(
   args: AttestationReceipt & {
     attestation: BlockchainAttestation;
-    consent: OnChainConsentReceipt | null;
   },
   tx: DbExecutor
 ) {
@@ -190,22 +188,22 @@ export async function recordChainAttestationConfirmed(
     return { status: "unmatched", eventCreated: false } as const;
   }
   if (!(bound.userId && bound.issuedVerificationId)) {
-    return { status: "revocation_pending", eventCreated: false } as const;
-  }
-  if (!args.calldataDigest || bound.calldataDigest !== args.calldataDigest) {
     await tx
       .update(blockchainAttestations)
-      .set({ status: "calldata_mismatch" })
+      .set({
+        status: "confirmed",
+        revocationRequestedAt: bound.revocationRequestedAt ?? isoTimestampNow,
+        version: sql`${blockchainAttestations.version} + 1`,
+      })
       .where(eq(blockchainAttestations.id, bound.id))
       .run();
-    return { status: "calldata_mismatch", eventCreated: false } as const;
+    return { status: "revocation_pending", eventCreated: false } as const;
   }
   const result = await finishAttestationConfirmation(
     bound,
     bound.userId,
     bound.issuedVerificationId,
-    tx,
-    args.consent
+    tx
   );
   return { status: result.status, eventCreated: Boolean(result.event) };
 }
@@ -214,8 +212,7 @@ async function finishAttestationConfirmation(
   issued: BlockchainAttestation,
   userId: string,
   verificationId: string,
-  tx: DbExecutor,
-  consent?: OnChainConsentReceipt | null
+  tx: DbExecutor
 ) {
   const [snapshot, verification, link] = await Promise.all([
     getIdentityValiditySnapshot(userId, tx),
@@ -244,7 +241,7 @@ async function finishAttestationConfirmation(
     );
   }
   const shouldRevoke =
-    issued.status === "revocation_pending" ||
+    issued.revocationRequestedAt !== null ||
     snapshot.validityStatus === "revoked" ||
     verification?.status !== "verified" ||
     verification.userId !== userId ||
@@ -253,12 +250,12 @@ async function finishAttestationConfirmation(
   await tx
     .update(blockchainAttestations)
     .set({
-      status,
+      status: "confirmed",
       confirmedAt: isoTimestampNow,
-      consentReceipt: consent?.signature ?? null,
-      consentScope: consent
-        ? `0x${consent.attributeMask.toString(16).padStart(2, "0")}`
+      revocationRequestedAt: shouldRevoke
+        ? (issued.revocationRequestedAt ?? isoTimestampNow)
         : null,
+      version: sql`${blockchainAttestations.version} + 1`,
     })
     .where(eq(blockchainAttestations.id, issued.id))
     .run();

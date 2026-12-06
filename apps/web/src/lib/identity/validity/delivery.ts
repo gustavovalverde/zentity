@@ -7,7 +7,17 @@ import type {
   ValidityDeliveryTarget,
 } from "@/lib/db/schema/identity";
 
-import { and, desc, eq, exists, inArray, lte, or } from "drizzle-orm";
+import {
+  and,
+  desc,
+  eq,
+  exists,
+  inArray,
+  isNull,
+  lte,
+  or,
+  sql,
+} from "drizzle-orm";
 
 import { type DbExecutor, db } from "@/lib/db/connection";
 import {
@@ -92,16 +102,16 @@ async function markDesiredRegistryRevocation(
   if (applies) {
     await executor
       .update(blockchainAttestations)
-      .set({ status: "revocation_pending" })
+      .set({
+        revocationRequestedAt: event.createdAt,
+        version: sql`${blockchainAttestations.version} + 1`,
+      })
       .where(
         and(
           eq(blockchainAttestations.userId, event.userId),
           applies,
-          inArray(blockchainAttestations.status, [
-            "pending",
-            "submitted",
-            "confirmed",
-          ])
+          inArray(blockchainAttestations.status, ["pending", "confirmed"]),
+          isNull(blockchainAttestations.revocationRequestedAt)
         )
       )
       .run();
