@@ -24,6 +24,7 @@ import {
   isNullifierUsedByOtherUser,
   reconcileIdentityBundle,
   resolveDedupKeyForUser,
+  updateIdentityBundleFheStatus,
 } from "@/lib/db/queries/identity";
 import {
   getEncryptedAttributeTypesByUserId,
@@ -245,12 +246,10 @@ export const passportChipRouter = router({
       const previousChip = isChipVerified(existingVerification)
         ? existingVerification
         : null;
-      const fheTypes = previousChip
-        ? await getEncryptedAttributeTypesByUserId(userId, {
-            keyId: bundle.fheKeyId,
-          })
-        : [];
-      const fheComplete = isFheComplete(fheTypes);
+      const fheTypes = await getEncryptedAttributeTypesByUserId(userId, {
+        keyId: bundle.fheKeyId,
+      });
+      const fheComplete = isFheComplete(fheTypes, "nfc_chip");
 
       // A retry can restore the vault or finish encryption with the same passport.
       if (
@@ -447,7 +446,14 @@ export const passportChipRouter = router({
         });
       }
 
-      if (!(fheComplete && fheTypes.includes("compliance_level"))) {
+      if (!fheComplete) {
+        if (bundle.fheError) {
+          await updateIdentityBundleFheStatus({
+            userId,
+            fheStatus: "pending",
+            fheKeyId: bundle.fheKeyId,
+          });
+        }
         scheduleFheEncryption({
           userId,
           dobDays: dobToDaysSince1900(birthdate) ?? null,
@@ -485,9 +491,10 @@ export const passportChipRouter = router({
           keyId: bundle.fheKeyId,
         })
       : [];
+    const fheComplete = isFheComplete(fheTypes, "nfc_chip");
     return {
-      fheComplete: isFheComplete(fheTypes),
-      fheError: bundle?.fheError ?? null,
+      fheComplete,
+      fheError: fheComplete ? null : (bundle?.fheError ?? null),
       profileSecretStored,
     };
   }),

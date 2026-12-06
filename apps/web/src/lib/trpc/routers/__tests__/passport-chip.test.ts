@@ -219,7 +219,7 @@ describe("passportChip.submitResult", () => {
     });
     mockConsumeIdentityVerificationSession.mockResolvedValue(undefined);
     mockGetIdentityBundleByUserId.mockResolvedValue(bundleWithFhe);
-    mockGetEncryptedAttributeTypes.mockResolvedValue(completeFheAttributes);
+    mockGetEncryptedAttributeTypes.mockResolvedValue([]);
     mockGetAccountIdentity.mockResolvedValue({
       bundle: bundleWithFhe,
       effectiveVerification: null,

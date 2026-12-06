@@ -214,16 +214,20 @@ export function deriveComplianceFromChecks(
   };
 }
 
-/**
- * FHE encryption is complete once a date-of-birth attribute and the liveness
- * score have both been encrypted.
- */
-export function isFheComplete(attributeTypes: string[]): boolean {
+const NFC_FHE_ATTRIBUTES = ["dob_days", "liveness_score", "compliance_level"];
+
+/** OCR also accepts the legacy birth-year ciphertext. */
+export function isFheComplete(
+  attributeTypes: string[],
+  method: VerificationMethod = null
+): boolean {
+  if (method === "nfc_chip") {
+    return NFC_FHE_ATTRIBUTES.every((type) => attributeTypes.includes(type));
+  }
   const hasDob =
     attributeTypes.includes("birth_year_offset") ||
     attributeTypes.includes("dob_days");
-  const hasLiveness = attributeTypes.includes("liveness_score");
-  return hasDob && hasLiveness;
+  return hasDob && attributeTypes.includes("liveness_score");
 }
 
 // ─── Method-specific check derivation ──────────────────────────────

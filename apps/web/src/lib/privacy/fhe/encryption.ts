@@ -128,7 +128,10 @@ async function runFheEncryption(
         shouldEncryptCompliance;
 
       if (!needsEncryption) {
-        const complete = isFheComplete(currentAttributeTypes);
+        const complete = isFheComplete(
+          currentAttributeTypes,
+          verificationStatus.identity.method
+        );
         await updateIdentityBundleFheStatus({
           userId,
           fheStatus:
@@ -217,7 +220,10 @@ async function runFheEncryption(
           );
           const completionStatus =
             verificationStatus.identity.verified &&
-            isFheComplete(finalAttributeTypes)
+            isFheComplete(
+              finalAttributeTypes,
+              verificationStatus.identity.method
+            )
               ? "complete"
               : "pending";
           await updateIdentityBundleFheStatus(

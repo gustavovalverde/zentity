@@ -328,6 +328,14 @@ export function ZkPassportFlow({ onComplete }: Readonly<ZkPassportFlowProps>) {
       return;
     }
 
+    if (status?.fheError) {
+      setErrorMessage(
+        "We couldn’t finish encrypting your verification data. Try again with the same passport."
+      );
+      setStage("error");
+      return;
+    }
+
     if (status) {
       if (!(status.profileSecretStored || vaultSkippedRef.current)) {
         setStage("vault_pending");
@@ -338,24 +346,10 @@ export function ZkPassportFlow({ onComplete }: Readonly<ZkPassportFlowProps>) {
         setStage("success");
         return;
       }
-
-      if (status.fheError) {
-        setErrorMessage(
-          `Encryption failed: ${status.fheError}. Please try again.`
-        );
-        setStage("error");
-        return;
-      }
     }
 
-    if (fhePollAttempts < FHE_POLL_MAX_ATTEMPTS) {
-      return;
-    }
-
-    if (vaultSkippedRef.current) {
-      setStage("success");
-    } else {
-      setStage("vault_pending");
+    if (fhePollAttempts >= FHE_POLL_MAX_ATTEMPTS) {
+      setStage("finalization_timeout");
     }
   }, [fheStatusQuery.data, fhePollAttempts, stage]);
 
@@ -544,6 +538,10 @@ export function ZkPassportFlow({ onComplete }: Readonly<ZkPassportFlowProps>) {
         )}
       </div>
     );
+  }
+
+  if (stage === "finalization_timeout") {
+    return <StatusDisplay onRetry={enterFinalizing} stage={stage} />;
   }
 
   if (stage === "error" || stage === "timeout") {

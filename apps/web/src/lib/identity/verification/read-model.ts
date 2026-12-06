@@ -377,7 +377,10 @@ export const getVerificationReadModel = cache(
       checks,
       proofs,
       bundle: buildBundle(bundle),
-      fhe: { complete: isFheComplete(fheTypes), attributeTypes: fheTypes },
+      fhe: {
+        complete: isFheComplete(fheTypes, method),
+        attributeTypes: fheTypes,
+      },
       vault: { hasProfileSecret: profileExists },
       onChainAttested: attested,
       needsDocumentReprocessing:
