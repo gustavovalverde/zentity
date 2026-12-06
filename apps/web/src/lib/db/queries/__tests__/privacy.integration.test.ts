@@ -12,10 +12,10 @@ import {
   getLatestEncryptedAttributeByUserAndType,
   getLatestSignedClaimByUserTypeAndVerification,
   getProofSessionById,
-  insertEncryptedAttribute,
   insertProofArtifact,
   insertSignedClaim,
   updateEncryptedSecretMetadata,
+  upsertEncryptedAttribute,
   upsertSecretWrapper,
 } from "@/lib/db/queries/privacy";
 import {
@@ -76,7 +76,7 @@ describe("crypto queries", () => {
     );
     expect(latestClaim?.claimPayload).toBe('{"result":2}');
 
-    await insertEncryptedAttribute({
+    await upsertEncryptedAttribute({
       id: crypto.randomUUID(),
       userId,
       source: "web2_tfhe",
@@ -105,7 +105,7 @@ describe("crypto queries", () => {
     const userId = await createTestUser();
     const id = crypto.randomUUID();
 
-    await insertEncryptedAttribute({
+    await upsertEncryptedAttribute({
       id,
       userId,
       source: "web2_tfhe",
@@ -130,7 +130,7 @@ describe("crypto queries", () => {
     const userId = await createTestUser();
     const id = crypto.randomUUID();
 
-    await insertEncryptedAttribute({
+    await upsertEncryptedAttribute({
       id,
       userId,
       source: "web2_tfhe",

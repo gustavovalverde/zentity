@@ -371,12 +371,18 @@ export async function getProofTypesByUserVerificationAndSession(
 
 export async function getEncryptedAttributeTypesByUserId(
   userId: string,
+  options?: { keyId: string },
   executor: DbExecutor = db
 ): Promise<string[]> {
   const rows = await executor
     .select({ attributeType: encryptedAttributes.attributeType })
     .from(encryptedAttributes)
-    .where(eq(encryptedAttributes.userId, userId))
+    .where(
+      and(
+        eq(encryptedAttributes.userId, userId),
+        options ? eq(encryptedAttributes.keyId, options.keyId) : undefined
+      )
+    )
     .groupBy(encryptedAttributes.attributeType)
     .orderBy(encryptedAttributes.attributeType)
     .all();
@@ -483,7 +489,7 @@ export async function insertProofArtifact(
   await executor.insert(proofArtifacts).values(data).run();
 }
 
-export async function insertEncryptedAttribute(
+export async function upsertEncryptedAttribute(
   data: Omit<NewEncryptedAttribute, "createdAt" | "ciphertextHash">,
   executor: DbExecutor = db
 ): Promise<void> {
@@ -492,17 +498,24 @@ export async function insertEncryptedAttribute(
     data.userId,
     data.attributeType
   );
+  const values = {
+    source: data.source,
+    ciphertext: data.ciphertext,
+    ciphertextHash,
+    keyId: data.keyId ?? null,
+    encryptionTimeMs: data.encryptionTimeMs ?? null,
+  };
   await executor
     .insert(encryptedAttributes)
     .values({
       id: data.id,
       userId: data.userId,
-      source: data.source,
       attributeType: data.attributeType,
-      ciphertext: data.ciphertext,
-      ciphertextHash,
-      keyId: data.keyId ?? null,
-      encryptionTimeMs: data.encryptionTimeMs ?? null,
+      ...values,
+    })
+    .onConflictDoUpdate({
+      target: [encryptedAttributes.userId, encryptedAttributes.attributeType],
+      set: { ...values, createdAt: isoTimestampNow },
     })
     .run();
 }

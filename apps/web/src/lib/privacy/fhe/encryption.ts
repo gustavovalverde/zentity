@@ -11,8 +11,7 @@ import {
 } from "@/lib/db/queries/identity";
 import {
   getEncryptedAttributeTypesByUserId,
-  getLatestEncryptedAttributeByUserAndType,
-  insertEncryptedAttribute,
+  upsertEncryptedAttribute,
 } from "@/lib/db/queries/privacy";
 import {
   complianceOnchainTier,
@@ -54,22 +53,6 @@ const transientDobDays = new Map<string, number>();
 const transientDobDaysTtl = new Map<string, ReturnType<typeof setTimeout>>();
 const TRANSIENT_DOB_TTL_MS = 5 * 60 * 1000; // 5 minutes
 
-function shouldEncryptWithKey(
-  existing: { keyId: string | null } | null,
-  keyId: string
-): boolean {
-  if (!existing) {
-    return true;
-  }
-  if (existing.keyId && existing.keyId !== keyId) {
-    return true;
-  }
-  if (!existing.keyId && keyId) {
-    return true;
-  }
-  return false;
-}
-
 async function runFheEncryption(
   userId: string,
   context: Omit<FheEncryptionSchedule, "userId"> | undefined
@@ -107,13 +90,10 @@ async function runFheEncryption(
         ? complianceOnchainTier(verificationStatus)
         : null;
 
-      // Parallelize independent attribute lookups
-      const [existingDobDays, existingLivenessScore, existingCompliance] =
-        await Promise.all([
-          getLatestEncryptedAttributeByUserAndType(userId, "dob_days"),
-          getLatestEncryptedAttributeByUserAndType(userId, "liveness_score"),
-          getLatestEncryptedAttributeByUserAndType(userId, "compliance_level"),
-        ]);
+      const currentAttributeTypes = await getEncryptedAttributeTypesByUserId(
+        userId,
+        { keyId }
+      );
 
       // DOB days: bounded integer (base 1900-01-01).
       const hasDobDaysValue =
@@ -123,14 +103,14 @@ async function runFheEncryption(
         dobDays <= 150_000;
 
       const shouldEncryptDobDays =
-        hasDobDaysValue && shouldEncryptWithKey(existingDobDays, keyId);
+        hasDobDaysValue && !currentAttributeTypes.includes("dob_days");
       const shouldEncryptLivenessScore =
         typeof livenessScore === "number" &&
         Number.isFinite(livenessScore) &&
-        shouldEncryptWithKey(existingLivenessScore, keyId);
+        !currentAttributeTypes.includes("liveness_score");
       const shouldEncryptCompliance =
         complianceLevel !== null &&
-        shouldEncryptWithKey(existingCompliance, keyId);
+        !currentAttributeTypes.includes("compliance_level");
 
       span.setAttribute("fhe.request_dob_days", shouldEncryptDobDays);
       span.setAttribute(
@@ -148,18 +128,18 @@ async function runFheEncryption(
         shouldEncryptCompliance;
 
       if (!needsEncryption) {
-        const missingInputs = !(hasDobDaysValue || existingDobDays);
+        const complete = isFheComplete(currentAttributeTypes);
         await updateIdentityBundleFheStatus({
           userId,
           fheStatus:
-            verificationStatus.identity.verified && !missingInputs
+            verificationStatus.identity.verified && complete
               ? "complete"
               : "pending",
           fheError: null,
           fheKeyId: keyId,
         });
         span.setAttribute("fhe.encryption_skipped", true);
-        span.setAttribute("fhe.inputs_missing", missingInputs);
+        span.setAttribute("fhe.inputs_missing", !complete);
         return;
       }
 
@@ -215,7 +195,7 @@ async function runFheEncryption(
               missingCiphertexts.push(attributeType);
               continue;
             }
-            await insertEncryptedAttribute(
+            await upsertEncryptedAttribute(
               {
                 id: crypto.randomUUID(),
                 userId,
@@ -232,6 +212,7 @@ async function runFheEncryption(
           const incomplete = missingCiphertexts.length > 0;
           const finalAttributeTypes = await getEncryptedAttributeTypesByUserId(
             userId,
+            { keyId },
             tx
           );
           const completionStatus =

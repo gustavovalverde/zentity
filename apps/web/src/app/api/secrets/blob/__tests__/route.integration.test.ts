@@ -8,16 +8,20 @@ import { after } from "next/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { env } from "@/env";
+import { getAccountAssurance } from "@/lib/assurance/posture";
 import { db } from "@/lib/db/connection";
 import { deleteExpiredAnonymousUsers } from "@/lib/db/queries/auth";
 import { deleteIdentityData } from "@/lib/db/queries/identity";
+import { updateEncryptedSecretMetadata } from "@/lib/db/queries/privacy";
 import { users } from "@/lib/db/schema/auth";
 import { identityBundles } from "@/lib/db/schema/identity";
 import {
+  credentialBindingCommitments,
   encryptedAttributes,
   encryptedSecrets,
   pendingSecretUploads,
 } from "@/lib/db/schema/privacy";
+import { computeInitialStep } from "@/lib/identity/verification/steps";
 import { encryptBatchFhe } from "@/lib/privacy/fhe/backend";
 import { scheduleFheEncryption } from "@/lib/privacy/fhe/encryption";
 import {
@@ -25,6 +29,9 @@ import {
   secretBlobExists,
 } from "@/lib/privacy/secrets/storage.server";
 import { sweepUnclaimedSecretUploads } from "@/lib/privacy/secrets/uploads.server";
+import { verifyZkPassportProofs } from "@/lib/privacy/zk/zkpassport-verifier";
+import { identityRouter } from "@/lib/trpc/routers/identity";
+import { passportChipRouter } from "@/lib/trpc/routers/passport-chip";
 import { secretsRouter } from "@/lib/trpc/routers/secrets";
 import {
   createTestSession,
@@ -43,6 +50,9 @@ vi.mock("@/lib/auth/resource-auth", () => ({
 
 vi.mock("@/lib/email/transport", () => ({ sendEmail: vi.fn() }));
 vi.mock("@/lib/privacy/fhe/backend", { spy: true });
+vi.mock("@/lib/privacy/zk/zkpassport-verifier", () => ({
+  verifyZkPassportProofs: vi.fn(),
+}));
 vi.mock("next/server", { spy: true });
 
 const APP = "http://localhost:3000";
@@ -82,8 +92,8 @@ async function newUpload(userId: string, secretType = "fhe_keys") {
   };
 }
 
-async function caller(userId: string) {
-  return secretsRouter.createCaller({
+async function callerContext(userId: string) {
+  return {
     authContext: null,
     authenticatedWith: "session_cookie",
     flowId: null,
@@ -94,7 +104,11 @@ async function caller(userId: string) {
       user: { id: userId, email: `${userId}@example.com` },
       session: { id: (await createTestSession(userId)).sessionId },
     } as unknown as Session,
-  });
+  } as const;
+}
+
+async function caller(userId: string) {
+  return secretsRouter.createCaller(await callerContext(userId));
 }
 
 async function storeLegacySecret(userId: string): Promise<string> {
@@ -344,6 +358,128 @@ describe("secret blob uploads", () => {
       owner.getSecretBundle({ secretType: "profile" })
     ).resolves.toMatchObject({ secret: null });
     await expect(secretBlobExists(profile.blobRef)).resolves.toBe(false);
+  });
+
+  it("restores chip assurance after replacing and re-enrolling the vault", async () => {
+    const ctx = await callerContext(userId);
+    const owner = secretsRouter.createCaller(ctx);
+    const identity = identityRouter.createCaller(ctx);
+    const chip = passportChipRouter.createCaller(ctx);
+    const jobs: (() => unknown)[] = [];
+    vi.mocked(after).mockImplementation((task) => {
+      if (typeof task === "function") {
+        jobs.push(task);
+      }
+    });
+    vi.mocked(encryptBatchFhe).mockResolvedValue({
+      dobDaysCiphertext: CIPHERTEXT,
+      livenessScoreCiphertext: CIPHERTEXT,
+      complianceLevelCiphertext: CIPHERTEXT,
+    });
+    vi.mocked(verifyZkPassportProofs).mockResolvedValue({
+      verified: true,
+      chipNullifier: crypto.randomUUID(),
+      chipNullifierType: undefined,
+      queryResultErrors: undefined,
+      verificationTimeMs: 1,
+    });
+
+    const enroll = async (secretId: string, fheKeyId: string) => {
+      await updateEncryptedSecretMetadata({
+        userId,
+        secretId,
+        secretType: "fhe_keys",
+        metadata: { keyId: fheKeyId },
+      });
+      await db.insert(credentialBindingCommitments).values({
+        userId,
+        secretId,
+        credentialKind: "opaque",
+        credentialId: "opaque",
+        commitment: "fixture",
+      });
+      await identity.setFheStatus({
+        secretId,
+        fheKeyId,
+        fheStatus: "complete",
+      });
+    };
+    const submit = async () => {
+      const session = await chip.createSession();
+      return chip.submitResult({
+        verificationSessionId: session.verificationSessionId,
+        requestId: crypto.randomUUID(),
+        proofs: [],
+        result: {
+          bind: { custom_data: session.proofBinding },
+          birthdate: { disclose: { result: "1990-05-15" } },
+          nationality: { disclose: { result: "USA" } },
+        },
+      });
+    };
+    const storeProfile = async (vaultRootId: string) =>
+      owner.storeSecret({
+        ...(await newUpload(userId, "profile")),
+        secretType: "profile",
+        credentialId: "vault",
+        kekSource: "vault",
+        vaultRootId,
+      });
+
+    const root = await newUpload(userId);
+    await owner.storeSecret(root);
+    await enroll(root.secretId, "old-key");
+    const initial = await submit();
+    await jobs.shift()?.();
+    await storeProfile(root.secretId);
+    expect((await getAccountAssurance(userId)).tier).toBe(3);
+
+    const replacement = await newUpload(userId);
+    await owner.storeSecret({
+      ...replacement,
+      replaceVaultRootId: root.secretId,
+    });
+    const replaced = await getAccountAssurance(userId);
+    expect(replaced.tier).toBe(0);
+    expect(
+      computeInitialStep(replaced, {
+        hasEnrollment: false,
+        zkPassportEnabled: true,
+      })?.step
+    ).toBe("enrollment");
+
+    await enroll(replacement.secretId, "new-key");
+    const reenrolled = await getAccountAssurance(userId);
+    expect(reenrolled.tier).toBe(1);
+    expect(reenrolled.details.chipVerified).toBe(true);
+    expect(
+      computeInitialStep(reenrolled, {
+        hasEnrollment: true,
+        zkPassportEnabled: true,
+      })?.step
+    ).toBe("method");
+    await expect(chip.status()).resolves.toMatchObject({ fheComplete: false });
+
+    const retry = await submit();
+    expect(retry.verificationId).toBe(initial.verificationId);
+    expect(jobs).toHaveLength(1);
+    await storeProfile(replacement.secretId);
+    await jobs.shift()?.();
+
+    expect(encryptBatchFhe).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        keyId: "new-key",
+        dobDays: expect.any(Number),
+        livenessScore: 1,
+        complianceLevel: expect.any(Number),
+      })
+    );
+    await expect(chip.status()).resolves.toEqual({
+      fheComplete: true,
+      fheError: null,
+      profileSecretStored: true,
+    });
+    expect((await getAccountAssurance(userId)).tier).toBe(3);
   });
 
   it("drops FHE results that arrive after the root is replaced", async () => {

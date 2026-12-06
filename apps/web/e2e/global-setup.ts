@@ -918,7 +918,7 @@ async function seedVerifiedWithProfileState(
         'e2e_seed',
         'birth_year_offset',
         'mock-ciphertext',
-        'default',
+        '${fheKeyId}',
         42,
         '${now}'
       ),
@@ -928,7 +928,7 @@ async function seedVerifiedWithProfileState(
         'e2e_seed',
         'liveness_score',
         'mock-ciphertext',
-        'default',
+        '${fheKeyId}',
         42,
         '${now}'
       );

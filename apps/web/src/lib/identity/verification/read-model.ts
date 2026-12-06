@@ -300,10 +300,9 @@ export const getVerificationReadModel = cache(
     userId: string
   ): Promise<VerificationReadModel> {
     // Batch 1: independent queries
-    const [accountIdentity, fheTypes, profileExists, attested, humanityRows] =
+    const [accountIdentity, profileExists, attested, humanityRows] =
       await Promise.all([
         getAccountIdentity(userId),
-        getEncryptedAttributeTypesByUserId(userId),
         hasProfileSecret(userId),
         hasConfirmedAttestation(userId),
         getActiveHumanityCredentials(userId),
@@ -311,6 +310,11 @@ export const getVerificationReadModel = cache(
 
     const verification = accountIdentity.effectiveVerification;
     const bundle = accountIdentity.bundle;
+    const fheTypes = bundle?.fheKeyId
+      ? await getEncryptedAttributeTypesByUserId(userId, {
+          keyId: bundle.fheKeyId,
+        })
+      : [];
     const groupedIdentity = buildGroupedIdentity(accountIdentity);
     const humanityCredentials: HumanityCredentialSummary[] = humanityRows.map(
       (row) => ({

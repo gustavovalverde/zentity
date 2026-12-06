@@ -88,7 +88,8 @@ export function computeAccountAssurance(
   const identityComplete =
     documentVerified && livenessVerified && faceMatchVerified;
   const proofsComplete = zkProofsComplete && fheComplete;
-  const hasIncompleteProofs = identityComplete && !zkProofsComplete;
+  const hasIncompleteProofs =
+    !chipVerified && identityComplete && !zkProofsComplete;
 
   let tier: AccountTier = 0;
   if (isAuthenticated && hasSecuredKeys) {

@@ -26,6 +26,7 @@ import {
   resolveDedupKeyForUser,
 } from "@/lib/db/queries/identity";
 import {
+  getEncryptedAttributeTypesByUserId,
   insertProofArtifact,
   insertSignedClaim,
 } from "@/lib/db/queries/privacy";
@@ -35,6 +36,7 @@ import {
   dobToDaysSince1900,
   parseBirthYearFromDob,
 } from "@/lib/identity/verification/birth-year";
+import { isFheComplete } from "@/lib/identity/verification/compliance";
 import {
   computeNullifierSeed,
   NULLIFIER_SEED_SOURCE,
@@ -240,15 +242,22 @@ export const passportChipRouter = router({
         });
       }
 
-      // Allow re-submission when user is chip-verified but missing profile secret,
-      // only for the SAME passport (nullifier must match to prevent vault/commitment
-      // inconsistency — see tamper-model.md)
-      const isReVerifyForVault =
-        isChipVerified(existingVerification) &&
-        !(await hasProfileSecret(userId)) &&
-        existingVerification?.chipNullifier === chipNullifier;
+      const previousChip = isChipVerified(existingVerification)
+        ? existingVerification
+        : null;
+      const fheTypes = previousChip
+        ? await getEncryptedAttributeTypesByUserId(userId, {
+            keyId: bundle.fheKeyId,
+          })
+        : [];
+      const fheComplete = isFheComplete(fheTypes);
 
-      if (isChipVerified(existingVerification) && !isReVerifyForVault) {
+      // A retry can restore the vault or finish encryption with the same passport.
+      if (
+        previousChip &&
+        (previousChip.chipNullifier !== chipNullifier ||
+          (fheComplete && (await hasProfileSecret(userId))))
+      ) {
         throw new TRPCError({
           code: "CONFLICT",
           message: "Passport chip already verified",
@@ -300,12 +309,15 @@ export const passportChipRouter = router({
 
       const now = new Date().toISOString();
 
-      // Re-verify for vault: reuse existing verification, skip creation
-      const verificationId = isReVerifyForVault
-        ? (existingVerification?.id ?? crypto.randomUUID())
-        : crypto.randomUUID();
+      const verificationId = previousChip?.id ?? crypto.randomUUID();
 
-      if (!isReVerifyForVault) {
+      if (previousChip) {
+        await consumeIdentityVerificationSession({
+          id: verificationSession.id,
+          requestId: input.requestId,
+          verificationId,
+        });
+      } else {
         await db.transaction(async (tx) => {
           await createVerification(
             {
@@ -433,27 +445,16 @@ export const passportChipRouter = router({
             occurredAt: now,
           });
         });
+      }
 
-        // Convert DOB to dobDays for FHE encryption
-        const dobDays = dobToDaysSince1900(birthdate);
-
-        // Schedule FHE encryption (fire-and-forget)
-        // Chip NFC challenge-response proves physical possession → synthetic liveness 1.0
+      if (!(fheComplete && fheTypes.includes("compliance_level"))) {
         scheduleFheEncryption({
           userId,
-          dobDays: dobDays ?? null,
+          dobDays: dobToDaysSince1900(birthdate) ?? null,
           livenessScore: 1.0,
           requestId: ctx.requestId,
           flowId: ctx.flowId ?? undefined,
           reason: "passport_chip_verified",
-        });
-      }
-
-      if (isReVerifyForVault) {
-        await consumeIdentityVerificationSession({
-          id: verificationSession.id,
-          requestId: input.requestId,
-          verificationId,
         });
       }
 
@@ -479,8 +480,13 @@ export const passportChipRouter = router({
       hasProfileSecret(ctx.userId),
     ]);
 
+    const fheTypes = bundle?.fheKeyId
+      ? await getEncryptedAttributeTypesByUserId(ctx.userId, {
+          keyId: bundle.fheKeyId,
+        })
+      : [];
     return {
-      fheComplete: bundle?.fheStatus === "complete",
+      fheComplete: isFheComplete(fheTypes),
       fheError: bundle?.fheError ?? null,
       profileSecretStored,
     };
