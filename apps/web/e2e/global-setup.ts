@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { createClient } from "@libsql/client";
 import { encode } from "@msgpack/msgpack";
 import { type APIResponse, request } from "@playwright/test";
+import { getAddress } from "viem";
 
 import { loginMethodToAmr } from "../src/lib/assurance/oidc-claims";
 import {
@@ -963,6 +964,30 @@ async function seedVerifiedWithProfileState(
   await seedProfileSecret(api, dbUrl, userId, vaultKey, name);
 }
 
+async function seedWeb3Wallets(dbUrl: string, userId: string) {
+  const sepolia = process.env.E2E_SEPOLIA === "true";
+  const chainId = sepolia ? 11_155_111 : 31_337;
+  const sepoliaSender =
+    process.env.E2E_SEPOLIA_SENDER_ADDRESS ?? process.env.E2E_SENDER_ADDRESS;
+  const addresses = sepolia
+    ? [sepoliaSender].filter((address) => address !== undefined)
+    : [
+        process.env.E2E_SENDER_ADDRESS ??
+          "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+        "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+      ];
+  for (const [index, address] of addresses.entries()) {
+    await runSql(
+      dbUrl,
+      `
+      INSERT INTO wallet_address (id, user_id, address, chain_id, is_primary)
+      VALUES ('${randomUUID()}', '${escapeSqlString(userId)}', '${getAddress(address)}', ${chainId}, ${index === 0 ? 1 : 0})
+      ON CONFLICT(address, chain_id) DO NOTHING;
+    `
+    );
+  }
+}
+
 async function seedIdentityState(params: {
   api: ApiContext;
   dbUrl: string;
@@ -983,6 +1008,9 @@ async function seedIdentityState(params: {
   }
 
   await clearSeededIdentityState(params.dbUrl, userId);
+  if (SHOULD_PROMOTE_WEB3_AUTH || process.env.E2E_SEPOLIA === "true") {
+    await seedWeb3Wallets(params.dbUrl, userId);
+  }
 
   if (params.variant === "verified_with_profile") {
     await seedVerifiedWithProfileState(

@@ -28,6 +28,7 @@ import {
 } from "@/lib/blockchain/networks";
 import {
   createBlockchainAttestation,
+  getAttestationEvidenceByUserAndVerification,
   getBlockchainAttestationByUserAndNetwork,
   getBlockchainAttestationsByUserId,
   resetBlockchainAttestation,
@@ -37,7 +38,9 @@ import {
   updateBlockchainAttestationWallet,
   upsertAttestationEvidence,
 } from "@/lib/db/queries/attestation";
+import { isWalletLinkedToUser } from "@/lib/db/queries/auth";
 import { getIdentityBundleByUserId } from "@/lib/db/queries/identity";
+import { createRateLimiter } from "@/lib/http/rate-limit";
 import { recordChainAttestationConfirmed } from "@/lib/identity/validity/transition";
 import { complianceOnchainTier } from "@/lib/identity/verification/compliance";
 import { getVerificationReadModel } from "@/lib/identity/verification/read-model";
@@ -45,6 +48,10 @@ import { getVerificationReadModel } from "@/lib/identity/verification/read-model
 import { protectedProcedure, requireFeature, router } from "../server";
 
 const RATE_LIMIT_MAX_ATTEMPTS = 5;
+const attestationEncryptionLimiter = createRateLimiter({
+  windowMs: 60_000,
+  max: 5,
+});
 
 export const attestationRouter = router({
   networks: protectedProcedure.query(async ({ ctx }) => {
@@ -122,6 +129,14 @@ export const attestationRouter = router({
       })
     )
     .mutation(async ({ ctx, input }) => {
+      if (!(await isWalletLinkedToUser(ctx.userId, input.walletAddress))) {
+        throw new TRPCError({
+          code: "FORBIDDEN",
+          message:
+            "Connect the wallet linked to your account through Sign-In with Ethereum.",
+        });
+      }
+
       const model = await getVerificationReadModel(ctx.userId);
 
       if (!model.verificationId) {
@@ -166,6 +181,21 @@ export const attestationRouter = router({
         input.walletAddress
       );
       if (chainStatus.isAttested) {
+        const evidence = await getAttestationEvidenceByUserAndVerification(
+          ctx.userId,
+          model.verificationId
+        );
+        if (
+          !evidence?.proofSetHash ||
+          evidence.proofSetHash !== chainStatus.proofSetHash
+        ) {
+          throw new TRPCError({
+            code: "CONFLICT",
+            message:
+              "This wallet's on-chain attestation does not match your current verification.",
+          });
+        }
+
         const attestation =
           existing ??
           (await createBlockchainAttestation({
@@ -221,6 +251,14 @@ export const attestationRouter = router({
         });
       }
 
+      const { limited } = attestationEncryptionLimiter.check(ctx.userId);
+      if (limited) {
+        throw new TRPCError({
+          code: "TOO_MANY_REQUESTS",
+          message: "Too many attestation attempts. Try again in a minute.",
+        });
+      }
+
       // Derive blacklist status from PEP/sanctions screening
       const bundle = await getIdentityBundleByUserId(ctx.userId);
       const isBlacklisted =
@@ -253,9 +291,10 @@ export const attestationRouter = router({
         }
       }
 
-      const proofSetHash =
-        (await computeProofSetHash(ctx.userId, model.verificationId)) ??
-        undefined;
+      const proofSetHash = await computeProofSetHash(
+        ctx.userId,
+        model.verificationId
+      );
 
       // Sign EIP-712 permit
       const permitResult = await provider.signPermit({
@@ -265,7 +304,7 @@ export const attestationRouter = router({
           isBlacklisted,
         },
         policyVersion: ON_CHAIN_POLICY_VERSION,
-        ...(proofSetHash ? { proofSetHash } : {}),
+        proofSetHash,
       });
 
       await upsertAttestationEvidence({

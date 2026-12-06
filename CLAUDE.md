@@ -121,7 +121,7 @@ pnpm test:e2e:ui     # Run E2E with Playwright UI
 **Sepolia (Zama Confidential):**
 
 - Start server with `NEXT_PUBLIC_ENABLE_CONFIDENTIAL_CHAIN=true` and `NEXT_PUBLIC_ENABLE_HARDHAT=false`.
-- Required envs: `E2E_SEPOLIA=true`, `E2E_SEPOLIA_RPC_URL`, and `CONFIDENTIAL_CHAIN_*` contract addresses + registrar key.
+- Required envs: `E2E_SEPOLIA=true`, `E2E_SEPOLIA_RPC_URL`, `E2E_SEPOLIA_SENDER_ADDRESS` for the seeded wallet link, and `CONFIDENTIAL_CHAIN_*` contract addresses + registrar key.
 - Run: `E2E_EXTERNAL_WEB_SERVER=true E2E_SEPOLIA=true pnpm exec playwright test --config playwright.config.mts --project=web3-sepolia` from `apps/web`.
 - The spec drives a real MetaMask extension through `@tenkeylabs/dappwright` (headless Chromium via `--headless=new` unless Playwright runs headed; run `pnpm exec playwright install chromium` once). Each worker imports `E2E_WALLET_SEED_PHRASE` (default: Hardhat's public mnemonic, so set a funded seed) into a fresh wallet, and `E2E_SEPOLIA_ACCOUNT_NAME` optionally selects an account by name.
 - Sepolia E2E **skips** if envs are missing or the MetaMask account has no SepoliaETH (grant compliance access is disabled).

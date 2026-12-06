@@ -31,7 +31,6 @@ import {
   serializeSignature,
   TransactionNotFoundError,
   TransactionReceiptNotFoundError,
-  zeroHash,
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 
@@ -59,7 +58,7 @@ import { toContractSignature } from "./signature";
 interface PermitInput {
   identityData: IdentityAttributesForAttestation;
   policyVersion: number;
-  proofSetHash?: string;
+  proofSetHash: `0x${string}`;
   userAddress: string;
 }
 
@@ -90,6 +89,7 @@ export interface AttestationStatus {
   attestedAt?: string | undefined;
   blockNumber?: number | undefined;
   isAttested: boolean;
+  proofSetHash?: `0x${string}` | undefined;
   txHash?: string | undefined;
 }
 
@@ -284,9 +284,7 @@ export class AttestationProvider implements IAttestationProvider {
     const message = getAttestPermitMessage({
       user,
       encryptedAttributes,
-      proofSetHash: params.proofSetHash
-        ? toHexPrefixed(params.proofSetHash)
-        : zeroHash,
+      proofSetHash: params.proofSetHash,
       policyVersion: params.policyVersion,
       nonce,
       deadline,
@@ -394,31 +392,39 @@ export class AttestationProvider implements IAttestationProvider {
       const contractAddress = this.getContractAddress();
       const addr = userAddress as `0x${string}`;
 
-      const [isAttested, attestationId, timestamp] = await Promise.all([
-        client.readContract({
-          address: contractAddress,
-          abi: identityRegistryAbi,
-          functionName: "isAttested",
-          args: [addr],
-        }),
-        client.readContract({
-          address: contractAddress,
-          abi: identityRegistryAbi,
-          functionName: "currentAttestationId",
-          args: [addr],
-        }),
-        client.readContract({
-          address: contractAddress,
-          abi: identityRegistryAbi,
-          functionName: "attestationTimestamp",
-          args: [addr],
-        }),
-      ]);
+      const [isAttested, attestationId, timestamp, proofSetHash] =
+        await Promise.all([
+          client.readContract({
+            address: contractAddress,
+            abi: identityRegistryAbi,
+            functionName: "isAttested",
+            args: [addr],
+          }),
+          client.readContract({
+            address: contractAddress,
+            abi: identityRegistryAbi,
+            functionName: "currentAttestationId",
+            args: [addr],
+          }),
+          client.readContract({
+            address: contractAddress,
+            abi: identityRegistryAbi,
+            functionName: "attestationTimestamp",
+            args: [addr],
+          }),
+          client.readContract({
+            address: contractAddress,
+            abi: identityRegistryAbi,
+            functionName: "proofSetHashes",
+            args: [addr],
+          }),
+        ]);
 
       const ts = Number(timestamp);
 
       return {
         isAttested,
+        proofSetHash,
         attestationId: Number(attestationId),
         attestedAt: ts > 0 ? new Date(ts * 1000).toISOString() : undefined,
       };

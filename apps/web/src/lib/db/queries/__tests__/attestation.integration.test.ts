@@ -1,6 +1,7 @@
 import { eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it } from "vitest";
 
+import { computeProofSetHash } from "@/lib/blockchain/attestation/proof-set-hash";
 import { db } from "@/lib/db/connection";
 import {
   createBlockchainAttestation,
@@ -141,6 +142,22 @@ describe("attestation queries", () => {
       policyHash: "hash-2",
       proofSetHash: "proof-2",
     });
+  });
+
+  it("binds an on-chain proof-set commitment to the account and verification", async () => {
+    const userId = await createTestUser();
+    const anotherUserId = await createTestUser();
+    const verificationId = crypto.randomUUID();
+    const commitment = await computeProofSetHash(userId, verificationId);
+    await expect(computeProofSetHash(userId, verificationId)).resolves.toBe(
+      commitment
+    );
+    await expect(
+      computeProofSetHash(anotherUserId, verificationId)
+    ).resolves.not.toBe(commitment);
+    await expect(
+      computeProofSetHash(userId, crypto.randomUUID())
+    ).resolves.not.toBe(commitment);
   });
 
   it("refreshes updatedAt on updates that do not set it", async () => {

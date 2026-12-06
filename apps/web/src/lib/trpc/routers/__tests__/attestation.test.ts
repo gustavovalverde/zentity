@@ -7,6 +7,10 @@ import type { Session } from "@/lib/auth/auth-config";
 
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
+const { rateLimiters } = vi.hoisted(() => ({
+  rateLimiters: [] as { reset: () => void }[],
+}));
+const mockIsWalletLinkedToUser = vi.fn();
 const mockGetEnabledNetworks = vi.fn();
 const mockGetNetworkById = vi.fn();
 const mockCanCreateProvider = vi.fn();
@@ -48,6 +52,23 @@ vi.mock("@/lib/identity/verification/read-model", () => ({
 vi.mock("@/lib/blockchain/attestation/proof-set-hash", () => ({
   computeProofSetHash: (...args: unknown[]) => mockComputeProofSetHash(...args),
 }));
+
+vi.mock("@/lib/db/queries/auth", () => ({
+  isWalletLinkedToUser: (...args: unknown[]) =>
+    mockIsWalletLinkedToUser(...args),
+}));
+
+vi.mock(import("@/lib/http/rate-limit"), async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    createRateLimiter: (options) => {
+      const limiter = actual.createRealRateLimiter(options);
+      rateLimiters.push(limiter);
+      return limiter;
+    },
+  };
+});
 
 vi.mock("@/lib/db/queries/attestation", () => ({
   getBlockchainAttestationsByUserId: (...args: unknown[]) =>
@@ -165,6 +186,7 @@ const WALLET_B = "0x0000000000000000000000000000000000000002";
 const IDENTITY_REGISTRY = "0x00000000000000000000000000000000000000aa";
 const CONSENT_RECEIPT = `0x${"4".repeat(130)}`;
 const TX_HASH = `0x${"1".repeat(64)}`;
+const PROOF_SET_HASH = `0x${"a".repeat(64)}`;
 
 function createValidValidationResult(consent?: {
   attributeMask?: number;
@@ -236,6 +258,10 @@ describe("attestation router", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    for (const limiter of rateLimiters) {
+      limiter.reset();
+    }
+    mockIsWalletLinkedToUser.mockResolvedValue(true);
     mockGetEnabledNetworks.mockReturnValue([]);
     mockGetExplorerTxUrl.mockImplementation(
       (_networkId: string, txHash: string) =>
@@ -277,7 +303,7 @@ describe("attestation router", () => {
       pepScreeningResult: "clear",
       sanctionsScreeningResult: "clear",
     });
-    mockComputeProofSetHash.mockResolvedValue(null);
+    mockComputeProofSetHash.mockResolvedValue(PROOF_SET_HASH);
     // Default unified model for submit flow
     mockGetVerificationReadModel.mockResolvedValue({
       method: "ocr",
@@ -394,7 +420,7 @@ describe("attestation router", () => {
 
   it("returns encrypted attributes for a permit without a birth year and records the proof set", async () => {
     const provider = createProviderMock();
-    const proofSetHash = `0x${"a".repeat(64)}`;
+    const proofSetHash = PROOF_SET_HASH;
 
     mockCreateProvider.mockReturnValue(provider);
     mockComputeProofSetHash.mockResolvedValue(proofSetHash);
@@ -430,15 +456,105 @@ describe("attestation router", () => {
     );
   });
 
-  it("syncs local state when the wallet is already attested on-chain", async () => {
+  it.each([
+    ["another user's linked wallet", "another-user"],
+    ["an unlinked wallet", null],
+  ])(
+    "rejects %s before looking up chain state or signing",
+    async (_label, owner) => {
+      const provider = createProviderMock();
+      mockCreateProvider.mockReturnValue(provider);
+      mockIsWalletLinkedToUser.mockImplementation(
+        async (userId, address) => address === WALLET_B && owner === userId
+      );
+      const caller = await createCaller(authedSession);
+      await expect(
+        caller.createPermit({
+          networkId: "confidential_sepolia",
+          walletAddress: WALLET_B,
+        })
+      ).rejects.toMatchObject({ code: "FORBIDDEN" });
+      expect(mockIsWalletLinkedToUser).toHaveBeenCalledExactlyOnceWith(
+        "test-user",
+        WALLET_B
+      );
+      expect(provider.getAttestationStatus).not.toHaveBeenCalled();
+      expect(provider.signPermit).not.toHaveBeenCalled();
+      expect(mockCreateBlockchainAttestation).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each([null, { proofSetHash: PROOF_SET_HASH }])(
+    "refuses to confirm another account's on-chain attestation with current evidence %j",
+    async (evidence) => {
+      const provider = createProviderMock({
+        getAttestationStatus: vi.fn().mockResolvedValue({
+          isAttested: true,
+          proofSetHash: `0x${"b".repeat(64)}`,
+        }),
+      });
+      mockCreateProvider.mockReturnValue(provider);
+      mockGetAttestationEvidenceByUserAndVerification.mockResolvedValue(
+        evidence
+      );
+      const caller = await createCaller(authedSession);
+      await expect(
+        caller.createPermit({
+          networkId: "confidential_sepolia",
+          walletAddress: WALLET_A,
+        })
+      ).rejects.toMatchObject({ code: "CONFLICT" });
+      expect(
+        mockGetAttestationEvidenceByUserAndVerification
+      ).toHaveBeenCalledExactlyOnceWith("test-user", "v-1");
+      expect(mockCreateBlockchainAttestation).not.toHaveBeenCalled();
+      expect(mockUpdateBlockchainAttestationConfirmed).not.toHaveBeenCalled();
+      expect(provider.signPermit).not.toHaveBeenCalled();
+    }
+  );
+
+  it("limits registrar encryption attempts per user even when encryption fails", async () => {
+    const provider = createProviderMock();
+    provider.signPermit.mockRejectedValue(new Error("Relayer unavailable"));
+    mockCreateProvider.mockReturnValue(provider);
+    const caller = await createCaller(authedSession);
+    const input = {
+      networkId: "confidential_sepolia",
+      walletAddress: WALLET_A,
+    };
+    for (let attempt = 0; attempt < 5; attempt++) {
+      await expect(caller.createPermit(input)).rejects.toThrow(
+        "Relayer unavailable"
+      );
+    }
+    await expect(caller.createPermit(input)).rejects.toMatchObject({
+      code: "TOO_MANY_REQUESTS",
+    });
+    expect(provider.signPermit).toHaveBeenCalledTimes(5);
+
+    const otherCaller = await createCaller({
+      ...authedSession,
+      user: { ...authedSession.user, id: "another-user" },
+    });
+    await expect(
+      otherCaller.createPermit({ ...input, walletAddress: WALLET_B })
+    ).rejects.toThrow("Relayer unavailable");
+    expect(provider.signPermit).toHaveBeenCalledTimes(6);
+  });
+
+  it("syncs local state when the on-chain attestation matches the account evidence", async () => {
     const provider = createProviderMock({
       getAttestationStatus: vi.fn().mockResolvedValue({
         isAttested: true,
+        proofSetHash: PROOF_SET_HASH,
         txHash: TX_HASH,
         blockNumber: 321,
       }),
     });
     mockCreateProvider.mockReturnValue(provider);
+    mockGetAttestationEvidenceByUserAndVerification.mockResolvedValue({
+      proofSetHash: PROOF_SET_HASH,
+    });
 
     const caller = await createCaller(authedSession);
     await expect(

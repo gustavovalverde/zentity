@@ -399,6 +399,8 @@ sequenceDiagram
   BC-->>UI: txHash
 ```
 
+The connected wallet must be linked to the account through a verified Sign-In with Ethereum sign-up. The registrar signs a proof-set commitment scoped to the account and verification. An existing on-chain attestation can recover local confirmation only when its commitment matches that account's issuance evidence. Each account can start up to five registrar encryptions per minute per app instance.
+
 The permit and the consent receipt use EIP-712 domain version `3`. Consent covers both attributes with mask `0x0C`. Attribute grants support compliance checks (`0`), transfer gating (`1`), and audits (`2`). For Sepolia, deploy the version 3 registry and its matching compliance contracts. Set `CONFIDENTIAL_CHAIN_IDENTITY_REGISTRY`, `CONFIDENTIAL_CHAIN_COMPLIANCE_RULES`, and `CONFIDENTIAL_CHAIN_COMPLIANT_ERC20` to those addresses.
 
 ### Revocation Flow
