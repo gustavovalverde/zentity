@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 
 import { numberToBytes } from "viem";
 
-import { computeFreshnessDeadline } from "@/lib/identity/validity/freshness-deadline";
+import { computeFreshnessDeadline } from "../../identity/validity/freshness-deadline";
 
 export interface VerifiedCircuit {
   circuitId: string;

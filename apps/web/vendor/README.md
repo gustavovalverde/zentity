@@ -15,10 +15,12 @@ These four artifacts come from the Better Auth fork's `feat/oidc4vci-signing-key
 
 CIBA comes from the published `@better-auth/ciba` package. Zentity implements OpenID Connect for Identity Assurance (`verified_claims`) as an OAuth provider claims extension.
 
-To rebuild the archives, use Node 26 and check out the recorded commit in a clean fork checkout.
+### Rebuild all four tarballs
+
+Use Node 26 and the pnpm version pinned in the fork's `package.json`. Check out the recorded commit in a clean checkout of the Better Auth fork.
 
 1. Run `pnpm install --frozen-lockfile` in the fork.
 2. Run `pnpm turbo build --filter=@better-auth/first-party-apps --filter=@better-auth/haip --filter=@better-auth/oidc4vci --filter=@better-auth/oidc4vp`.
 3. Run `pnpm pack` in `packages/first-party-apps`, `packages/haip`, `packages/oidc4vci`, and `packages/oidc4vp`. pnpm resolves the `workspace:` peer ranges when it packs each artifact.
-4. Copy the archives here and record their SHA-256 hashes. When the package version changes, update the `file:` references in `apps/web/package.json`.
-5. Run `pnpm install --lockfile-only` and `pnpm install --frozen-lockfile` in Zentity. If you reuse a tarball filename, install from a clean checkout after replacing it so pnpm picks up the new artifact.
+4. Replace the four tarballs in this directory. Update the source commit above and record each archive's SHA-256 hash in the table. When the package version changes, update the `file:` references in `apps/web/package.json`.
+5. From the Zentity root, run `pnpm install --lockfile-only` to update the lockfile. Verify the resulting tarballs and lockfile with `pnpm install --frozen-lockfile` from a clean checkout so pnpm reads the new archives even when the filenames stay the same.

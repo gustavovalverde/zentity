@@ -1,4 +1,4 @@
-import type { ValidityStatus } from "@/lib/db/schema/identity";
+import type { ValidityStatus } from "../../db/schema/identity";
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 export const VERIFICATION_FRESHNESS_DAYS = 365;

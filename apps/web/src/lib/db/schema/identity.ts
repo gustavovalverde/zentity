@@ -1,4 +1,4 @@
-import type { ProofVerificationEvidence } from "@/lib/privacy/zk/verification-evidence";
+import type { ProofVerificationEvidence } from "../../privacy/zk/verification-evidence";
 
 import { sql } from "drizzle-orm";
 import {
