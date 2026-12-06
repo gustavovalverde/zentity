@@ -21,7 +21,7 @@ Zentity relies on Better Auth for passkey-first authentication. Recovery require
 
 Chosen option: **Use published Better Auth packages unpatched, with upstream options for server behavior.**
 
-Zentity does not patch any Better Auth package, and `pnpm-workspace.yaml` has no `patchedDependencies` entries. When upstream lacks a behavior, Zentity adds it in its own code or proposes it upstream instead of carrying a patch.
+When a Better Auth package lacks a behavior, Zentity implements it in its own code or proposes an upstream change.
 
 ### Current State
 
