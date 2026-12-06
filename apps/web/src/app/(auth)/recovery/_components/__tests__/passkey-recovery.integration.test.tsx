@@ -362,11 +362,14 @@ describe("lost passkey recovery", () => {
       );
 
       await waitFor(() =>
-        expect(vaultMocks.removePasskey).toHaveBeenCalledWith({
-          id: "passkey-working",
-          credentialId: "cred-working",
-          opensVault: true,
-        })
+        expect(vaultMocks.removePasskey).toHaveBeenCalledWith(
+          {
+            id: "passkey-working",
+            credentialId: "cred-working",
+            opensVault: true,
+          },
+          unlockVaultKey
+        )
       );
       expect(offeredPasskeys.ids).toEqual([]);
     });

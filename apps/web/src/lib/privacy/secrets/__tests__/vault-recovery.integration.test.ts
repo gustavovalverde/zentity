@@ -8,8 +8,13 @@ import { TRPCClientError } from "@trpc/client";
 import { eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { replaceSessionAuthenticationContext } from "@/lib/auth/auth-context";
 import { db } from "@/lib/db/connection";
-import { accounts } from "@/lib/db/schema/auth";
+import {
+  accounts,
+  authenticationContexts,
+  passkeys,
+} from "@/lib/db/schema/auth";
 import { identityBundles } from "@/lib/db/schema/identity";
 import { encryptedSecrets } from "@/lib/db/schema/privacy";
 import { generateRecoveryKey } from "@/lib/privacy/credentials/recovery-key";
@@ -149,17 +154,51 @@ const PROFILE = new TextEncoder().encode(
   JSON.stringify({ firstName: "Ada", updatedAt: "2026-01-01T00:00:00Z" })
 );
 
-function passkeyMaterial() {
+async function passkeyMaterial() {
+  const credentialId = crypto.randomUUID();
+  await db
+    .insert(passkeys)
+    .values({
+      id: crypto.randomUUID(),
+      credentialID: credentialId,
+      userId: state.userId,
+      publicKey: "test-key",
+      deviceType: "singleDevice",
+    })
+    .run();
   return {
     type: "passkey" as const,
-    credentialId: crypto.randomUUID(),
+    credentialId,
     prfOutput: new Uint8Array(crypto.randomBytes(32)),
     prfSalt: new Uint8Array(crypto.randomBytes(32)),
   };
 }
 
+const TEST_PASSWORD_RECORD = "vault-recovery-test-record";
+const TEST_PASSWORD_VERSION = crypto
+  .createHash("sha256")
+  .update(TEST_PASSWORD_RECORD)
+  .digest("hex");
+
+async function createPasswordRecord() {
+  await db
+    .insert(accounts)
+    .values({
+      id: state.userId,
+      accountId: state.userId,
+      providerId: "opaque",
+      userId: state.userId,
+      registrationRecord: TEST_PASSWORD_RECORD,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    })
+    .onConflictDoNothing()
+    .run();
+}
+
 function opaqueMaterial() {
   return {
+    credentialVersion: TEST_PASSWORD_VERSION,
     type: "opaque" as const,
     exportKey: new Uint8Array(crypto.randomBytes(64)),
   };
@@ -194,10 +233,21 @@ describe("vault recovery", () => {
     await resetDatabase();
     state.userId = await createTestUser();
     state.sessionId = (await createTestSession(state.userId)).sessionId;
+    const context = await replaceSessionAuthenticationContext({
+      userId: state.userId,
+      sessionId: state.sessionId,
+      sourceKind: "better_auth",
+      loginMethod: "passkey",
+    });
+    await db
+      .update(authenticationContexts)
+      .set({ amr: ["passkey", "mfa"] })
+      .where(eq(authenticationContexts.id, context.id))
+      .run();
   });
 
   it("opens every secret, including ones stored later, with a recovery key", async () => {
-    const lostPasskey = passkeyMaterial();
+    const lostPasskey = await passkeyMaterial();
     await storeSecretWithCredential({
       secretType: "fhe_keys",
       bundleFingerprint: "a".repeat(64),
@@ -233,11 +283,11 @@ describe("vault recovery", () => {
 
     const access = await caller().access();
     expect(access?.recoveryKey).not.toBeNull();
-    expect(access?.unlockingCount).toBe(1);
+    expect(access?.unlockingCount).toBe(2);
   });
 
   it("rejects a recovery key that belongs to someone else", async () => {
-    const passkey = passkeyMaterial();
+    const passkey = await passkeyMaterial();
     await createVault({
       type: "passkey",
       context: { userId: state.userId, ...passkey },
@@ -256,7 +306,7 @@ describe("vault recovery", () => {
   });
 
   it("moves the vault to a new passkey and retires the lost one", async () => {
-    const lostPasskey = passkeyMaterial();
+    const lostPasskey = await passkeyMaterial();
     await createVault({
       type: "passkey",
       context: { userId: state.userId, ...lostPasskey },
@@ -267,13 +317,13 @@ describe("vault recovery", () => {
       recoveryKey: recoveryKey.key,
     });
 
-    const newPasskey = passkeyMaterial();
+    const newPasskey = await passkeyMaterial();
     const vaultKey = await unlockOrThrow({
       type: "recovery_key",
       recoveryKey: recoveryKey.key,
     });
     await addVaultCredential(vaultKey, newPasskey);
-    await removeVaultCredential(lostPasskey.credentialId);
+    await removeVaultCredential(lostPasskey.credentialId, vaultKey);
 
     await expect(verifyVaultCredential(newPasskey)).resolves.toEqual([
       "fhe_keys",
@@ -285,17 +335,19 @@ describe("vault recovery", () => {
   });
 
   it("connects a new password wrapper through the recovery key", async () => {
+    await createPasswordRecord();
     const oldPassword = opaqueMaterial();
     await createVault({
       type: "opaque",
-      context: { userId: state.userId, exportKey: oldPassword.exportKey },
+      context: { userId: state.userId, ...oldPassword },
     });
     const recoveryKey = generateRecoveryKey();
-    await addVaultCredential(await unlockOrThrow(oldPassword), {
+    const opened = await unlockOrThrow(oldPassword);
+    await addVaultCredential(opened, {
       type: "recovery_key",
       recoveryKey: recoveryKey.key,
     });
-    await caller().removeCredential({ credentialId: "opaque" });
+    await removeVaultCredential("opaque", opened);
     const savedVault = await caller().getSecretBundle({
       secretType: "fhe_keys",
     });
@@ -318,23 +370,13 @@ describe("vault recovery", () => {
     ]);
   });
 
-  it("reports a vault no remaining credential can open and resets it", async () => {
-    const lostPasskey = passkeyMaterial();
+  it("reports that the password cannot open a passkey vault and resets it", async () => {
+    const lostPasskey = await passkeyMaterial();
     await createVault({
       type: "passkey",
       context: { userId: state.userId, ...lostPasskey },
     });
-    await db
-      .insert(accounts)
-      .values({
-        id: crypto.randomUUID(),
-        accountId: crypto.randomUUID(),
-        providerId: "opaque",
-        userId: state.userId,
-        createdAt: new Date(),
-        updatedAt: new Date(),
-      })
-      .run();
+    await createPasswordRecord();
     await db
       .insert(identityBundles)
       .values({
@@ -346,14 +388,18 @@ describe("vault recovery", () => {
 
     const access = await caller().access();
     expect(access?.password).toEqual({ connected: false });
-    expect(access?.unlockingCount).toBe(0);
+    expect(access?.unlockingCount).toBe(1);
 
     await expect(unlockVaultKey(opaqueMaterial())).rejects.toThrow(
       "This password can't open your encrypted data."
     );
 
+    await passkeyMaterial(); // A second sign-in passkey has no vault wrapper.
     await expect(
-      removeVaultCredential(lostPasskey.credentialId)
+      removeVaultCredential(
+        lostPasskey.credentialId,
+        await unlockOrThrow(lostPasskey)
+      )
     ).rejects.toThrow("Add another way to open your encrypted data");
 
     await caller().resetVault();
@@ -374,10 +420,11 @@ describe("vault recovery", () => {
   });
 
   it("refuses non-vault wrappers for secrets other than the root", async () => {
+    await createPasswordRecord();
     const password = opaqueMaterial();
     await createVault({
       type: "opaque",
-      context: { userId: state.userId, exportKey: password.exportKey },
+      context: { userId: state.userId, ...password },
     });
     const profile = await caller().getSecretBundle({ secretType: "profile" });
     expect(profile.wrappers.map((w) => w.credentialId)).toEqual(["vault"]);
@@ -405,10 +452,11 @@ describe("vault recovery", () => {
   });
 
   it("reloads the root and rewraps a profile when the vault changes before upload", async () => {
+    await createPasswordRecord();
     const password = opaqueMaterial();
     const credential = {
       type: "opaque" as const,
-      context: { userId: state.userId, exportKey: password.exportKey },
+      context: { userId: state.userId, ...password },
     };
     const root = {
       secretType: "fhe_keys" as const,

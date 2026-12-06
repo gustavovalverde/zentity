@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 
 import { checkPrfSupport } from "@/lib/auth/passkey/prf";
@@ -8,7 +8,18 @@ import { checkPrfSupport } from "@/lib/auth/passkey/prf";
 import { FheEnrollmentDialog } from "./fhe-enrollment-dialog";
 
 vi.mock("next/navigation", () => ({ useRouter: () => ({}) }));
-vi.mock("@/lib/auth/auth-client", () => ({ authClient: {} }));
+const mocks = vi.hoisted(() => ({
+  access: vi.fn(),
+  enroll: vi.fn(),
+}));
+vi.mock("@/lib/auth/auth-client", () => ({
+  authClient: {
+    getSession: async () => ({ data: { user: { id: "user" } } }),
+    opaque: {
+      verifyPassword: async () => ({ data: { exportKey: new Uint8Array(64) } }),
+    },
+  },
+}));
 vi.mock("@/lib/auth/passkey/prf", () => ({
   checkPrfSupport: vi.fn().mockResolvedValue({ supported: true }),
 }));
@@ -18,9 +29,15 @@ vi.mock("@/lib/privacy/fhe/background-keygen", () => ({
 vi.mock("@/lib/privacy/fhe/keygen-client", () => ({
   prewarmTfheWorker: vi.fn(),
 }));
-vi.mock("@/lib/privacy/fhe/enrollment", () => ({}));
+vi.mock("@/lib/privacy/fhe/enrollment", () => ({
+  completeSavedFheEnrollment: async () => false,
+  enrollFheKeys: mocks.enroll,
+  VaultEnrollmentConflictError: class extends Error {},
+}));
 vi.mock("@/lib/privacy/zk/binding-context", () => ({}));
-vi.mock("@/lib/trpc/client", () => ({ trpc: {} }));
+vi.mock("@/lib/trpc/client", () => ({
+  trpc: { secrets: { access: { query: mocks.access } } },
+}));
 
 afterEach(cleanup);
 
@@ -110,6 +127,35 @@ it("offers only the password that opens a saved vault", async () => {
   expect(
     await screen.findByRole("button", { name: "Continue with Password" })
   ).toBeDefined();
+  expect(
+    screen.queryByRole("button", { name: "Continue with Passkey" })
+  ).toBeNull();
+});
+
+it("shows current vault options and reset after registration fails", async () => {
+  mocks.enroll.mockRejectedValueOnce(new Error("Registration failed"));
+  mocks.access.mockResolvedValueOnce({
+    secretId: "saved",
+    passkeys: [{ ...connectedPasskey, connected: false }],
+    password: { connected: true },
+    recoveryKey: null,
+    unlockingCount: 1,
+  });
+
+  render(
+    <FheEnrollmentDialog hasPasskeys hasPassword inline vaultAccess={null} />
+  );
+  fireEvent.change(screen.getByPlaceholderText("Enter your password"), {
+    target: { value: "password" },
+  });
+  fireEvent.click(
+    screen.getByRole("button", { name: "Continue with Password" })
+  );
+
+  expect(await screen.findByText("Registration failed")).toBeTruthy();
+  expect(
+    await screen.findByRole("link", { name: "Reset encrypted data" })
+  ).toBeTruthy();
   expect(
     screen.queryByRole("button", { name: "Continue with Passkey" })
   ).toBeNull();

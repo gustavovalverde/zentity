@@ -32,7 +32,7 @@ import {
 } from "@/lib/privacy/secrets/catalog";
 
 import { type DbExecutor, db } from "../connection";
-import { isoTimestampNow } from "../schema/auth";
+import { accounts, isoTimestampNow, passkeys } from "../schema/auth";
 import {
   encryptedAttributes,
   encryptedSecrets,
@@ -162,6 +162,9 @@ export async function upsertSecretWrapper(
     secretId: string;
     userId: string;
     credentialId: string;
+    credentialVersion?: string | undefined;
+    passkeyId?: string | null | undefined;
+    passwordAccountId?: string | null | undefined;
     wrappedDek: string;
     prfSalt?: string | null | undefined;
     kekSource?: string | undefined;
@@ -178,6 +181,9 @@ export async function upsertSecretWrapper(
       secretId: data.secretId,
       userId: data.userId,
       credentialId: data.credentialId,
+      credentialVersion: data.credentialVersion,
+      passkeyId: data.passkeyId,
+      passwordAccountId: data.passwordAccountId,
       wrappedDek: data.wrappedDek,
       prfSalt: data.prfSalt ?? null,
       kekSource,
@@ -186,6 +192,9 @@ export async function upsertSecretWrapper(
     .onConflictDoUpdate({
       target: [secretWrappers.secretId, secretWrappers.credentialId],
       set: {
+        credentialVersion: data.credentialVersion ?? null,
+        passkeyId: data.passkeyId ?? null,
+        passwordAccountId: data.passwordAccountId ?? null,
         wrappedDek: data.wrappedDek,
         prfSalt: data.prfSalt ?? null,
         kekSource,
@@ -537,6 +546,20 @@ export async function recordVaultFheRegistration(data: {
   return registered?.keyId ?? null;
 }
 
+export async function getPasswordCredentialVersion(
+  userId: string,
+  executor: DbExecutor = db
+) {
+  const account = await executor
+    .select({ record: accounts.registrationRecord })
+    .from(accounts)
+    .where(and(eq(accounts.userId, userId), eq(accounts.providerId, "opaque")))
+    .get();
+  return account?.record
+    ? crypto.createHash("sha256").update(account.record).digest("hex")
+    : null;
+}
+
 export async function getVaultEnrollment(
   userId: string,
   executor: DbExecutor = db
@@ -547,7 +570,10 @@ export async function getVaultEnrollment(
       keyId: encryptedSecrets.registeredFheKeyId,
       registrationId: encryptedSecrets.fheRegistrationId,
       bundleFingerprint: encryptedSecrets.fheBundleFingerprint,
-      wrapperId: secretWrappers.id,
+      credentialVersion: secretWrappers.credentialVersion,
+      wrapperSource: secretWrappers.kekSource,
+      passkeyId: passkeys.id,
+      passwordRecord: accounts.registrationRecord,
       commitment: encryptedSecrets.bindingCommitment,
     })
     .from(encryptedSecrets)
@@ -572,6 +598,8 @@ export async function getVaultEnrollment(
         )
       )
     )
+    .leftJoin(passkeys, eq(passkeys.id, secretWrappers.passkeyId))
+    .leftJoin(accounts, eq(accounts.id, secretWrappers.passwordAccountId))
     .where(
       and(
         eq(encryptedSecrets.userId, userId),
@@ -588,7 +616,18 @@ export async function getVaultEnrollment(
     keyId: root.keyId,
     registrationId: root.registrationId,
     bundleFingerprint: root.bundleFingerprint,
-    hasUnlockingWrapper: rows.some((row) => row.wrapperId !== null),
+    hasUnlockingWrapper: rows.some(
+      (row) =>
+        row.wrapperSource === "recovery_key" ||
+        (row.wrapperSource === "prf" && row.passkeyId !== null) ||
+        (row.wrapperSource === "opaque" &&
+          row.passwordRecord !== null &&
+          row.credentialVersion ===
+            crypto
+              .createHash("sha256")
+              .update(row.passwordRecord)
+              .digest("hex"))
+    ),
     commitment: root.commitment,
   };
 }

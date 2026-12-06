@@ -40,7 +40,7 @@ import {
   REVERIFICATION_REQUIRED_MESSAGE,
   type RecoveryFactorChange,
 } from "@/lib/auth/recovery-factors";
-import { db } from "@/lib/db/connection";
+import { type DbExecutor, db } from "@/lib/db/connection";
 import { sessions, users } from "@/lib/db/schema/auth";
 import { logError, logWarn } from "@/lib/logging/error-logger";
 import { createRequestLogger, isDebugEnabled } from "@/lib/logging/logger";
@@ -622,13 +622,17 @@ function reverificationRequired(): TRPCError {
  */
 export async function requireRecoveryFactorChange(
   ctx: RecoveryFactorChangeContext,
-  change: RecoveryFactorChange
+  change: RecoveryFactorChange,
+  executor?: DbExecutor
 ): Promise<void> {
-  const decision = await checkRecoveryFactorChange({
-    change,
-    sessionId: browserSessionId(ctx),
-    userId: ctx.userId,
-  });
+  const decision = await checkRecoveryFactorChange(
+    {
+      change,
+      sessionId: browserSessionId(ctx),
+      userId: ctx.userId,
+    },
+    executor
+  );
   if (!decision.allowed) {
     throw reverificationRequired();
   }
@@ -640,15 +644,19 @@ export async function requireRecoveryFactorChange(
  */
 export async function requirePasskeyRemoval(
   ctx: RecoveryFactorChangeContext,
-  credentialId: string
+  credentialId: string,
+  executor?: DbExecutor
 ): Promise<void> {
-  const decision = await checkPasskeyRemoval({
-    passkey: { credentialId },
-    sessionId: browserSessionId(ctx),
-    userId: ctx.userId,
-  });
+  const decision = await checkPasskeyRemoval(
+    {
+      passkey: { credentialId },
+      sessionId: browserSessionId(ctx),
+      userId: ctx.userId,
+    },
+    executor
+  );
   if (!decision) {
-    await requireRecoveryFactorChange(ctx, "passkey");
+    await requireRecoveryFactorChange(ctx, "passkey", executor);
     return;
   }
   if (!decision.allowed) {

@@ -1,12 +1,22 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { evaluatePrf, signIn } = vi.hoisted(() => ({
+const { evaluatePrf, signIn, fetchAuth, authenticate } = vi.hoisted(() => ({
   evaluatePrf: vi.fn(),
   signIn: vi.fn(),
+  fetchAuth: vi.fn(),
+  authenticate: vi.fn(),
 }));
 
 vi.mock("@/lib/auth/auth-client", () => ({
-  authClient: { signIn: { passkey: signIn } },
+  authClient: {
+    signIn: { passkey: signIn },
+    $fetch: fetchAuth,
+    $store: { notify: vi.fn() },
+  },
+}));
+
+vi.mock("@simplewebauthn/browser", () => ({
+  startAuthentication: authenticate,
 }));
 
 vi.mock("../prf", async (importOriginal) => ({
@@ -29,6 +39,21 @@ describe("passkey sign-in with saved PRF salts", () => {
       data: { user: { id: "user-1" } },
       webauthn: { response: { id: "selected" }, clientExtensionResults: {} },
     });
+    fetchAuth
+      .mockResolvedValueOnce({
+        data: {
+          challenge: "challenge",
+          allowCredentials: [
+            { id: "selected", type: "public-key" },
+            { id: "unconnected", type: "public-key" },
+          ],
+        },
+      })
+      .mockResolvedValueOnce({ data: { user: { id: "user-1" } } });
+    authenticate.mockResolvedValue({
+      id: "selected",
+      clientExtensionResults: {},
+    });
     evaluatePrf.mockResolvedValue({
       prfOutputs: new Map([["selected", output]]),
     });
@@ -44,6 +69,15 @@ describe("passkey sign-in with saved PRF salts", () => {
     });
     expect(evaluatePrf).toHaveBeenCalledExactlyOnceWith({
       credentialIdToSalt: { selected: credentialIdToSalt.selected },
+    });
+  });
+
+  it("offers only credential IDs that are connected to the vault", async () => {
+    await signInWithPasskey({ credentialIdToSalt });
+    expect(authenticate).toHaveBeenCalledWith({
+      optionsJSON: expect.objectContaining({
+        allowCredentials: [{ id: "selected", type: "public-key" }],
+      }),
     });
   });
 

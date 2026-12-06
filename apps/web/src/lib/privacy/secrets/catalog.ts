@@ -127,6 +127,7 @@ interface PasskeyEnrollmentContext {
  * Enrollment context for OPAQUE password credentials.
  */
 interface OpaqueEnrollmentContext {
+  credentialVersion?: string | undefined;
   exportKey: Uint8Array;
   userId: string;
 }

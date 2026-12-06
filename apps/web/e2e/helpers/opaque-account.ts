@@ -8,7 +8,7 @@ import {
 export async function deriveOpaqueExportKey(
   api: APIRequestContext,
   password: string
-): Promise<Uint8Array> {
+): Promise<{ exportKey: Uint8Array; credentialVersion: string }> {
   await opaqueProtocolReady;
 
   const { clientLoginState, startLoginRequest } =
@@ -30,9 +30,16 @@ export async function deriveOpaqueExportKey(
   const challengeBody = (await challengeResponse.json()) as {
     challenge?: string;
     state?: string;
+    credentialVersion?: string;
   };
 
-  if (!(challengeBody.challenge && challengeBody.state)) {
+  if (
+    !(
+      challengeBody.challenge &&
+      challengeBody.state &&
+      challengeBody.credentialVersion
+    )
+  ) {
     throw new Error("OPAQUE verify challenge response was invalid.");
   }
 
@@ -61,7 +68,10 @@ export async function deriveOpaqueExportKey(
     );
   }
 
-  return new Uint8Array(Buffer.from(verifyResult.exportKey, "base64url"));
+  return {
+    exportKey: new Uint8Array(Buffer.from(verifyResult.exportKey, "base64url")),
+    credentialVersion: challengeBody.credentialVersion,
+  };
 }
 
 export async function ensureOpaquePasswordRegistration(

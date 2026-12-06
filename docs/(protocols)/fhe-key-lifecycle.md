@@ -157,9 +157,13 @@ All three credential types use the same unified enrollment path during the defer
 
 Verification starts after the vault root exists and the identity bundle references its registered FHE key ID. The root, first wrapper, binding commitment, and public bundle fingerprint commit together. A recovery-key enrollment also needs a fresh session.
 
-Registration compares the fingerprint with the submitted public and evaluation keys. The web server signs a reservation for the root's key ID, fingerprint, and expiration using the internal service token. The reservation lasts 10 minutes. The FHE service verifies it before writing keys and keeps each retirement record for 24 hours, longer than the lifetime of a reservation.
+Registration compares the fingerprint with the submitted public and evaluation keys. The web server signs a reservation for the root's key ID, fingerprint, and expiration using a dedicated signing secret shared by the web and FHE services. The reservation lasts 10 minutes. The FHE service verifies it before writing keys and keeps each retirement record for 24 hours, longer than the lifetime of a reservation.
 
-After enrollment, every wrapper change checks the recovery-factor rule and updates the wrapper set in one transaction. The mutation checks the root's wrapper version and refuses to leave the vault without an unlocking method. Password rotation stores the new OPAQUE record and replacement wrapper in the same transaction.
+After enrollment, each wrapper change checks the recovery-factor rule and commits in one transaction. The browser binds the change to the expected root and credential versions with an HKDF-derived confirmation MAC. The server verifies the MAC and both versions before changing the wrapper set. Removing a connected sign-in credential and its wrapper commits together, and ordinary wrapper changes must leave an unlocking method.
+
+Password rotation commits the new OPAQUE record and replacement wrapper together. An email-only password reset changes sign-in and leaves encrypted data locked if the old password was its only usable wrapper. A connected passkey can open the vault and authorize an authenticated password change. The recovery key can open the vault and supply proof for a new password wrapper.
+
+When a recovery key authorizes passkey replacement, the verified passkey, its PRF wrapper, and the spend of the specific recovery verifier commit together. The recovery words can still open the vault after the verifier is spent.
 
 ## OAuth Flows
 

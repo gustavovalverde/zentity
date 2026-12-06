@@ -34,7 +34,7 @@ import type { PasswordChangeVia } from "@/lib/auth/opaque/types";
 
 import { createHash, timingSafeEqual } from "node:crypto";
 
-import { defineRequestState } from "@better-auth/core/context";
+import { defineRequestState, hasRequestState } from "@better-auth/core/context";
 import {
   APIError,
   createAuthEndpoint,
@@ -51,7 +51,7 @@ import { sendWebPush } from "@/lib/agents/push-sender";
 import { getAppOrigin } from "@/lib/auth/origin";
 import { isServiceAccountEmail } from "@/lib/auth/service-account";
 import { isSyntheticEmail } from "@/lib/auth/synthetic-email";
-import { db } from "@/lib/db/connection";
+import { type DbExecutor, db } from "@/lib/db/connection";
 import {
   accounts,
   authenticationContexts,
@@ -59,13 +59,18 @@ import {
   users,
   verifications,
 } from "@/lib/db/schema/auth";
-import { secretWrappers } from "@/lib/db/schema/privacy";
+import { encryptedSecrets, secretWrappers } from "@/lib/db/schema/privacy";
 import { sendAccountSecurityNotice } from "@/lib/email/auth";
 import { logError, logWarn } from "@/lib/logging/error-logger";
 import {
   OPAQUE_CREDENTIAL_ID,
+  prfSaltSchema,
   RECOVERY_KEY_CREDENTIAL_ID,
+  wrappedDekSchema,
 } from "@/lib/privacy/secrets/catalog";
+import { runSecretBlobTransaction } from "@/lib/privacy/secrets/uploads.server";
+import { wrapperProofSchema } from "@/lib/privacy/secrets/wrapper-proof";
+import { changeVaultWrapper } from "@/lib/privacy/secrets/wrappers.server";
 
 export const PASSKEY_REVERIFICATION_WINDOW_MS = 5 * 60 * 1000;
 /** Also covers encryption key setup between its passkey sign-in and the save. */
@@ -131,7 +136,10 @@ export interface RecoveryFactorState {
   magicLinkProof: { email: string; expiresAt: Date } | null;
   /** Whether an account recovery of this session already added a passkey. */
   recoveryAddedPasskey: boolean;
-  recoveryKeyProof: { expiresAt: Date } | null;
+  recoveryKeyProof: {
+    expiresAt: Date;
+    unspent?: RecoveryKeyAuthorization;
+  } | null;
   /** Sign-ins and in-session verifications of this session. */
   signIns: {
     authenticatedAt: Date;
@@ -276,8 +284,11 @@ function passkeyEnrollmentIdentifier(sessionId: string): string {
   return `${PASSKEY_ENROLLMENT_PREFIX}${sessionId}`;
 }
 
-async function userHasPasskey(userId: string): Promise<boolean> {
-  const row = await db
+async function userHasPasskey(
+  userId: string,
+  executor: DbExecutor = db
+): Promise<boolean> {
+  const row = await executor
     .select({ id: passkeys.id })
     .from(passkeys)
     .where(eq(passkeys.userId, userId))
@@ -296,9 +307,10 @@ interface SessionRecord {
 async function readSessionRecords(
   identifier: string,
   userId: string,
-  now: Date
+  now: Date,
+  executor: DbExecutor = db
 ): Promise<SessionRecord[]> {
-  const rows = await db
+  const rows = await executor
     .select({
       id: verifications.id,
       value: verifications.value,
@@ -329,25 +341,41 @@ async function readSessionRecords(
 async function readMagicLinkProof(
   userId: string,
   sessionId: string,
-  now: Date
+  now: Date,
+  executor: DbExecutor
 ): Promise<RecoveryFactorState["magicLinkProof"]> {
   const [record] = await readSessionRecords(
     magicLinkProofIdentifier(sessionId),
     userId,
-    now
+    now,
+    executor
   );
   return typeof record?.value.email === "string"
     ? { email: record.value.email, expiresAt: record.expiresAt }
     : null;
 }
 
-/** The recovery key wrapper's verifier, which a spent key no longer has. */
-async function readRecoveryKeyVerifierHash(
-  userId: string
-): Promise<string | null> {
-  const row = await db
-    .select({ verifierHash: secretWrappers.verifierHash })
+interface RecoveryKeyAuthorization {
+  rootId: string;
+  verifierHash: string;
+  wrapperVersion: number;
+}
+
+async function readRecoveryKeyAuthorization(
+  userId: string,
+  executor: DbExecutor = db
+): Promise<RecoveryKeyAuthorization | null> {
+  const row = await executor
+    .select({
+      rootId: encryptedSecrets.id,
+      wrapperVersion: encryptedSecrets.wrapperVersion,
+      verifierHash: secretWrappers.verifierHash,
+    })
     .from(secretWrappers)
+    .innerJoin(
+      encryptedSecrets,
+      eq(encryptedSecrets.id, secretWrappers.secretId)
+    )
     .where(
       and(
         eq(secretWrappers.userId, userId),
@@ -355,9 +383,17 @@ async function readRecoveryKeyVerifierHash(
         isNotNull(secretWrappers.verifierHash)
       )
     )
-    .limit(1)
     .get();
-  return row?.verifierHash ?? null;
+  return row?.verifierHash ? { ...row, verifierHash: row.verifierHash } : null;
+}
+
+async function readRecoveryKeyVerifierHash(
+  userId: string,
+  executor: DbExecutor
+) {
+  return (
+    (await readRecoveryKeyAuthorization(userId, executor))?.verifierHash ?? null
+  );
 }
 
 /**
@@ -368,25 +404,42 @@ async function readRecoveryKeyVerifierHash(
 async function readRecoveryKeyProof(
   userId: string,
   sessionId: string,
-  now: Date
+  now: Date,
+  executor: DbExecutor
 ): Promise<RecoveryFactorState["recoveryKeyProof"]> {
-  const [records, verifierHash] = await Promise.all([
-    readSessionRecords(recoveryKeyProofIdentifier(sessionId), userId, now),
-    readRecoveryKeyVerifierHash(userId),
+  const [records, authorization] = await Promise.all([
+    readSessionRecords(
+      recoveryKeyProofIdentifier(sessionId),
+      userId,
+      now,
+      executor
+    ),
+    readRecoveryKeyAuthorization(userId, executor),
   ]);
   const record = records.find(
     (proof) =>
       proof.value.spent === true ||
-      (verifierHash !== null && proof.value.verifierHash === verifierHash)
+      (authorization &&
+        proof.value.verifierHash === authorization.verifierHash &&
+        proof.value.rootId === authorization.rootId &&
+        proof.value.wrapperVersion === authorization.wrapperVersion)
   );
-  return record ? { expiresAt: record.expiresAt } : null;
+  return record
+    ? {
+        expiresAt: record.expiresAt,
+        ...(record.value.spent !== true && authorization
+          ? { unspent: authorization }
+          : {}),
+      }
+    : null;
 }
 
 async function readRecoveryFactors(
-  userId: string
+  userId: string,
+  executor: DbExecutor
 ): Promise<RecoveryFactorState["factors"]> {
   const [signInAccounts, verifierHash] = await Promise.all([
-    db
+    executor
       .select({
         providerId: accounts.providerId,
         createdAt: accounts.createdAt,
@@ -401,7 +454,7 @@ async function readRecoveryFactors(
         )
       )
       .all(),
-    readRecoveryKeyVerifierHash(userId),
+    readRecoveryKeyVerifierHash(userId, executor),
   ]);
   const password = signInAccounts.find((row) => row.providerId === "opaque");
   const wallet = signInAccounts.find((row) => row.providerId === "eip712");
@@ -425,12 +478,15 @@ const RECOVERY_REASONS: readonly string[] = [
  * Reads what the decision needs. `sessionId` is the browser session making
  * the change; without one, only the account's own state can allow it.
  */
-export async function readRecoveryFactorState(input: {
-  sessionId: string | null;
-  userId: string;
-}): Promise<RecoveryFactorState | null> {
+export async function readRecoveryFactorState(
+  input: {
+    sessionId: string | null;
+    userId: string;
+  },
+  executor: DbExecutor = db
+): Promise<RecoveryFactorState | null> {
   const now = new Date();
-  const user = await db
+  const user = await executor
     .select({
       email: users.email,
       emailVerified: users.emailVerified,
@@ -443,12 +499,12 @@ export async function readRecoveryFactorState(input: {
     return null;
   }
 
-  const hasPasskey = await userHasPasskey(input.userId);
+  const hasPasskey = await userHasPasskey(input.userId, executor);
   if (!(hasPasskey && input.sessionId)) {
     return {
       ...user,
       factors: hasPasskey
-        ? await readRecoveryFactors(input.userId)
+        ? await readRecoveryFactors(input.userId, executor)
         : NO_FACTORS,
       hasPasskey,
       magicLinkProof: null,
@@ -461,8 +517,8 @@ export async function readRecoveryFactorState(input: {
 
   const [factors, signIns, magicLinkProof, recoveryKeyProof, enrollments] =
     await Promise.all([
-      readRecoveryFactors(input.userId),
-      db
+      readRecoveryFactors(input.userId, executor),
+      executor
         .select({
           amr: authenticationContexts.amr,
           authenticatedAt: authenticationContexts.authenticatedAt,
@@ -487,12 +543,13 @@ export async function readRecoveryFactorState(input: {
           )
         )
         .all(),
-      readMagicLinkProof(input.userId, sessionId, now),
-      readRecoveryKeyProof(input.userId, sessionId, now),
+      readMagicLinkProof(input.userId, sessionId, now, executor),
+      readRecoveryKeyProof(input.userId, sessionId, now, executor),
       readSessionRecords(
         passkeyEnrollmentIdentifier(sessionId),
         input.userId,
-        now
+        now,
+        executor
       ),
     ]);
 
@@ -513,12 +570,15 @@ export async function readRecoveryFactorState(input: {
   };
 }
 
-export async function checkRecoveryFactorChange(input: {
-  change: RecoveryFactorChange;
-  sessionId: string | null;
-  userId: string;
-}): Promise<RecoveryFactorDecision> {
-  const state = await readRecoveryFactorState(input);
+export async function checkRecoveryFactorChange(
+  input: {
+    change: RecoveryFactorChange;
+    sessionId: string | null;
+    userId: string;
+  },
+  executor: DbExecutor = db
+): Promise<RecoveryFactorDecision> {
+  const state = await readRecoveryFactorState(input, executor);
   const decision: RecoveryFactorDecision = state
     ? decideRecoveryFactorChange(state, input.change)
     : { allowed: false, reason: "reverification_required" };
@@ -574,7 +634,7 @@ export async function getRecoveryOptions(input: {
     boundAt !== null && now - boundAt.getTime() > SETTLED_FACTOR_AGE_MS;
   const factors = state.hasPasskey
     ? state.factors
-    : await readRecoveryFactors(input.userId);
+    : await readRecoveryFactors(input.userId, db);
   const enrollment = decideRecoveryFactorChange(
     state,
     "passkey_enrollment",
@@ -834,13 +894,22 @@ const ENROLLMENT_METHODS: Record<AllowedReason, PasskeyEnrollmentMethod> = {
   email_only_recovery: "email_only_recovery",
 };
 
+const recoveryPasskeyWrapperSchema = z.object({
+  wrappedDek: wrappedDekSchema,
+  prfSalt: prfSaltSchema,
+  proof: wrapperProofSchema,
+});
+
 /** The registration this request verified, recorded once the passkey exists. */
 const pendingEnrollment = defineRequestState<{
   credentialId: string;
   method: PasskeyEnrollmentMethod;
   sessionId: string;
-  /** Whether the recovery that allowed it used the recovery key. */
-  spendsRecoveryKey: boolean;
+  recovery?: {
+    authorization: RecoveryKeyAuthorization;
+    wrapper: z.infer<typeof recoveryPasskeyWrapperSchema>;
+  };
+
   userId: string;
 } | null>(() => null);
 
@@ -852,7 +921,8 @@ const pendingEnrollment = defineRequestState<{
  */
 export async function authorizePasskeyEnrollment(
   ctx: GenericEndpointContext,
-  credentialId: string
+  credentialId: string,
+  clientData: { vaultWrapper?: unknown }
 ): Promise<void> {
   const session = ctx.context.session;
   if (!session) {
@@ -872,13 +942,171 @@ export async function authorizePasskeyEnrollment(
     });
     throw reverificationRequired();
   }
+  const authorization =
+    decision.reason === "account_recovery"
+      ? state.recoveryKeyProof?.unspent
+      : undefined;
+  const wrapper = recoveryPasskeyWrapperSchema.safeParse(
+    clientData.vaultWrapper
+  );
+  if (authorization && (!wrapper.success || ctx.body?.createSession)) {
+    throw new APIError("BAD_REQUEST", {
+      message:
+        "Use a passkey that can open your encrypted data to finish recovery.",
+    });
+  }
   await pendingEnrollment.set({
     credentialId,
     method: ENROLLMENT_METHODS[decision.reason],
     sessionId: session.session.id,
-    spendsRecoveryKey:
-      decision.reason === "account_recovery" && state.recoveryKeyProof !== null,
+    ...(authorization && wrapper.success
+      ? { recovery: { authorization, wrapper: wrapper.data } }
+      : {}),
     userId: session.user.id,
+  });
+}
+
+type PasskeyTransaction = Parameters<
+  Parameters<typeof runSecretBlobTransaction>[0]
+>[0];
+
+/** The passkey adapter persists the verified credential inside the vault write. */
+export async function persistPasskeyRegistration<T>(
+  data: { credentialID?: unknown; userId?: unknown },
+  create: (tx?: PasskeyTransaction) => Promise<T>
+): Promise<T> {
+  const enrollment = (await hasRequestState())
+    ? await pendingEnrollment.get()
+    : null;
+  if (
+    !enrollment?.recovery ||
+    enrollment.credentialId !== data.credentialID ||
+    enrollment.userId !== data.userId
+  ) {
+    return create();
+  }
+  const { authorization, wrapper } = enrollment.recovery;
+  return runSecretBlobTransaction(async (tx) => {
+    const state = await readRecoveryFactorState(enrollment, tx);
+    const current = state?.recoveryKeyProof?.unspent;
+    if (
+      !(
+        current &&
+        state &&
+        decideRecoveryFactorChange(state, "passkey_enrollment").allowed
+      ) ||
+      current.rootId !== authorization.rootId ||
+      current.wrapperVersion !== authorization.wrapperVersion ||
+      current.verifierHash !== authorization.verifierHash ||
+      wrapper.proof.expectedVersion !== authorization.wrapperVersion
+    ) {
+      throw reverificationRequired();
+    }
+    const passkey = await create(tx);
+    const owned = await tx
+      .update(passkeys)
+      .set({ enrollmentMethod: enrollment.method })
+      .where(
+        and(
+          eq(passkeys.userId, enrollment.userId),
+          eq(passkeys.credentialID, enrollment.credentialId)
+        )
+      )
+      .returning({ id: passkeys.id })
+      .get();
+    if (!owned) {
+      throw new Error("The new passkey was not stored.");
+    }
+    try {
+      await changeVaultWrapper(
+        tx,
+        enrollment.userId,
+        {
+          add: {
+            secretId: authorization.rootId,
+            userId: enrollment.userId,
+            credentialId: enrollment.credentialId,
+            kekSource: "prf",
+            wrappedDek: wrapper.wrappedDek,
+            prfSalt: wrapper.prfSalt,
+          },
+        },
+        async (change) => {
+          if (
+            !(await checkRecoveryFactorChange({ ...enrollment, change }, tx))
+              .allowed
+          ) {
+            throw reverificationRequired();
+          }
+        },
+        { proof: wrapper.proof }
+      );
+    } catch (error) {
+      if (isAPIError(error)) {
+        throw error;
+      }
+      throw new APIError("CONFLICT", {
+        message: "The replacement passkey could not be connected to the vault.",
+      });
+    }
+    const spent = await tx
+      .update(secretWrappers)
+      .set({ verifierHash: null, updatedAt: sql`${secretWrappers.updatedAt}` })
+      .where(
+        and(
+          eq(secretWrappers.secretId, authorization.rootId),
+          eq(secretWrappers.credentialId, RECOVERY_KEY_CREDENTIAL_ID),
+          eq(secretWrappers.verifierHash, authorization.verifierHash)
+        )
+      )
+      .returning({ id: secretWrappers.id })
+      .get();
+    if (!spent) {
+      throw reverificationRequired();
+    }
+    const now = new Date();
+    const record = await tx
+      .update(verifications)
+      .set({
+        value: JSON.stringify({
+          proof: "recovery_key",
+          spent: true,
+          userId: enrollment.userId,
+        }),
+      })
+      .where(
+        and(
+          eq(
+            verifications.identifier,
+            recoveryKeyProofIdentifier(enrollment.sessionId)
+          ),
+          gt(verifications.expiresAt, now),
+          sql`json_extract(${verifications.value}, '$.verifierHash') = ${authorization.verifierHash}`,
+          sql`json_extract(${verifications.value}, '$.rootId') = ${authorization.rootId}`,
+          sql`json_extract(${verifications.value}, '$.wrapperVersion') = ${authorization.wrapperVersion}`
+        )
+      )
+      .returning({ id: verifications.id })
+      .get();
+    if (!record) {
+      throw reverificationRequired();
+    }
+    await tx
+      .insert(verifications)
+      .values({
+        id: crypto.randomUUID(),
+        identifier: passkeyEnrollmentIdentifier(enrollment.sessionId),
+        value: JSON.stringify({
+          method: enrollment.method,
+          passkeyId: owned.id,
+          userId: enrollment.userId,
+        }),
+        createdAt: now,
+        updatedAt: now,
+        expiresAt: new Date(now.getTime() + ACCOUNT_RECOVERY_WINDOW_MS),
+      })
+      .run();
+    return passkey;
   });
 }
 
@@ -892,6 +1120,14 @@ async function afterPasskeyRegistration(ctx: HookCtx) {
   const enrollment = await pendingEnrollment.get();
   const returned = (ctx.context as { returned?: unknown }).returned;
   if (!enrollment || isAPIError(returned)) {
+    return;
+  }
+  if (enrollment.recovery) {
+    await notifyRecoveryFactorChange({
+      notice: "passkey_added",
+      enrollmentMethod: enrollment.method,
+      userId: enrollment.userId,
+    });
     return;
   }
   const passkey = await db
@@ -921,37 +1157,6 @@ async function afterPasskeyRegistration(ctx: HookCtx) {
     }),
     expiresAt: new Date(Date.now() + ACCOUNT_RECOVERY_WINDOW_MS),
   });
-  if (enrollment.spendsRecoveryKey) {
-    // A spent key still opens the vault in the browser, but proves nothing.
-    await db
-      .update(secretWrappers)
-      .set({ verifierHash: null, updatedAt: sql`${secretWrappers.updatedAt}` })
-      .where(
-        and(
-          eq(secretWrappers.userId, enrollment.userId),
-          eq(secretWrappers.credentialId, RECOVERY_KEY_CREDENTIAL_ID)
-        )
-      )
-      .run();
-    // This session's recovery goes on, as it retires the lost passkey and
-    // saves a new key; every other session's proof of the key is void.
-    await db
-      .update(verifications)
-      .set({
-        value: JSON.stringify({
-          proof: "recovery_key",
-          spent: true,
-          userId: enrollment.userId,
-        }),
-      })
-      .where(
-        eq(
-          verifications.identifier,
-          recoveryKeyProofIdentifier(enrollment.sessionId)
-        )
-      )
-      .run();
-  }
   await notifyRecoveryFactorChange({
     notice: "passkey_added",
     enrollmentMethod: enrollment.method,
@@ -977,13 +1182,16 @@ type PasskeyRemovalDecision =
  * refused deletion never leaves a passkey that no longer opens the vault.
  * Returns null when the user holds no such passkey.
  */
-export async function checkPasskeyRemoval(input: {
-  passkey: { id: string } | { credentialId: string };
-  sessionId: string | null;
-  userId: string;
-}): Promise<PasskeyRemovalDecision | null> {
+export async function checkPasskeyRemoval(
+  input: {
+    passkey: { id: string } | { credentialId: string };
+    sessionId: string | null;
+    userId: string;
+  },
+  executor: DbExecutor = db
+): Promise<PasskeyRemovalDecision | null> {
   const { sessionId, userId } = input;
-  const owned = await db
+  const owned = await executor
     .select({ id: passkeys.id, credentialId: passkeys.credentialID })
     .from(passkeys)
     .where(eq(passkeys.userId, userId))
@@ -1002,18 +1210,22 @@ export async function checkPasskeyRemoval(input: {
         await readSessionRecords(
           passkeyEnrollmentIdentifier(sessionId),
           userId,
-          new Date()
+          new Date(),
+          executor
         )
       ).filter((record) => record.value.passkeyId === target.id)
     : [];
   if (ownEnrollment) {
     return { allowed: true, undo: ownEnrollment };
   }
-  const decision = await checkRecoveryFactorChange({
-    change: "passkey",
-    sessionId,
-    userId,
-  });
+  const decision = await checkRecoveryFactorChange(
+    {
+      change: "passkey",
+      sessionId,
+      userId,
+    },
+    executor
+  );
   const mayRemoveLast =
     decision.allowed &&
     (decision.reason === "account_recovery" || decision.reason === "sign_up");
@@ -1131,7 +1343,7 @@ const verifyRecoveryKey = createAuthEndpoint(
   },
   async (ctx) => {
     const { session, user } = ctx.context.session;
-    const stored = await readRecoveryKeyVerifierHash(user.id);
+    const stored = await readRecoveryKeyAuthorization(user.id);
     if (!stored) {
       throw new APIError("BAD_REQUEST", {
         code: "RECOVERY_KEY_NOT_SET",
@@ -1139,7 +1351,7 @@ const verifyRecoveryKey = createAuthEndpoint(
           "Your account has no recovery key that can confirm a recovery. A recovery key confirms one recovery; create a new one in Settings.",
       });
     }
-    if (!matchesRecoveryKeyVerifier(ctx.body.verifier, stored)) {
+    if (!matchesRecoveryKeyVerifier(ctx.body.verifier, stored.verifierHash)) {
       throw new APIError("UNAUTHORIZED", {
         code: "INVALID_RECOVERY_KEY",
         message:
@@ -1152,7 +1364,7 @@ const verifyRecoveryKey = createAuthEndpoint(
       value: JSON.stringify({
         proof: "recovery_key",
         userId: user.id,
-        verifierHash: stored,
+        ...stored,
       }),
       expiresAt,
     });

@@ -224,8 +224,11 @@ export async function resolveDedupKeyForUser(args: {
   return { dedupKey, duplicateForOther };
 }
 
-export async function deleteIdentityData(userId: string): Promise<void> {
-  const { blobIds } = await runSecretBlobTransaction(async (tx) => {
+export async function deleteIdentityData(
+  userId: string,
+  executor?: DbExecutor & Pick<typeof db, "transaction">
+): Promise<string[]> {
+  const erase = async (tx: DbExecutor & Pick<typeof db, "transaction">) => {
     await tx
       .delete(pushSubscriptions)
       .where(eq(pushSubscriptions.userId, userId))
@@ -278,10 +281,15 @@ export async function deleteIdentityData(userId: string): Promise<void> {
       .where(eq(identityBundles.userId, userId))
       .run();
     return retiredVault;
-  });
+  };
+  if (executor) {
+    return (await erase(executor)).blobIds;
+  }
+  const { blobIds } = await runSecretBlobTransaction(erase);
   for (const id of blobIds) {
     await deleteRetiredSecretBlob(id);
   }
+  return blobIds;
 }
 
 export const getIdentityBundleByUserId = cache(

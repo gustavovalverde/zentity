@@ -8,6 +8,10 @@ import { bytesToHex, numberToBytes } from "viem";
 
 import { computeFheBundleFingerprint } from "../../src/lib/privacy/fhe/bundle-fingerprint";
 import {
+  deriveVaultKeyCheck,
+  signWrapperChange,
+} from "../../src/lib/privacy/secrets/wrapper-proof";
+import {
   deriveBindingSecret,
   prepareBindingProofInputs,
 } from "../../src/lib/privacy/zk/binding-secret";
@@ -87,10 +91,27 @@ export async function storeVaultSecret(
   api: APIRequestContext,
   params: Parameters<typeof createE2EVaultSecret>[0] & {
     bundleFingerprint?: string;
+    credentialVersion?: string;
     vaultRootId?: string;
   }
 ): Promise<Uint8Array> {
   const { dek, envelope, wrapper } = await createE2EVaultSecret(params);
+
+  const vaultKeyCheck =
+    params.secretType === "fhe_keys"
+      ? await deriveVaultKeyCheck(dek, params.secretId)
+      : undefined;
+  const proof =
+    vaultKeyCheck && params.credentialVersion
+      ? await signWrapperChange(
+          vaultKeyCheck,
+          { secretId: params.secretId, ...wrapper },
+          {
+            expectedVersion: 0,
+            credentialVersion: params.credentialVersion,
+          }
+        )
+      : undefined;
 
   await expectOk(
     await api.post("/api/secrets/blob", {
@@ -110,6 +131,8 @@ export async function storeVaultSecret(
         secretId: params.secretId,
         secretType: params.secretType,
         bundleFingerprint: params.bundleFingerprint,
+        vaultKeyCheck,
+        proof,
         credentialBindingCommitment:
           params.secretType === "fhe_keys"
             ? await vaultBindingCommitment(dek, params.userId)
@@ -167,7 +190,10 @@ export async function createPasswordVaultUser(
     "Sign-in"
   );
   await ensureOpaquePasswordRegistration(api, password);
-  const exportKey = await deriveOpaqueExportKey(api, password);
+  const { exportKey, credentialVersion } = await deriveOpaqueExportKey(
+    api,
+    password
+  );
 
   const session = (await (await api.get("/api/auth/get-session")).json()) as {
     user?: { id?: string };
@@ -196,6 +222,7 @@ export async function createPasswordVaultUser(
       createdAt: new Date().toISOString(),
     }),
     wrapWith: { type: "opaque", exportKey },
+    credentialVersion,
   });
 
   await storeVaultSecret(api, {

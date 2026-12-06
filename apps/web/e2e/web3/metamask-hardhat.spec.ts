@@ -393,6 +393,10 @@ test.describe("MetaMask wallet (Hardhat)", () => {
         .click();
       await page.bringToFront();
 
+      const words = await page
+        .getByTestId("recovery-key-words")
+        .locator("li span:last-child")
+        .allTextContents();
       const saveRecoveryKey = page.getByRole("button", {
         name: SAVE_RECOVERY_KEY_BUTTON,
       });
@@ -412,7 +416,15 @@ test.describe("MetaMask wallet (Hardhat)", () => {
       ]);
       expect(pending.bindingCommitment).toMatch(BINDING_COMMITMENT_PATTERN);
 
-      await saveRecoveryKey.click();
+      await expect(
+        page.getByRole("link", { name: "Reset encrypted data" })
+      ).toBeVisible();
+      await page.getByRole("button", { name: "Use your recovery key" }).click();
+      await page.getByLabel("Recovery key").fill(words.join(" "));
+      await page
+        .getByRole("button", { name: "Unlock with recovery key" })
+        .click();
+      await expect(enrollmentError).toHaveCount(0);
       await expect(secured.or(enrollmentError)).toBeVisible({
         timeout: 240_000,
       });

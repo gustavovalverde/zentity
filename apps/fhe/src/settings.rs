@@ -23,6 +23,7 @@ pub struct Settings {
     body_limit_mb: usize,
     body_limit_bytes: usize,
     internal_token: Option<String>,
+    reservation_secret: String,
     concurrency_limit: usize,
     cpu_concurrency_limit: usize,
     request_timeout_ms: u64,
@@ -30,12 +31,8 @@ pub struct Settings {
 
 impl Settings {
     pub fn from_env() -> Self {
-        let internal_token = env_trim("INTERNAL_SERVICE_TOKEN");
-        let internal_token = if internal_token.is_empty() {
-            None
-        } else {
-            Some(internal_token)
-        };
+        let internal_token = env::var("INTERNAL_SERVICE_TOKEN").ok();
+        let reservation_secret = env::var("FHE_RESERVATION_SECRET").unwrap_or_default();
 
         let port = env_trim("PORT").parse::<u16>().unwrap_or(DEFAULT_PORT);
         let host = env_trim("HOST")
@@ -69,6 +66,7 @@ impl Settings {
             body_limit_mb,
             body_limit_bytes,
             internal_token,
+            reservation_secret,
             concurrency_limit,
             cpu_concurrency_limit,
             request_timeout_ms,
@@ -82,6 +80,7 @@ impl Settings {
             body_limit_mb: DEFAULT_BODY_LIMIT_MB,
             body_limit_bytes: DEFAULT_BODY_LIMIT_MB.saturating_mul(1024 * 1024),
             internal_token: None,
+            reservation_secret: "test-fhe-reservation-secret-distinct-from-auth".to_string(),
             concurrency_limit: 32,
             cpu_concurrency_limit: 32,
             request_timeout_ms: DEFAULT_TEST_TIMEOUT_MS,
@@ -89,8 +88,18 @@ impl Settings {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.internal_token.is_none() {
+        let Some(token) = self.internal_token.as_deref() else {
             return Err("INTERNAL_SERVICE_TOKEN is required.".to_string());
+        };
+        if token.is_empty() || token != token.trim() {
+            return Err(
+                "INTERNAL_SERVICE_TOKEN must be nonempty and have no surrounding whitespace."
+                    .to_string(),
+            );
+        }
+        let secret = &self.reservation_secret;
+        if secret.len() < 32 || secret != secret.trim() || secret == token {
+            return Err("FHE_RESERVATION_SECRET must have at least 32 bytes, have no surrounding whitespace, and differ from INTERNAL_SERVICE_TOKEN.".to_string());
         }
         Ok(())
     }
@@ -101,6 +110,10 @@ impl Settings {
 
     pub fn internal_token(&self) -> Option<String> {
         self.internal_token.clone()
+    }
+
+    pub fn reservation_secret(&self) -> String {
+        self.reservation_secret.clone()
     }
 
     pub fn body_limit_bytes(&self) -> usize {
@@ -137,5 +150,29 @@ impl Settings {
 
     pub fn request_timeout(&self) -> Duration {
         Duration::from_millis(self.request_timeout_ms)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Settings;
+
+    #[test]
+    fn rejects_missing_shared_or_padded_secrets() {
+        let token = "test-transport-bearer-secret-for-settings";
+        let mut settings = Settings::for_tests();
+        assert!(settings.validate().is_err());
+
+        settings = settings.with_internal_token(Some(format!(" {token}")));
+        assert!(settings.validate().is_err());
+
+        settings = settings.with_internal_token(Some(token.to_string()));
+        assert!(settings.validate().is_ok());
+
+        let valid_secret = settings.reservation_secret.clone();
+        for secret in [String::new(), token.to_string(), format!("{valid_secret} ")] {
+            settings.reservation_secret = secret;
+            assert!(settings.validate().is_err());
+        }
     }
 }

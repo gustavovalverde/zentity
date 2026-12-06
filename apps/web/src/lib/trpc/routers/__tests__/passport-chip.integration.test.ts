@@ -1,9 +1,12 @@
 import type { Session } from "@/lib/auth/auth-config";
 
+import { createHash } from "node:crypto";
+
 import { after } from "next/server";
 import { beforeEach, expect, it, vi } from "vitest";
 
 import { getAccountAssurance } from "@/lib/assurance/posture";
+import { db } from "@/lib/db/connection";
 import {
   createVerification,
   getIdentityBundleByUserId,
@@ -14,9 +17,11 @@ import {
   getEncryptedAttributeTypesByUserId,
   upsertEncryptedAttribute,
 } from "@/lib/db/queries/privacy";
+import { accounts } from "@/lib/db/schema/auth";
 import { encryptBatchFhe } from "@/lib/privacy/fhe/backend";
 import { scheduleFheEncryption } from "@/lib/privacy/fhe/encryption";
 import { receiveSecretBlob } from "@/lib/privacy/secrets/uploads.server";
+import { signWrapperChange } from "@/lib/privacy/secrets/wrapper-proof";
 import { verifyZkPassportProofs } from "@/lib/privacy/zk/zkpassport-verifier";
 import {
   createTestSession,
@@ -112,7 +117,7 @@ async function createFixture() {
       if (!upload) {
         throw new Error("Vault upload failed");
       }
-      await secrets.storeSecret({
+      const input = {
         ...upload,
         ...binding,
         secretId,
@@ -125,7 +130,36 @@ async function createFixture() {
           iv: "aa",
           ciphertext: "bb",
         }),
-      });
+      };
+      if (binding.secretType === "fhe_keys") {
+        const registrationRecord = "passport-chip-test-record";
+        const now = new Date();
+        await db
+          .insert(accounts)
+          .values({
+            id: crypto.randomUUID(),
+            accountId: userId,
+            userId,
+            providerId: "opaque",
+            registrationRecord,
+            createdAt: now,
+            updatedAt: now,
+          })
+          .run();
+        const vaultKeyCheck = "ab".repeat(32);
+        await secrets.storeSecret({
+          ...input,
+          vaultKeyCheck,
+          proof: await signWrapperChange(vaultKeyCheck, input, {
+            expectedVersion: 0,
+            credentialVersion: createHash("sha256")
+              .update(registrationRecord)
+              .digest("hex"),
+          }),
+        });
+      } else {
+        await secrets.storeSecret(input);
+      }
       return secretId;
     };
     const vaultRootId = await store({

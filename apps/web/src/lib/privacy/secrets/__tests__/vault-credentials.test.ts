@@ -66,7 +66,11 @@ const MATERIALS: Record<
     prfOutput: fill(32, 0x40),
     prfSalt: fill(32, 0x80),
   },
-  opaque: { type: "opaque", exportKey: fill(64, 0x10) },
+  opaque: {
+    type: "opaque",
+    exportKey: fill(64, 0x10),
+    credentialVersion: "record-version",
+  },
   recovery_key: { type: "recovery_key", recoveryKey: fill(32, 0xc0) },
 };
 

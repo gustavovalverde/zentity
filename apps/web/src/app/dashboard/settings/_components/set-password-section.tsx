@@ -90,6 +90,7 @@ export function SetPasswordSection({
           const material = {
             type: "opaque",
             exportKey: result.data.exportKey,
+            credentialVersion: result.data.credentialVersion,
           } as const;
           await addVaultCredential(request.vaultKey, material);
         }

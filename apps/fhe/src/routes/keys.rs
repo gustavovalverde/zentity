@@ -1,6 +1,6 @@
 //! Key registration endpoints.
 
-use axum::http::HeaderMap;
+use axum::Extension;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -13,7 +13,7 @@ use crate::crypto;
 use crate::error::FheError;
 use crate::transport::MsgPack;
 
-const MAX_RESERVATION_SECS: u64 = 15 * 60;
+const MAX_RESERVATION_SECS: u64 = 10 * 60;
 const MIN_KEY_BYTES: usize = 16;
 const MAX_PUBLIC_KEY_BYTES: usize = 16 * 1024 * 1024; // 16 MB
 const MAX_SERVER_KEY_BYTES: usize = 80 * 1024 * 1024; // 80 MB; tfhe 1.8 compressed server keys are ~60 MB
@@ -74,14 +74,12 @@ fn validate_expiration(expires_at: u64) -> Result<(), FheError> {
     Ok(())
 }
 
-fn validate_reservation(headers: &HeaderMap, payload: &RegisterKeyRequest) -> Result<(), FheError> {
+pub(crate) struct ReservationSecret(pub String);
+
+fn validate_reservation(secret: &str, payload: &RegisterKeyRequest) -> Result<(), FheError> {
     validate_expiration(payload.reservation_expires_at)?;
-    let token = headers
-        .get("x-zentity-internal-token")
-        .filter(|header| !header.is_empty())
-        .ok_or(FheError::InvalidReservation)?;
     let signature = hex::decode(&payload.reservation).map_err(|_| FheError::InvalidReservation)?;
-    let mut mac = Hmac::<Sha256>::new_from_slice(token.as_bytes())
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes())
         .map_err(|_| FheError::InvalidReservation)?;
     mac.update(
         format!(
@@ -107,15 +105,15 @@ fn validate_bundle(payload: &RegisterKeyRequest) -> Result<(), FheError> {
 }
 
 #[tracing::instrument(skip_all, fields(decode_ms = tracing::field::Empty))]
-pub async fn register_key(
-    headers: HeaderMap,
+pub(crate) async fn register_key(
+    Extension(secret): Extension<std::sync::Arc<ReservationSecret>>,
     MsgPack(payload): MsgPack<RegisterKeyRequest>,
 ) -> Result<MsgPack<RegisterKeyResponse>, FheError> {
     let key_id = parse_key_id(&payload.key_id)?;
     let server_key_bytes = payload.server_key.len();
     let public_key_bytes = payload.public_key.len();
     validate_key_sizes(public_key_bytes, server_key_bytes)?;
-    validate_reservation(&headers, &payload)?;
+    validate_reservation(&secret.0, &payload)?;
     let RegisterKeyRequest {
         reservation_expires_at,
         ..

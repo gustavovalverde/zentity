@@ -1,13 +1,14 @@
 import "server-only";
 
-import { and, eq } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 
 import { type DbExecutor, db } from "@/lib/db/connection";
 import {
   getEncryptedSecretByUserAndType,
+  getPasswordCredentialVersion,
   getSecretWrappersBySecretId,
 } from "@/lib/db/queries/privacy";
-import { accounts, passkeys } from "@/lib/db/schema/auth";
+import { passkeys } from "@/lib/db/schema/auth";
 
 import {
   OPAQUE_CREDENTIAL_ID,
@@ -50,7 +51,7 @@ export async function getVaultAccess(
     return null;
   }
 
-  const [wrappers, passkeyRows, opaqueAccount] = await Promise.all([
+  const [wrappers, passkeyRows, passwordVersion] = await Promise.all([
     getSecretWrappersBySecretId(root.id, executor),
     executor
       .select({
@@ -62,14 +63,7 @@ export async function getVaultAccess(
       .from(passkeys)
       .where(eq(passkeys.userId, userId))
       .all(),
-    executor
-      .select({ id: accounts.id })
-      .from(accounts)
-      .where(
-        and(eq(accounts.userId, userId), eq(accounts.providerId, "opaque"))
-      )
-      .limit(1)
-      .get(),
+    getPasswordCredentialVersion(userId, executor),
   ]);
 
   const wrapperIds = new Set(wrappers.map((w) => w.credentialId));
@@ -84,8 +78,14 @@ export async function getVaultAccess(
       createdAt: row.createdAt.toISOString(),
       connected: wrapperIds.has(row.credentialId),
     })),
-    password: opaqueAccount
-      ? { connected: wrapperIds.has(OPAQUE_CREDENTIAL_ID) }
+    password: passwordVersion
+      ? {
+          connected: wrappers.some(
+            (wrapper) =>
+              wrapper.credentialId === OPAQUE_CREDENTIAL_ID &&
+              wrapper.credentialVersion === passwordVersion
+          ),
+        }
       : null,
     recoveryKey: recoveryWrapper
       ? {

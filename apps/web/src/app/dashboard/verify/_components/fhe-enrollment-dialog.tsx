@@ -140,11 +140,48 @@ export function FheEnrollmentDialog({
   onOpenChange,
   inline,
   onComplete,
-  hasPasskeys,
-  hasPassword,
-  vaultAccess,
+  hasPasskeys: initialHasPasskeys,
+  hasPassword: initialHasPassword,
+  vaultAccess: initialVaultAccess,
 }: Readonly<FheEnrollmentDialogProps>) {
   const router = useRouter();
+  const [refetchedAccess, setRefetchedAccess] = useState<VaultAccess | null>();
+  const [refetchedFactors, setRefetchedFactors] = useState<{
+    hasPasskey: boolean;
+    hasPassword: boolean;
+  }>();
+  const [accessUnavailable, setAccessUnavailable] = useState(false);
+  const [loadingAccess, setLoadingAccess] = useState(false);
+  const vaultAccess =
+    refetchedAccess === undefined ? initialVaultAccess : refetchedAccess;
+  const hasPasskeys = vaultAccess
+    ? vaultAccess.passkeys.length > 0
+    : (refetchedFactors?.hasPasskey ?? initialHasPasskeys);
+  const hasPassword = vaultAccess
+    ? vaultAccess.password !== null
+    : (refetchedFactors?.hasPassword ?? initialHasPassword);
+  const refreshVaultAccess = useCallback(async () => {
+    setLoadingAccess(true);
+    try {
+      const access = await trpc.secrets.access.query();
+      setRefetchedAccess(access);
+      if (!access) {
+        const factors = await trpc.account.recoveryOptions.query();
+        if (!factors) {
+          throw new Error("Sign in again to check your encryption setup.");
+        }
+        setRefetchedFactors(factors);
+      }
+      setAccessUnavailable(false);
+      return access;
+    } catch (error) {
+      setAccessUnavailable(true);
+      reportRejection(error);
+      return undefined;
+    } finally {
+      setLoadingAccess(false);
+    }
+  }, []);
   const pendingRecoveryKey = Boolean(vaultAccess?.recoveryKey);
   const [stage, setStage] = useState<EnrollmentStage>("idle");
   const [error, setError] = useState<string | null>(null);
@@ -342,7 +379,11 @@ export function FheEnrollmentDialog({
 
       const credential: EnrollmentCredential = {
         type: "opaque",
-        context: { userId, exportKey: result.data.exportKey },
+        context: {
+          userId,
+          exportKey: result.data.exportKey,
+          credentialVersion: result.data.credentialVersion,
+        },
       };
       return await enrollFheKeys({ credential, onStage: advanceStage });
     },
@@ -378,7 +419,11 @@ export function FheEnrollmentDialog({
 
       const credential: EnrollmentCredential = {
         type: "opaque",
-        context: { userId, exportKey: result.data.exportKey },
+        context: {
+          userId,
+          exportKey: result.data.exportKey,
+          credentialVersion: result.data.credentialVersion,
+        },
       };
       return await enrollFheKeys({ credential, onStage: advanceStage });
     },
@@ -529,12 +574,10 @@ export function FheEnrollmentDialog({
         await runEnrollment(method);
       } catch (err) {
         setError(formatEnrollmentError(err));
-        if (err instanceof VaultEnrollmentConflictError) {
-          router.refresh();
-        }
+        await refreshVaultAccess();
       }
     },
-    [stage, runEnrollment, router]
+    [stage, runEnrollment, refreshVaultAccess]
   );
 
   const beginRecoveryKeySetup = async () => {
@@ -549,6 +592,7 @@ export function FheEnrollmentDialog({
       }
     } catch (err) {
       setError(formatEnrollmentError(err));
+      await refreshVaultAccess();
     } finally {
       setStage("idle");
     }
@@ -567,7 +611,12 @@ export function FheEnrollmentDialog({
         }
         await runEnrollment("recovery-key", recoveryKey);
       } catch (err) {
-        if (err instanceof TRPCClientError && err.data?.code === "FORBIDDEN") {
+        const access = await refreshVaultAccess();
+        if (
+          !access &&
+          err instanceof TRPCClientError &&
+          err.data?.code === "FORBIDDEN"
+        ) {
           const confirmation =
             await trpc.credentialBindings.recoveryKeyConfirmation
               .query()
@@ -595,10 +644,15 @@ export function FheEnrollmentDialog({
           router.refresh();
           throw new Error(message, { cause: err });
         }
+        if (access) {
+          setCreatingRecoveryKey(false);
+          setNeedsWalletConfirmation(false);
+          setError(formatEnrollmentError(err));
+        }
         throw new Error(formatEnrollmentError(err), { cause: err });
       }
     },
-    [creatingRecoveryKey, router, runEnrollment]
+    [creatingRecoveryKey, refreshVaultAccess, router, runEnrollment]
   );
 
   useEffect(() => {
@@ -659,7 +713,15 @@ export function FheEnrollmentDialog({
   );
 
   let recoveryBody: React.ReactNode = null;
-  if (recoveryOffer?.creating) {
+  if (loadingAccess) {
+    recoveryBody = <Spinner aria-label="Loading vault options" />;
+  } else if (accessUnavailable) {
+    recoveryBody = (
+      <Button onClick={asyncHandler(refreshVaultAccess)} variant="outline">
+        Retry loading vault
+      </Button>
+    );
+  } else if (recoveryOffer?.creating) {
     const { vaultKey } = recoveryOffer;
     recoveryBody = (
       <RecoveryKeySetup
@@ -686,7 +748,7 @@ export function FheEnrollmentDialog({
       </div>
     );
   } else if (creatingRecoveryKey) {
-    // Stays mounted while enrolling, so a failed save keeps the same words.
+    // Keep the words visible while the initial vault write is pending.
     recoveryBody = (
       <RecoveryKeySetup
         onCancel={() => {
@@ -713,6 +775,7 @@ export function FheEnrollmentDialog({
         disabled={isRunning}
         methods={savedUnlockMethods}
         onUnlocked={async (vaultKey, unlock) => {
+          setError(null);
           try {
             await resumeFheEnrollment(vaultKey, advanceStage);
             if (unlock.type === "recovery_key") {
@@ -731,6 +794,7 @@ export function FheEnrollmentDialog({
             completeEnrollment();
           } catch (err) {
             setStage("idle");
+            await refreshVaultAccess();
             throw new Error(formatEnrollmentError(err), { cause: err });
           }
         }}
@@ -887,7 +951,7 @@ export function FheEnrollmentDialog({
       {(recoveryBody || walletConfirmation) && enrollmentError}
       {recoveryBody && walletConfirmation}
       {body}
-      {vaultAccess && !isRunning && (
+      {(vaultAccess || accessUnavailable) && !isRunning && (
         <Button asChild variant="outline">
           <Link href="/recovery/vault?intent=reset">Reset encrypted data</Link>
         </Button>

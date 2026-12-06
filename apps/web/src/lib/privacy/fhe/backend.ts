@@ -258,11 +258,7 @@ export function registerFheKey(args: {
 }): Promise<FheRegisterKeyResult> {
   const url = `${env.FHE_SERVICE_URL}/keys/register`;
   const { reservationExpiresAt } = args;
-  const token = env.INTERNAL_SERVICE_TOKEN;
-  if (!token) {
-    throw new Error("INTERNAL_SERVICE_TOKEN is required to register FHE keys.");
-  }
-  const reservation = createHmac("sha256", token)
+  const reservation = createHmac("sha256", env.FHE_RESERVATION_SECRET)
     .update(`zentity-fhe-registration-v1
 ${args.keyId}
 ${reservationExpiresAt}

@@ -10,19 +10,22 @@ import "server-only";
 import crypto from "node:crypto";
 
 import { TRPCError } from "@trpc/server";
-import { and, eq } from "drizzle-orm";
+import { and, eq, ne } from "drizzle-orm";
 import { z } from "zod";
 
+import { auth } from "@/lib/auth/auth-config";
 import { getAuthenticationStateBySessionId } from "@/lib/auth/auth-context";
 import { notifyRecoveryFactorChange } from "@/lib/auth/recovery-factors";
 import { clearVaultFheRegistration } from "@/lib/db/queries/identity";
 import {
   deleteVaultSecrets,
   getEncryptedSecretByUserAndType,
+  getPasswordCredentialVersion,
   getSecretWrappersBySecretId,
   retireStoredSecretBlobs,
   updateEncryptedSecretMetadata,
 } from "@/lib/db/queries/privacy";
+import { accounts, passkeys } from "@/lib/db/schema/auth";
 import {
   encryptedSecrets,
   type SecretWrapperRecord,
@@ -51,7 +54,15 @@ import {
   runSecretBlobTransaction,
 } from "@/lib/privacy/secrets/uploads.server";
 import { getVaultAccess } from "@/lib/privacy/secrets/vault-access";
-import { changeVaultWrapper } from "@/lib/privacy/secrets/wrappers.server";
+import {
+  vaultKeyCheckSchema,
+  wrapperProofSchema,
+} from "@/lib/privacy/secrets/wrapper-proof";
+import {
+  changeVaultWrapper,
+  getWrapperCredentialReference,
+  requireWrapperProof,
+} from "@/lib/privacy/secrets/wrappers.server";
 
 import {
   protectedProcedure,
@@ -159,6 +170,13 @@ function assertRecoveryKeyVerifier(input: {
 }
 
 /** A wrapper as the browser sees it: the recovery key verifier stays here. */
+function clientSecret<T extends { vaultKeyCheck: string | null }>({
+  vaultKeyCheck: _keyCheck,
+  ...secret
+}: T) {
+  return secret;
+}
+
 function clientWrapper({
   verifierHash: _verifierHash,
   ...wrapper
@@ -185,7 +203,21 @@ export const secretsRouter = router({
       }
 
       const wrappers = await getSecretWrappersBySecretId(secret.id);
-      return { secret, wrappers: wrappers.map(clientWrapper) };
+      const passwordVersion = wrappers.some(
+        (wrapper) => wrapper.kekSource === "opaque"
+      )
+        ? await getPasswordCredentialVersion(ctx.userId)
+        : null;
+      return {
+        secret: clientSecret(secret),
+        wrappers: wrappers
+          .filter(
+            (wrapper) =>
+              wrapper.kekSource !== "opaque" ||
+              (passwordVersion && wrapper.credentialVersion === passwordVersion)
+          )
+          .map(clientWrapper),
+      };
     }),
 
   access: protectedProcedure.query(({ ctx }) => getVaultAccess(ctx.userId)),
@@ -204,6 +236,8 @@ export const secretsRouter = router({
         credentialId: z.string().min(1),
         metadata: metadataSchema,
         bundleFingerprint: sha256HexSchema.optional(),
+        vaultKeyCheck: vaultKeyCheckSchema.optional(),
+        proof: wrapperProofSchema.optional(),
         credentialBindingCommitment:
           credentialBindingCommitmentSchema.optional(),
         kekSource: kekSourceSchema,
@@ -324,6 +358,19 @@ export const secretsRouter = router({
           );
         }
 
+        if (isRoot) {
+          await requireWrapperProof(
+            tx,
+            ctx.userId,
+            {
+              id: input.secretId,
+              wrapperVersion: 0,
+              vaultKeyCheck: input.vaultKeyCheck ?? null,
+            },
+            input,
+            input.proof
+          );
+        }
         let retired: string[] = [];
         if (existing && existing.id !== input.secretId) {
           const filter = eq(encryptedSecrets.id, existing.id);
@@ -348,6 +395,7 @@ export const secretsRouter = router({
               input.bundleFingerprint?.toLowerCase() ?? null,
             fheRegistrationId: isRoot ? crypto.randomUUID() : null,
             bindingCommitment: commitment ?? null,
+            vaultKeyCheck: isRoot ? input.vaultKeyCheck : null,
             metadata,
           })
           .onConflictDoUpdate({
@@ -367,6 +415,14 @@ export const secretsRouter = router({
             secretId: input.secretId,
             userId: ctx.userId,
             credentialId: input.credentialId,
+            credentialVersion: isRoot ? input.proof?.credentialVersion : null,
+            ...(isRoot
+              ? await getWrapperCredentialReference(
+                  tx,
+                  ctx.userId,
+                  input.credentialId
+                )
+              : {}),
             wrappedDek: input.wrappedDek,
             prfSalt: input.prfSalt ?? null,
             kekSource: input.kekSource,
@@ -420,7 +476,7 @@ export const secretsRouter = router({
         });
       }
 
-      return { secret, wrapper: clientWrapper(wrapper) };
+      return { secret: clientSecret(secret), wrapper: clientWrapper(wrapper) };
     }),
 
   addWrapper: protectedProcedure
@@ -429,6 +485,7 @@ export const secretsRouter = router({
         secretId: z.string().min(1),
         credentialId: z.string().min(1),
         wrappedDek: wrappedDekSchema,
+        proof: wrapperProofSchema.optional(),
         prfSalt: prfSaltSchema.optional(),
         kekSource: unlockingKekSourceSchema,
         /** Recovery key only: SHA-256 of `deriveRecoveryKeyVerifier`'s output. */
@@ -439,27 +496,31 @@ export const secretsRouter = router({
       assertUnlockingWrapper(input);
       const writesRecoveryKey = assertRecoveryKeyVerifier(input);
       const verifierHash = input.verifierHash?.toLowerCase();
-      const { wrapper, notice } = await runSecretBlobTransaction(async (tx) => {
-        const { previous, wrapper } = await changeVaultWrapper(
-          tx,
-          ctx.userId,
-          { add: { ...input, userId: ctx.userId, verifierHash } },
-          (factor) => requireRecoveryFactorChange(ctx, factor)
-        );
-        if (!wrapper) {
-          throw new TRPCError({
-            code: "INTERNAL_SERVER_ERROR",
-            message: "Failed to write wrapper.",
-          });
-        }
-        const change = previous
-          ? "recovery_key_replaced"
-          : "recovery_key_added";
-        return {
-          wrapper,
-          notice: writesRecoveryKey && wrapper !== previous ? change : null,
-        } as const;
-      });
+      const { wrapper, notice, wrapperVersion } =
+        await runSecretBlobTransaction(async (tx) => {
+          const { previous, wrapper, wrapperVersion } =
+            await changeVaultWrapper(
+              tx,
+              ctx.userId,
+              { add: { ...input, userId: ctx.userId, verifierHash } },
+              (factor) => requireRecoveryFactorChange(ctx, factor, tx),
+              { proof: input.proof }
+            );
+          if (!wrapper) {
+            throw new TRPCError({
+              code: "INTERNAL_SERVER_ERROR",
+              message: "Failed to write wrapper.",
+            });
+          }
+          const change = previous
+            ? "recovery_key_replaced"
+            : "recovery_key_added";
+          return {
+            wrapper,
+            wrapperVersion,
+            notice: writesRecoveryKey && wrapper !== previous ? change : null,
+          } as const;
+        });
       if (notice) {
         await notifyRecoveryFactorChange({
           notice,
@@ -467,22 +528,101 @@ export const secretsRouter = router({
         });
       }
 
-      return { wrapper: clientWrapper(wrapper) };
+      return { wrapper: clientWrapper(wrapper), wrapperVersion };
     }),
 
   removeCredential: protectedProcedure
-    .input(z.object({ credentialId: z.string().min(1) }))
+    .input(
+      z.object({
+        credentialId: z.string().min(1),
+        proof: wrapperProofSchema.optional(),
+        deleteCredential: z.boolean().optional(),
+      })
+    )
     .mutation(async ({ ctx, input }) => {
-      await runSecretBlobTransaction((tx) =>
+      if (
+        input.deleteCredential &&
+        ctx.authenticatedWith !== "session_cookie"
+      ) {
+        throw new TRPCError({
+          code: "FORBIDDEN",
+          message: "Sign in to remove this credential.",
+        });
+      }
+      if (
+        input.deleteCredential &&
+        input.credentialId === OPAQUE_CREDENTIAL_ID
+      ) {
+        const { sessionConfig } = await auth.$context;
+        if (
+          sessionConfig.freshAge &&
+          Date.now() - new Date(ctx.session.session.createdAt).getTime() >=
+            sessionConfig.freshAge * 1000
+        ) {
+          throw new TRPCError({
+            code: "FORBIDDEN",
+            message: "Sign in again before removing your password.",
+          });
+        }
+      }
+      const { wrapperVersion } = await runSecretBlobTransaction((tx) =>
         changeVaultWrapper(
           tx,
           ctx.userId,
           { remove: input.credentialId },
           async (factor, credentialId) => {
-            await requireRecoveryFactorChange(ctx, factor);
+            await requireRecoveryFactorChange(ctx, factor, tx);
             if (factor === "passkey") {
-              await requirePasskeyRemoval(ctx, credentialId);
+              await requirePasskeyRemoval(ctx, credentialId, tx);
             }
+          },
+          {
+            proof: input.proof,
+            deleteCredential: input.deleteCredential,
+            credentialWrite: input.deleteCredential
+              ? async () => {
+                  if (input.credentialId === OPAQUE_CREDENTIAL_ID) {
+                    const remaining = await tx
+                      .select({ id: accounts.id })
+                      .from(accounts)
+                      .where(
+                        and(
+                          eq(accounts.userId, ctx.userId),
+                          ne(accounts.providerId, "opaque")
+                        )
+                      )
+                      .get();
+                    if (!remaining) {
+                      throw new TRPCError({
+                        code: "BAD_REQUEST",
+                        message:
+                          "Link another sign-in account before removing your password.",
+                      });
+                    }
+                    await tx
+                      .delete(accounts)
+                      .where(
+                        and(
+                          eq(accounts.userId, ctx.userId),
+                          eq(accounts.providerId, "opaque")
+                        )
+                      )
+                      .run();
+                  } else if (
+                    input.credentialId !== RECOVERY_KEY_CREDENTIAL_ID
+                  ) {
+                    await tx
+                      .delete(passkeys)
+                      .where(
+                        and(
+                          eq(passkeys.userId, ctx.userId),
+                          eq(passkeys.credentialID, input.credentialId)
+                        )
+                      )
+                      .run();
+                  }
+                }
+              : undefined,
           }
         )
       );
@@ -492,7 +632,19 @@ export const secretsRouter = router({
           userId: ctx.userId,
         });
       }
-      return { success: true };
+      if (
+        input.deleteCredential &&
+        input.credentialId !== RECOVERY_KEY_CREDENTIAL_ID
+      ) {
+        await notifyRecoveryFactorChange({
+          notice:
+            input.credentialId === OPAQUE_CREDENTIAL_ID
+              ? "password_removed"
+              : "passkey_removed",
+          userId: ctx.userId,
+        });
+      }
+      return { success: true, wrapperVersion };
     }),
 
   resetVault: protectedProcedure.mutation(async ({ ctx }) => {
@@ -566,6 +718,6 @@ export const secretsRouter = router({
         });
       }
 
-      return { secret: updated };
+      return { secret: clientSecret(updated) };
     }),
 });

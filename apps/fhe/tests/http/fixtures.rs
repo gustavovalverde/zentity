@@ -9,7 +9,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const REGISTRATION_TOKEN: &str = "local-http-test-reservation-secret";
+pub const REGISTRATION_TOKEN: &str = "local-http-test-internal-bearer-token";
 
 // ============================================================================
 // Key Registration Fixtures
@@ -30,7 +30,11 @@ pub struct RegisterKeyRequest {
 
 impl RegisterKeyRequest {
     pub fn sign_reservation(&mut self) {
-        let mut mac = Hmac::<Sha256>::new_from_slice(REGISTRATION_TOKEN.as_bytes()).unwrap();
+        self.sign_with("test-fhe-reservation-secret-distinct-from-auth");
+    }
+
+    pub fn sign_with(&mut self, secret: &str) {
+        let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
         mac.update(
             format!(
                 "zentity-fhe-registration-v1\n{}\n{}\n{}",

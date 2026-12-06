@@ -17,7 +17,9 @@ use crate::error::FheError;
 pub use batch::encrypt_batch;
 pub use dob::verify_age_from_dob;
 pub use health::{build_info, health};
-pub use keys::{register_key, retire_key};
+pub(crate) use keys::register_key;
+pub use keys::retire_key;
+pub(crate) use keys::ReservationSecret;
 pub use liveness::verify_liveness_threshold;
 
 struct CpuLimiter {

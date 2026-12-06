@@ -22,6 +22,11 @@ import { poseidon2Hash } from "@/lib/privacy/primitives/barretenberg";
 import { sha256Hex } from "@/lib/privacy/primitives/symmetric";
 import { receiveSecretBlob } from "@/lib/privacy/secrets/uploads.server";
 import {
+  deriveVaultKeyCheck,
+  signWrapperChange,
+  type WrapperChange,
+} from "@/lib/privacy/secrets/wrapper-proof";
+import {
   deriveBindingSecret,
   prepareBindingProofInputs,
 } from "@/lib/privacy/zk/binding-secret";
@@ -46,6 +51,21 @@ const WRAPPED_DEK = JSON.stringify({
 const RECOVERY_KEY = "recovery_key";
 const ORIGINAL_KEY = new Uint8Array(32).fill(1);
 const REPLACEMENT_KEY = new Uint8Array(32).fill(2);
+
+async function rootProof<T extends WrapperChange>(
+  input: T,
+  expectedVersion = 0
+) {
+  const vaultKeyCheck = await deriveVaultKeyCheck(ORIGINAL_KEY, input.secretId);
+  return {
+    ...input,
+    vaultKeyCheck,
+    proof: await signWrapperChange(vaultKeyCheck, input, {
+      expectedVersion,
+      credentialVersion: RECOVERY_KEY,
+    }),
+  };
+}
 
 /** A wallet (Sign-In with Ethereum) session, the only sign-in a wallet-only account has. */
 async function walletSession(userId: string, ageMs = 0): Promise<string> {
@@ -138,17 +158,19 @@ async function enrollWithRecoveryKey(
   if (!upload) {
     throw new Error("Vault upload failed.");
   }
-  await secretsRouter.createCaller(context(userId, sessionId)).storeSecret({
-    secretId,
-    secretType: "fhe_keys",
-    ...upload,
-    wrappedDek: WRAPPED_DEK,
-    credentialId: RECOVERY_KEY,
-    kekSource: "recovery_key",
-    verifierHash: await sha256Hex(verifier),
-    credentialBindingCommitment: commitment,
-    bundleFingerprint: "a".repeat(64),
-  });
+  await secretsRouter.createCaller(context(userId, sessionId)).storeSecret(
+    await rootProof({
+      secretId,
+      secretType: "fhe_keys",
+      ...upload,
+      wrappedDek: WRAPPED_DEK,
+      credentialId: RECOVERY_KEY,
+      kekSource: "recovery_key",
+      verifierHash: await sha256Hex(verifier),
+      credentialBindingCommitment: commitment,
+      bundleFingerprint: "a".repeat(64),
+    })
+  );
   return secretId;
 }
 
@@ -177,7 +199,7 @@ describe("vault root identity binding", () => {
     if (!upload) {
       throw new Error("Vault upload failed.");
     }
-    const input = {
+    const input = await rootProof({
       ...upload,
       secretId,
       secretType: "fhe_keys" as const,
@@ -189,7 +211,7 @@ describe("vault root identity binding", () => {
       ),
       credentialBindingCommitment: commitment,
       bundleFingerprint: "a".repeat(64),
-    };
+    });
 
     await expect(caller.storeSecret(input)).rejects.toMatchObject({
       code: "FORBIDDEN",
@@ -242,17 +264,51 @@ describe("vault root identity binding", () => {
     expect(await bindingAccepts(userId, other)).toBe(false);
   });
 
+  it("refuses a recovery wrapper mutation attempted without a vault key", async () => {
+    const secretId = await enrollWithRecoveryKey(userId, sessionId, commitment);
+    const caller = secretsRouter.createCaller(context(userId, sessionId));
+    await expect(
+      caller.addWrapper({
+        secretId,
+        credentialId: RECOVERY_KEY,
+        kekSource: "recovery_key",
+        wrappedDek: WRAPPED_DEK,
+        verifierHash: "e".repeat(64),
+      })
+    ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+  });
+
+  it("refuses an older prepared rotation after the current vault has changed", async () => {
+    const secretId = await enrollWithRecoveryKey(userId, sessionId, commitment);
+    const caller = secretsRouter.createCaller(context(userId, sessionId));
+    const earlier = {
+      secretId,
+      credentialId: RECOVERY_KEY,
+      kekSource: "recovery_key" as const,
+      wrappedDek: WRAPPED_DEK,
+      verifierHash: "e".repeat(64),
+    };
+    await caller.addWrapper(
+      await rootProof({ ...earlier, verifierHash: "f".repeat(64) })
+    );
+    await expect(
+      caller.addWrapper(await rootProof(earlier))
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+  });
+
   it("preserves the root binding when the recovery key is replaced", async () => {
     const secretId = await enrollWithRecoveryKey(userId, sessionId, commitment);
     const verifier = await deriveRecoveryKeyVerifier(REPLACEMENT_KEY, userId);
     const caller = secretsRouter.createCaller(context(userId, sessionId));
-    await caller.addWrapper({
-      secretId,
-      credentialId: RECOVERY_KEY,
-      wrappedDek: WRAPPED_DEK,
-      kekSource: "recovery_key",
-      verifierHash: await sha256Hex(verifier),
-    });
+    await caller.addWrapper(
+      await rootProof({
+        secretId,
+        credentialId: RECOVERY_KEY,
+        wrappedDek: WRAPPED_DEK,
+        kekSource: "recovery_key",
+        verifierHash: await sha256Hex(verifier),
+      })
+    );
     const updated = await caller.getSecretBundle({ secretType: "fhe_keys" });
     expect(updated.secret?.bindingCommitment).toBe(commitment);
     expect(await bindingAccepts(userId, commitment)).toBe(true);

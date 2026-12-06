@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-/** The server: refuses both steps until the user confirms. */
+/** The server: refuses removal until the user confirms. */
 const { deletePasskey, removeCredential, server } = vi.hoisted(() => {
   const server = {
     passkeys: new Set<string>(),
@@ -17,7 +17,8 @@ const { deletePasskey, removeCredential, server } = vi.hoisted(() => {
         return Promise.reject(refused);
       }
       server.wrappers.delete(credentialId);
-      return Promise.resolve({ success: true });
+      server.passkeys.clear();
+      return Promise.resolve({ success: true, wrapperVersion: 1 });
     }),
     deletePasskey: vi.fn(({ id }: { id: string }) => {
       if (!server.reverified) {
@@ -34,7 +35,15 @@ const { deletePasskey, removeCredential, server } = vi.hoisted(() => {
 
 vi.mock("@/lib/trpc/client", () => ({
   trpc: {
-    secrets: { removeCredential: { mutate: removeCredential } },
+    secrets: {
+      getSecretBundle: {
+        query: async () => ({
+          secret: { id: "root", wrapperVersion: 0 },
+          wrappers: [],
+        }),
+      },
+      removeCredential: { mutate: removeCredential },
+    },
   },
 }));
 
@@ -53,6 +62,13 @@ import {
 
 import { removePasskey } from "../vault";
 
+const vaultKey = () => ({
+  key: new Uint8Array(32),
+  secretId: "root",
+  userId: "owner",
+  wrapperVersion: 0,
+  unlockedWith: "credential-1",
+});
 const PASSKEY = { id: "passkey-1", credentialId: "credential-1" };
 
 describe("removePasskey", () => {
@@ -82,7 +98,7 @@ describe("removePasskey", () => {
     answerWith("cancel");
 
     await expect(
-      removePasskey({ ...PASSKEY, opensVault: true })
+      removePasskey({ ...PASSKEY, opensVault: true }, vaultKey())
     ).rejects.toThrow("Nothing was changed.");
 
     expect(server.wrappers.has(PASSKEY.credentialId)).toBe(true);
@@ -90,18 +106,19 @@ describe("removePasskey", () => {
     expect(deletePasskey).not.toHaveBeenCalled();
   });
 
-  it("removes the wrapper, then the passkey, after one confirmation", async () => {
+  it("removes the wrapper and passkey in one request", async () => {
     server.reverified = true;
 
     await expect(
-      removePasskey({ ...PASSKEY, opensVault: true })
+      removePasskey({ ...PASSKEY, opensVault: true }, vaultKey())
     ).resolves.toMatchObject({ error: null });
 
     expect(server.wrappers.size).toBe(0);
     expect(server.passkeys.size).toBe(0);
-    expect(removeCredential.mock.invocationCallOrder[0]).toBeLessThan(
-      deletePasskey.mock.invocationCallOrder[0] ?? 0
+    expect(removeCredential).toHaveBeenCalledWith(
+      expect.objectContaining({ deleteCredential: true })
     );
+    expect(deletePasskey).not.toHaveBeenCalled();
   });
 
   it("leaves the vault alone for a passkey that does not open it", async () => {

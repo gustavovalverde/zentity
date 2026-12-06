@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import { ready, server } from "@serenity-kit/opaque";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 
@@ -59,6 +61,8 @@ function requireField(body: Body, field: string, expected: string): void {
   }
 }
 
+const RECORD_VERSION = /^[0-9a-f]{64}$/;
+
 const routes: Record<string, (body: Body) => unknown> = {
   "/password/opaque/registration/challenge": (body) => ({
     challenge: registrationChallenge(body as { registrationRequest: string }),
@@ -90,8 +94,12 @@ const routes: Record<string, (body: Body) => unknown> = {
     );
     return { success: true, token: "session-token", user: { id: USER_ID } };
   },
-  "/password/opaque/verify/challenge": (body) =>
-    loginChallenge(body as { loginRequest: string }),
+  "/password/opaque/verify/challenge": (body) => ({
+    ...loginChallenge(body as { loginRequest: string }),
+    credentialVersion: createHash("sha256")
+      .update(registrationRecord ?? "")
+      .digest("hex"),
+  }),
   "/password/opaque/verify/complete": (body) => {
     loginComplete(
       body as { loginResult: string; encryptedServerState: string }
@@ -160,7 +168,11 @@ describe("opaque client", () => {
       password: "correct horse",
     });
     expect(verify).toEqual({
-      data: { success: true, exportKey },
+      data: {
+        success: true,
+        exportKey,
+        credentialVersion: expect.stringMatching(RECORD_VERSION),
+      },
       error: null,
     });
   });
@@ -195,7 +207,11 @@ describe("opaque client", () => {
           return Promise.resolve({
             secretId: "root",
             wrappedDek: "wrapped",
-            wrapperVersion: 0,
+            proof: {
+              expectedVersion: 0,
+              credentialVersion: "record",
+              mac: "mac",
+            },
           });
         });
       },

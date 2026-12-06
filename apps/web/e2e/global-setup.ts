@@ -343,7 +343,10 @@ async function seedFheKeySecret(
   userId: string,
   password: string
 ) {
-  const exportKey = await deriveOpaqueExportKey(api, password);
+  const { exportKey, credentialVersion } = await deriveOpaqueExportKey(
+    api,
+    password
+  );
   const keys = await buildSeedFheKeys();
   const vaultRootId = randomUUID();
   const vaultKey = await storeVaultSecret(api, {
@@ -354,6 +357,7 @@ async function seedFheKeySecret(
     secretType: "fhe_keys",
     userId,
     wrapWith: { type: "opaque", exportKey },
+    credentialVersion,
   });
 
   if (SHOULD_PROMOTE_WEB3_AUTH) {

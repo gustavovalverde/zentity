@@ -359,7 +359,15 @@ export function PasskeyManagementSection({
     applyOptimistic({ type: "delete", id });
 
     try {
-      const result = await removePasskey({ id, credentialId, opensVault });
+      const request = opensVault ? await requestVaultKey() : null;
+      if (request && request.status !== "unlocked") {
+        await loadPasskeys();
+        return;
+      }
+      const result = await removePasskey(
+        { id, credentialId, opensVault },
+        request?.vaultKey
+      );
       if (result.error) {
         throw new Error(result.error.message || "Failed to remove passkey");
       }

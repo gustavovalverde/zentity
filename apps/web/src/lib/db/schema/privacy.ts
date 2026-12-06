@@ -8,7 +8,7 @@ import {
   uniqueIndex,
 } from "drizzle-orm/sqlite-core";
 
-import { isoTimestampNow, users } from "./auth";
+import { accounts, isoTimestampNow, passkeys, users } from "./auth";
 
 export const proofSessions = sqliteTable(
   "proof_sessions",
@@ -201,6 +201,7 @@ export const encryptedSecrets = sqliteTable(
     blobHash: text("blob_hash").notNull(),
     blobSize: integer("blob_size").notNull(),
     bindingCommitment: text("binding_commitment"),
+    vaultKeyCheck: text("vault_key_check"),
     wrapperVersion: integer("wrapper_version").notNull().default(0),
     fheRegistrationId: text("fhe_registration_id").unique(),
     fheBundleFingerprint: text("fhe_bundle_fingerprint"),
@@ -259,6 +260,11 @@ export const secretWrappers = sqliteTable(
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
     credentialId: text("credential_id").notNull(),
+    credentialVersion: text("credential_version"),
+    passkeyId: text("passkey_id").references(() => passkeys.id),
+    passwordAccountId: text("password_account_id").references(
+      () => accounts.id
+    ),
     wrappedDek: text("wrapped_dek").notNull(),
     prfSalt: text("prf_salt"),
     kekSource: text("kek_source").notNull().default("prf"),
@@ -276,6 +282,8 @@ export const secretWrappers = sqliteTable(
   (table) => [
     index("idx_secret_wrappers_user_id").on(table.userId),
     index("idx_secret_wrappers_credential_id").on(table.credentialId),
+    index("idx_secret_wrappers_passkey").on(table.passkeyId),
+    index("idx_secret_wrappers_password").on(table.passwordAccountId),
     index("idx_secret_wrappers_kek_source").on(table.kekSource),
     uniqueIndex("secret_wrappers_secret_credential_unique").on(
       table.secretId,

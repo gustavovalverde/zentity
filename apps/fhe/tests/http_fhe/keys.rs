@@ -23,6 +23,59 @@ struct RegisterKeyResponse {
 // ============================================================================
 
 #[tokio::test]
+async fn refuses_a_signed_reservation_issued_more_than_ten_minutes_ahead() {
+    let app = http::test_app();
+    let mut body = http::fixtures::register_key_request(
+        &common::get_server_key_bytes(),
+        &common::get_public_key_bytes(),
+    );
+    body.reservation_expires_at += 180;
+    body.sign_reservation();
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/keys/register")
+                .header("content-type", "application/msgpack")
+                .header(
+                    "x-zentity-internal-token",
+                    http::fixtures::REGISTRATION_TOKEN,
+                )
+                .body(Body::from(http::msgpack_body(&body)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn refuses_a_reservation_signed_with_the_internal_bearer_token() {
+    let app = http::test_app_with_auth(http::fixtures::REGISTRATION_TOKEN);
+    let mut body = http::fixtures::register_key_request(
+        &common::get_server_key_bytes(),
+        &common::get_public_key_bytes(),
+    );
+    body.sign_with(http::fixtures::REGISTRATION_TOKEN);
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/keys/register")
+                .header("content-type", "application/msgpack")
+                .header(
+                    "x-zentity-internal-token",
+                    http::fixtures::REGISTRATION_TOKEN,
+                )
+                .body(Body::from(http::msgpack_body(&body)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
 async fn refuses_a_registration_with_an_expired_reservation() {
     let app = http::test_app();
     let mut body = http::fixtures::register_key_request(

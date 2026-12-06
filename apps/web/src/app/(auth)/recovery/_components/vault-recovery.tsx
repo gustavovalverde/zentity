@@ -80,12 +80,15 @@ function unlockMethodsFor(
   return methods;
 }
 
-async function retirePasskey(passkey: AccessPasskey) {
-  const result = await removePasskey({
-    id: passkey.id,
-    credentialId: passkey.credentialId,
-    opensVault: passkey.connected,
-  });
+async function retirePasskey(passkey: AccessPasskey, vaultKey: VaultKey) {
+  const result = await removePasskey(
+    {
+      id: passkey.id,
+      credentialId: passkey.credentialId,
+      opensVault: passkey.connected,
+    },
+    vaultKey
+  );
   if (result.error) {
     throw new Error(result.error.message || "Couldn't remove that passkey.");
   }
@@ -144,7 +147,15 @@ export function VaultRecovery({
         return;
       }
 
-      await addVaultCredential(vaultKey, newPasskey);
+      if (
+        !currentAccess?.passkeys.some(
+          (passkey) =>
+            passkey.credentialId === newPasskey.credentialId &&
+            passkey.connected
+        )
+      ) {
+        await addVaultCredential(vaultKey, newPasskey);
+      }
 
       const candidates = (currentAccess?.passkeys ?? []).filter(
         (passkey) =>
@@ -153,7 +164,7 @@ export function VaultRecovery({
       );
       const [onlyCandidate] = candidates;
       if (assumeLost && candidates.length === 1 && onlyCandidate) {
-        await retirePasskey(onlyCandidate);
+        await retirePasskey(onlyCandidate, vaultKey);
       } else if (candidates.length > 0) {
         setPhase({ name: "remove_lost", candidates, vaultKey });
         return;
@@ -184,6 +195,8 @@ export function VaultRecovery({
         if (!(result && needsConnecting)) {
           if (lostPasskey) {
             setPhase({ name: "no_vault" });
+          } else if (result && !result.unlockingCount) {
+            setPhase({ name: "fresh_start" });
           } else {
             redirectTo("/dashboard");
           }
@@ -316,7 +329,7 @@ export function VaultRecovery({
               ? finish(newPasskey, "your new passkey", vaultKey)
               : Promise.resolve()
           }
-          onRemove={retirePasskey}
+          onRemove={(passkey) => retirePasskey(passkey, vaultKey)}
         />
       );
     }
@@ -472,7 +485,11 @@ function ConnectCredentials({
       if (!result.data || result.error) {
         throw new Error("That password is incorrect.");
       }
-      return { type: "opaque", exportKey: result.data.exportKey };
+      return {
+        type: "opaque",
+        exportKey: result.data.exportKey,
+        credentialVersion: result.data.credentialVersion,
+      };
     });
 
   const connectPasskey = (passkey: AccessPasskey) =>

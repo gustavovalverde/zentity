@@ -15,7 +15,7 @@ import { db } from "@/lib/db/connection";
 import { deleteExpiredAnonymousUsers } from "@/lib/db/queries/auth";
 import { deleteIdentityData } from "@/lib/db/queries/identity";
 import { recordVaultFheRegistration } from "@/lib/db/queries/privacy";
-import { users } from "@/lib/db/schema/auth";
+import { accounts, users } from "@/lib/db/schema/auth";
 import { identityBundles } from "@/lib/db/schema/identity";
 import {
   encryptedAttributes,
@@ -37,6 +37,7 @@ import {
   secretBlobExists,
 } from "@/lib/privacy/secrets/storage.server";
 import { sweepUnclaimedSecretUploads } from "@/lib/privacy/secrets/uploads.server";
+import { signWrapperChange } from "@/lib/privacy/secrets/wrapper-proof";
 import { verifyZkPassportProofs } from "@/lib/privacy/zk/zkpassport-verifier";
 import { identityRouter } from "@/lib/trpc/routers/identity";
 import { passportChipRouter } from "@/lib/trpc/routers/passport-chip";
@@ -90,7 +91,7 @@ async function newUpload(userId: string, secretType = "fhe_keys") {
   const blob: { blobRef: string; blobHash: string; blobSize: number } =
     await response.json();
 
-  return {
+  const input = {
     ...blob,
     secretId,
     secretType: "fhe_keys" as const,
@@ -99,6 +100,38 @@ async function newUpload(userId: string, secretType = "fhe_keys") {
     credentialId: "opaque",
     kekSource: "opaque" as const,
     wrappedDek: JSON.stringify({ alg: "A256GCM", iv: "aa", ciphertext: "bb" }),
+  };
+  const record = `opaque-test-${userId}`;
+  if (secretType === "fhe_keys") {
+    const now = new Date();
+    await db
+      .insert(accounts)
+      .values({
+        id: record,
+        accountId: userId,
+        userId,
+        providerId: "opaque",
+        registrationRecord: record,
+        createdAt: now,
+        updatedAt: now,
+      })
+      .onConflictDoNothing()
+      .run();
+  }
+  const vaultKeyCheck = "7e".repeat(32);
+  return {
+    ...input,
+    vaultKeyCheck: secretType === "fhe_keys" ? vaultKeyCheck : undefined,
+    proof:
+      secretType === "fhe_keys"
+        ? await signWrapperChange(vaultKeyCheck, input, {
+            expectedVersion: 0,
+            credentialVersion: crypto
+              .createHash("sha256")
+              .update(record)
+              .digest("hex"),
+          })
+        : undefined,
   };
 }
 

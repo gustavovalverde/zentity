@@ -34,7 +34,12 @@ pub fn build_router(settings: &Settings) -> Router {
         .layer(DefaultBodyLimit::max(settings.body_limit_bytes()));
 
     let protected = Router::new()
-        .route("/keys/register", post(routes::register_key))
+        .route(
+            "/keys/register",
+            post(routes::register_key).layer(axum::Extension(std::sync::Arc::new(
+                routes::ReservationSecret(settings.reservation_secret()),
+            ))),
+        )
         .route("/keys/retire", post(routes::retire_key))
         .route("/encrypt-batch", post(routes::encrypt_batch))
         .route("/verify-age-from-dob", post(routes::verify_age_from_dob))

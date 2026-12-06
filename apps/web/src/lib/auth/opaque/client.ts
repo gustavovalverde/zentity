@@ -1,9 +1,13 @@
+import type { WrapperProof } from "@/lib/privacy/secrets/wrapper-proof";
 import type { OpaqueClientOptions } from "./types";
 
 import { client, ready } from "@serenity-kit/opaque";
 
 import { env } from "@/env";
-import { base64UrlToBytes } from "@/lib/privacy/primitives/symmetric";
+import {
+  base64UrlToBytes,
+  sha256Hex,
+} from "@/lib/privacy/primitives/symmetric";
 
 /**
  * Better-fetch returns { data: T | null, error: E | null }
@@ -239,13 +243,21 @@ async function runOpaqueLogin<TComplete>(params: {
   completePath: string;
   completeBody?: Record<string, unknown>;
   messages: LoginMessages;
-}): Promise<{ complete: TComplete; exportKey: Uint8Array }> {
+}): Promise<{
+  complete: TComplete;
+  exportKey: Uint8Array;
+  credentialVersion?: string | undefined;
+}> {
   await ready;
   const { clientLoginState, startLoginRequest } = client.startLogin({
     password: params.password,
   });
 
-  const challenge = await fetchOrThrow<{ challenge: string; state: string }>(
+  const challenge = await fetchOrThrow<{
+    challenge: string;
+    state: string;
+    credentialVersion?: string;
+  }>(
     params.$fetch,
     params.challengePath,
     { ...params.challengeBody, loginRequest: startLoginRequest },
@@ -282,7 +294,11 @@ async function runOpaqueLogin<TComplete>(params: {
     params.messages.completeFailed
   );
 
-  return { complete, exportKey: base64UrlToBytes(loginResult.exportKey) };
+  return {
+    complete,
+    exportKey: base64UrlToBytes(loginResult.exportKey),
+    credentialVersion: challenge.credentialVersion,
+  };
 }
 
 /**
@@ -301,10 +317,15 @@ async function runOpaqueRegistration<
   completePath: string;
   completeBody?: (
     challenge: TChallenge,
-    exportKey: Uint8Array
+    exportKey: Uint8Array,
+    credentialVersion: string
   ) => Record<string, unknown> | Promise<Record<string, unknown>>;
   messages: RoundTripMessages;
-}): Promise<{ complete: TComplete; exportKey: Uint8Array }> {
+}): Promise<{
+  complete: TComplete;
+  exportKey: Uint8Array;
+  credentialVersion: string;
+}> {
   await ready;
   const { clientRegistrationState, registrationRequest } =
     client.startRegistration({ password: params.password });
@@ -331,20 +352,28 @@ async function runOpaqueRegistration<
   await assertServerPublicKey(serverStaticPublicKey, params.options);
 
   const exportKeyBytes = base64UrlToBytes(exportKey);
+  const credentialVersion = await sha256Hex(registrationRecord);
   const complete = await fetchOrThrow<TComplete>(
     params.$fetch,
     params.completePath,
     {
-      ...(await params.completeBody?.(challenge, exportKeyBytes)),
+      ...(await params.completeBody?.(
+        challenge,
+        exportKeyBytes,
+        credentialVersion
+      )),
       registrationRecord,
     },
     params.messages.completeFailed
   );
 
-  return { complete, exportKey: exportKeyBytes };
+  return { complete, exportKey: exportKeyBytes, credentialVersion };
 }
 
 export interface PasswordResetVault {
+  credentialVersion: string;
+  passkeys: { credentialId: string; prfSalt: string }[];
+  passwordConnected: boolean;
   recoveryWrappedDek: string | null;
   secretId: string;
   userId: string;
@@ -352,9 +381,9 @@ export interface PasswordResetVault {
 }
 
 interface PasswordVaultWrapper {
+  proof: WrapperProof;
   secretId: string;
   wrappedDek: string;
-  wrapperVersion: number;
 }
 
 const PASSWORD_VERIFICATION_FAILED =
@@ -368,12 +397,19 @@ export const opaqueClient = (options: OpaqueClientOptions = {}) => {
         password: string;
         prepareWrapper?:
           | ((
-              exportKey: Uint8Array
+              exportKey: Uint8Array,
+              credentialVersion: string
             ) => Promise<PasswordVaultWrapper | undefined>)
           | undefined;
-      }): Promise<Result<{ success: boolean; exportKey: Uint8Array }>> => {
+      }): Promise<
+        Result<{
+          success: boolean;
+          exportKey: Uint8Array;
+          credentialVersion: string;
+        }>
+      > => {
         try {
-          const { exportKey } = await runOpaqueRegistration<
+          const { exportKey, credentialVersion } = await runOpaqueRegistration<
             { challenge: string },
             { success: boolean }
           >({
@@ -382,8 +418,8 @@ export const opaqueClient = (options: OpaqueClientOptions = {}) => {
             password: params.password,
             challengePath: "/password/opaque/registration/challenge",
             completePath: "/password/opaque/registration/complete",
-            completeBody: async (_challenge, exportKey) => ({
-              vaultWrapper: await params.prepareWrapper?.(exportKey),
+            completeBody: async (_challenge, exportKey, version) => ({
+              vaultWrapper: await params.prepareWrapper?.(exportKey, version),
             }),
             messages: {
               challengeFailed: "Failed to set password. Please try again.",
@@ -391,7 +427,7 @@ export const opaqueClient = (options: OpaqueClientOptions = {}) => {
                 "Failed to complete password setup. Please try again.",
             },
           });
-          return wrapResult({ success: true, exportKey });
+          return wrapResult({ success: true, exportKey, credentialVersion });
         } catch (error) {
           return wrapError(error);
         }
@@ -505,14 +541,23 @@ export const opaqueClient = (options: OpaqueClientOptions = {}) => {
             Result<{
               success: boolean;
               exportKey: Uint8Array;
+              credentialVersion: string;
             }>
           > => {
             try {
-              const { exportKey } = await verifyCurrentPassword(
-                params.password,
-                "Invalid password"
-              );
-              return wrapResult({ success: true, exportKey });
+              const { exportKey, credentialVersion } =
+                await verifyCurrentPassword(
+                  params.password,
+                  "Invalid password"
+                );
+              if (!credentialVersion) {
+                throw new Error("Missing password record version.");
+              }
+              return wrapResult({
+                success: true,
+                exportKey,
+                credentialVersion,
+              });
             } catch (error) {
               return wrapError(error);
             }
@@ -521,20 +566,29 @@ export const opaqueClient = (options: OpaqueClientOptions = {}) => {
             currentPassword: string;
             newPassword: string;
             openVault?: (
-              oldExportKey: Uint8Array
+              oldExportKey: Uint8Array,
+              credentialVersion: string
             ) => Promise<
               | ((
-                  newExportKey: Uint8Array
+                  newExportKey: Uint8Array,
+                  credentialVersion: string
                 ) => Promise<PasswordVaultWrapper | undefined>)
               | undefined
             >;
           }): Promise<Result<{ success: boolean; exportKey: Uint8Array }>> => {
             try {
-              const { exportKey } = await verifyCurrentPassword(
-                params.currentPassword,
-                "Invalid current password"
+              const { exportKey, credentialVersion } =
+                await verifyCurrentPassword(
+                  params.currentPassword,
+                  "Invalid current password"
+                );
+              if (!credentialVersion) {
+                throw new Error("Missing password record version.");
+              }
+              const prepareWrapper = await params.openVault?.(
+                exportKey,
+                credentialVersion
               );
-              const prepareWrapper = await params.openVault?.(exportKey);
               return await setPassword({
                 password: params.newPassword,
                 prepareWrapper,
@@ -565,17 +619,31 @@ export const opaqueClient = (options: OpaqueClientOptions = {}) => {
               return wrapError(error);
             }
           },
+          inspectResetVault: async (token: string) => {
+            try {
+              return wrapResult(
+                await fetchOrThrow<{ vault: PasswordResetVault | null }>(
+                  $fetch,
+                  "/password-reset/opaque/vault",
+                  { token },
+                  "The password reset link may have expired."
+                )
+              );
+            } catch (error) {
+              return wrapError(error);
+            }
+          },
           resetPassword: async (params: {
             token: string;
             newPassword: string;
             prepareWrapper?: (
-              vault: PasswordResetVault,
-              exportKey: Uint8Array
-            ) => Promise<PasswordVaultWrapper>;
+              exportKey: Uint8Array,
+              credentialVersion: string
+            ) => Promise<PasswordVaultWrapper | undefined>;
           }): Promise<Result<{ success: boolean; exportKey: Uint8Array }>> => {
             try {
               const { exportKey } = await runOpaqueRegistration<
-                { challenge: string; vault?: PasswordResetVault | null },
+                { challenge: string },
                 { success: boolean }
               >({
                 $fetch,
@@ -584,17 +652,13 @@ export const opaqueClient = (options: OpaqueClientOptions = {}) => {
                 challengePath: "/password-reset/opaque/challenge",
                 challengeBody: { token: params.token },
                 completePath: "/password-reset/opaque/complete",
-                completeBody: async ({ vault }, exportKey) => {
-                  if (vault && !params.prepareWrapper) {
-                    throw new Error(
-                      "Open your encrypted data before resetting this password."
-                    );
-                  }
+                completeBody: async (_challenge, exportKey, version) => {
                   return {
                     token: params.token,
-                    vaultWrapper: vault
-                      ? await params.prepareWrapper?.(vault, exportKey)
-                      : undefined,
+                    vaultWrapper: await params.prepareWrapper?.(
+                      exportKey,
+                      version
+                    ),
                   };
                 },
                 messages: {

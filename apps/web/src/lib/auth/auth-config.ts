@@ -39,7 +39,12 @@ import {
   PAYMENT_AUTHORIZATION_TYPE,
   X402_PURCHASE_TYPE,
 } from "@zentity/sdk/protocol";
-import { APIError, type BetterAuthPlugin, betterAuth } from "better-auth";
+import {
+  APIError,
+  type BetterAuthOptions,
+  type BetterAuthPlugin,
+  betterAuth,
+} from "better-auth";
 import {
   createAuthMiddleware,
   getSessionFromCtx,
@@ -200,6 +205,7 @@ import {
   authorizePasskeyEnrollment,
   authorizePasswordChange,
   notifyRecoveryFactorChange,
+  persistPasskeyRegistration,
   readMagicLinkEmail,
   recoveryFactorsPlugin,
 } from "@/lib/auth/recovery-factors";
@@ -2055,11 +2061,27 @@ const cibaAuthorizationDetailsTypes = Object.fromEntries(
   ])
 );
 
+const authDatabaseOptions = {
+  provider: "sqlite",
+  schema: betterAuthSchema,
+} as const;
+
 export const auth = betterAuth({
-  database: drizzleAdapter(db, {
-    provider: "sqlite",
-    schema: betterAuthSchema,
-  }),
+  database: (options: BetterAuthOptions) => {
+    const adapter = drizzleAdapter(db, authDatabaseOptions)(options);
+    const create = adapter.create;
+    adapter.create = (input) =>
+      input.model === "passkey"
+        ? persistPasskeyRegistration(
+            input.data as { credentialID?: unknown; userId?: unknown },
+            (tx) =>
+              tx
+                ? drizzleAdapter(tx, authDatabaseOptions)(options).create(input)
+                : create(input)
+          )
+        : create(input);
+    return adapter;
+  },
   secret: env.BETTER_AUTH_SECRET,
   baseURL: authIssuer,
   trustedOrigins: getTrustedOrigins(),
@@ -2169,6 +2191,31 @@ export const auth = betterAuth({
   user: {
     deleteUser: {
       enabled: true,
+      beforeDelete: async (user) => {
+        const [
+          { deleteIdentityData },
+          { deleteBlockchainAttestationsByUserId },
+          { deleteRetiredSecretBlob, runSecretBlobTransaction },
+          { users },
+        ] = await Promise.all([
+          import("@/lib/db/queries/identity"),
+          import("@/lib/db/queries/attestation"),
+          import("@/lib/privacy/secrets/uploads.server"),
+          import("@/lib/db/schema/auth"),
+        ]);
+        // The authorized endpoint checks the session before invoking this
+        // hook. Erase here so the adapter finds no remaining rows to delete.
+        const blobIds = await runSecretBlobTransaction(async (tx) => {
+          const retired = await deleteIdentityData(user.id, tx);
+          await deleteBlockchainAttestationsByUserId(user.id, tx);
+          await deletePairwiseSubjectsForUser(user.id, tx);
+          await tx.delete(users).where(eq(users.id, user.id)).run();
+          return retired;
+        });
+        for (const id of blobIds) {
+          await deleteRetiredSecretBlob(id);
+        }
+      },
     },
     changeEmail: {
       enabled: true,
@@ -2428,10 +2475,14 @@ export const auth = betterAuth({
       // A passkey on an account that holds one needs a recent user-verified
       // passkey sign-in or an account recovery (`recovery-factors.ts`).
       registration: {
-        afterVerification: async ({ ctx, verification }) => {
+        afterVerification: async ({ ctx, verification, clientData }) => {
           const credentialId = verification.registrationInfo?.credential.id;
           if (credentialId) {
-            await authorizePasskeyEnrollment(ctx, credentialId);
+            await authorizePasskeyEnrollment(
+              ctx,
+              credentialId,
+              clientData as { vaultWrapper?: unknown }
+            );
           }
         },
       },

@@ -320,9 +320,10 @@ export async function updateBlockchainAttestationWallet(
 }
 
 export async function deleteBlockchainAttestationsByUserId(
-  userId: string
+  userId: string,
+  executor: DbExecutor = db
 ): Promise<void> {
-  await db
+  await executor
     .delete(blockchainAttestations)
     .where(eq(blockchainAttestations.userId, userId))
     .run();

@@ -30,6 +30,7 @@ const SAVE_RECOVERY_KEY = /^save recovery key$/i;
 const RECOVERY_KEY_CREATED = /^Created /;
 const DATA_OPEN = /your encrypted data is open/i;
 const DATA_LOCKED = /your encrypted data can't be opened/i;
+const RESET_LOCK_NOTICE = /Your encrypted data stays locked/;
 const RESET_NOTICE = /a new password restores sign-in/i;
 const EMAIL_LABEL = /^Email$/i;
 const PASSWORD_LABEL = /^Password$/i;
@@ -274,7 +275,8 @@ async function saveRecoveryKey(page: Page): Promise<string> {
 async function resetPassword(
   page: Page,
   email: string,
-  recoveryWords?: string
+  recoveryWords?: string,
+  expectLocked = false
 ): Promise<string> {
   await page.goto("/recovery/password");
   await page.getByRole("textbox", { name: EMAIL_LABEL }).fill(email);
@@ -289,12 +291,13 @@ async function resetPassword(
   await expect(page.getByText(BREACH_CHECK_DONE)).toBeVisible({
     timeout: 30_000,
   });
-  await page.getByRole("button", { name: "Reset Password" }).click();
-
+  if (expectLocked) {
+    await expect(page.getByText(RESET_LOCK_NOTICE)).toBeVisible();
+  }
   if (recoveryWords) {
     await page.getByLabel("Recovery key").fill(recoveryWords);
-    await page.getByRole("button", { name: "Reset Password" }).click();
   }
+  await page.getByRole("button", { name: "Reset Password" }).click();
   await page.waitForURL(SIGN_IN_URL);
   await page.getByRole("textbox", { name: EMAIL_LABEL }).fill(email);
   await page.getByLabel(PASSWORD_LABEL).fill(newPassword);
@@ -385,6 +388,54 @@ test.describe("Vault recovery", () => {
     ).toHaveCount(24);
   });
 
+  test("an email-only reset leaves the encrypted data locked", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    const { email } = await createPasswordVaultUser(page, {
+      firstName: "Email Reset",
+    });
+    await page.context().clearCookies();
+    await resetPassword(page, email, undefined, true);
+    await expect(page.getByText(DATA_LOCKED)).toBeVisible();
+  });
+
+  test("uses a connected passkey to change a forgotten vault password", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    await addPrfAuthenticator(page);
+    const { email, password } = await createPasswordVaultUser(page, {
+      firstName: "Passkey Reset",
+    });
+    await registerPasskeyForUser(page, password);
+    await page.context().clearCookies();
+
+    await page.goto("/recovery/password");
+    await page.getByRole("textbox", { name: EMAIL_LABEL }).fill(email);
+    await page.getByRole("button", { name: "Send Reset Link" }).click();
+    await page.goto(await mail.waitForLink(email, "/recovery/password/reset"));
+    await page
+      .getByRole("button", { name: "Sign in with a connected passkey" })
+      .click();
+    await expect(
+      page.getByText("Your passkey opened your encrypted data.")
+    ).toBeVisible();
+
+    const nextPassword = `Reset-${crypto.randomUUID()}`;
+    await page.getByLabel("New Password").fill(nextPassword);
+    await page.getByLabel("Confirm Password").fill(nextPassword);
+    await page.getByLabel("Confirm Password").blur();
+    await expect(page.getByText(BREACH_CHECK_DONE)).toBeVisible();
+    await page.getByRole("button", { name: "Reset Password" }).click();
+    await page.waitForURL("**/dashboard/settings");
+    await page.getByRole("button", { name: CREATE_RECOVERY_KEY }).click();
+    await unlockWithPassword(page, nextPassword);
+    await expect(
+      page.getByTestId("recovery-key-words").locator("li")
+    ).toHaveCount(24);
+  });
+
   test("says plainly when nothing can open the vault", async ({ page }) => {
     await page.goto("/");
     await createPasswordVaultUser(page, {
@@ -411,11 +462,6 @@ test.describe("Vault recovery", () => {
     });
     await registerPasskeyForUser(page, password);
 
-    await expect(
-      await page.request.post("/api/trpc/secrets.removeCredential", {
-        data: { credentialId: "opaque" },
-      })
-    ).toBeOK();
     await authenticator.remove();
     await page.context().clearCookies();
     const newPassword = await resetPassword(page, email);

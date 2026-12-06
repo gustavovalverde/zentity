@@ -5,6 +5,7 @@ import { z } from "zod";
 
 import { getAuthenticationStateBySessionId } from "@/lib/auth/auth-context";
 import { getVaultEnrollment } from "@/lib/db/queries/privacy";
+import { BN254_FR_MODULUS } from "@/lib/privacy/zk/proof-types";
 
 import { protectedProcedure, router } from "../server";
 
@@ -12,7 +13,13 @@ const CREDENTIAL_BINDING_FRESHNESS_MS = 5 * 60 * 1000;
 
 export const credentialBindingCommitmentSchema = z
   .string()
-  .regex(/^0x[0-9a-fA-F]+$/)
+  .regex(/^0x[0-9a-fA-F]{1,64}$/)
+  .pipe(
+    z.string().refine((value) => {
+      const commitment = BigInt(value);
+      return commitment > 0n && commitment < BN254_FR_MODULUS;
+    }, "Commitment must be a nonzero binding circuit field element.")
+  )
   .transform((value) => value.toLowerCase());
 
 function isCredentialBindingConfirmationFresh(confirmedAtMs: number | null) {

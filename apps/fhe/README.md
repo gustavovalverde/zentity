@@ -42,10 +42,7 @@ Keys and ciphertexts cross the wire in tfhe's versioned `safe_serialization` for
 
 ## Run locally
 
-Use the same `INTERNAL_SERVICE_TOKEN` that `pnpm setup` writes to
-`apps/web/.env` when starting the service with `cargo run`.
-
-Set that environment variable before running `cargo run`. The default port is 5001.
+Use the `INTERNAL_SERVICE_TOKEN` and `FHE_RESERVATION_SECRET` that `pnpm setup` writes to `apps/web/.env` when starting the service with `cargo run`. The default port is 5001.
 
 ## Configuration
 
@@ -53,3 +50,4 @@ Set that environment variable before running `cargo run`. The default port is 50
 - `FHE_KEYS_DIR` - ReDB directory for persisted keys
 - `FHE_BODY_LIMIT_MB` - max request body size after decompression (default: `96`; must exceed the largest registered server key, about 60 MB with tfhe 1.8)
 - `INTERNAL_SERVICE_TOKEN` - shared token required for protected routes
+- `FHE_RESERVATION_SECRET` - key reservation signing secret shared only with the web service. Use at least 32 characters and a different value from the transport token.

@@ -2,7 +2,7 @@ import "server-only";
 
 import { and, eq } from "drizzle-orm";
 
-import { db } from "@/lib/db/connection";
+import { type DbExecutor, db } from "@/lib/db/connection";
 import { pairwiseSubjects } from "@/lib/db/schema/oauth-provider";
 
 type PairwiseSubjectType = "user";
@@ -47,9 +47,10 @@ export async function resolvePairwiseSubjectId(
 
 /** Removes the user's pairwise rows. */
 export async function deletePairwiseSubjectsForUser(
-  userId: string
+  userId: string,
+  executor: DbExecutor = db
 ): Promise<void> {
-  await db
+  await executor
     .delete(pairwiseSubjects)
     .where(
       and(

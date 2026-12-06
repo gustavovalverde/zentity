@@ -102,8 +102,19 @@ export const env = createEnv({
     FHE_SERVICE_URL: serviceUrl("http://localhost:5001"),
     OCR_SERVICE_URL: serviceUrl("http://localhost:5004"),
     DOCUMENT_OCR_ENABLED: booleanStringWithDefault(false),
+    FHE_RESERVATION_SECRET: z
+      .string()
+      .min(32)
+      .refine(
+        (value) => value === value.trim(),
+        "FHE_RESERVATION_SECRET cannot have surrounding whitespace"
+      ),
     INTERNAL_SERVICE_TOKEN: z
       .string()
+      .refine(
+        (value) => value === value.trim(),
+        "INTERNAL_SERVICE_TOKEN cannot have surrounding whitespace"
+      )
       .optional()
       .refine(
         (s) => process.env.NODE_ENV !== "production" || (s && s.length >= 32),
