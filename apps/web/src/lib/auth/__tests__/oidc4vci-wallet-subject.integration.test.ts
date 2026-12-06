@@ -170,12 +170,12 @@ describe("OIDC4VCI wallet subjects", () => {
     return code;
   }
 
-  async function walletToken(
+  async function redeemWalletOffer(
     clientId: string,
     keyPair: DpopKeyPair,
     claims?: string[],
     configurationId = CREDENTIAL_CONFIGURATION_ID
-  ): Promise<string> {
+  ) {
     const { status, json } = await postTokenWithDpop(
       {
         grant_type: PRE_AUTHORIZED_GRANT_TYPE,
@@ -191,13 +191,35 @@ describe("OIDC4VCI wallet subjects", () => {
     if (status !== 200) {
       throw new Error(`token request failed: ${JSON.stringify(json)}`);
     }
-    return json.access_token as string;
+    return json as {
+      access_token: string;
+      authorization_details?: { credential_identifiers?: string[] }[];
+    };
+  }
+
+  async function walletToken(
+    clientId: string,
+    keyPair: DpopKeyPair,
+    claims?: string[],
+    configurationId = CREDENTIAL_CONFIGURATION_ID
+  ): Promise<string> {
+    const token = await redeemWalletOffer(
+      clientId,
+      keyPair,
+      claims,
+      configurationId
+    );
+    return token.access_token;
   }
 
   async function requestCredential(
     accessToken: string,
     keyPair: DpopKeyPair,
-    configurationId = CREDENTIAL_CONFIGURATION_ID
+    selector:
+      | { credential_configuration_id: string }
+      | {
+          credential_identifier: string;
+        } = { credential_configuration_id: CREDENTIAL_CONFIGURATION_ID }
   ): Promise<Response> {
     const nonceResponse = await auth.handler(
       new Request(`${AUTH_URL}/oidc4vci/nonce`, { method: "POST" })
@@ -227,7 +249,7 @@ describe("OIDC4VCI wallet subjects", () => {
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          credential_configuration_id: configurationId,
+          ...selector,
           proofs: { jwt: [proofJwt] },
         }),
       })
@@ -563,6 +585,17 @@ describe("OIDC4VCI wallet subjects", () => {
     );
   });
 
+  it("keeps iat in the issuer-signed payload when the offer requests its disclosure", async () => {
+    await seedChipEvidence();
+    const { credentialClaims, credential } = await issueToWallet(
+      await builtInWallet(),
+      ["iat", "chip_verified"]
+    );
+
+    expect(credentialClaims.iat).toBeTypeOf("number");
+    expect(disclosedClaims(credential)).toEqual({ chip_verified: true });
+  });
+
   it.each([false, true])(
     "keeps capped expiry at UTC midnight across a signing clock boundary (deferred=%s)",
     async (deferred) => {
@@ -578,7 +611,9 @@ describe("OIDC4VCI wallet subjects", () => {
         configurationId
       );
       const pendingResponse = deferred
-        ? await requestCredential(accessToken, keyPair, configurationId)
+        ? await requestCredential(accessToken, keyPair, {
+            credential_configuration_id: configurationId,
+          })
         : null;
       const transaction = pendingResponse
         ? ((await pendingResponse.json()) as { transaction_id: string })
@@ -600,7 +635,9 @@ describe("OIDC4VCI wallet subjects", () => {
             keyPair,
             transaction.transaction_id
           )
-        : await requestCredential(accessToken, keyPair, configurationId);
+        : await requestCredential(accessToken, keyPair, {
+            credential_configuration_id: configurationId,
+          });
       expect(response.status).toBe(200);
       const { credentials } = (await response.json()) as {
         credentials: { credential: string }[];
@@ -627,11 +664,9 @@ describe("OIDC4VCI wallet subjects", () => {
       undefined,
       DEFERRED_CONFIGURATION_ID
     );
-    const pending = await requestCredential(
-      accessToken,
-      keyPair,
-      DEFERRED_CONFIGURATION_ID
-    );
+    const pending = await requestCredential(accessToken, keyPair, {
+      credential_configuration_id: DEFERRED_CONFIGURATION_ID,
+    });
     expect(pending.status).toBe(202);
     const { transaction_id: transactionId } = (await pending.json()) as {
       transaction_id: string;
@@ -687,19 +722,26 @@ describe("OIDC4VCI wallet subjects", () => {
         ? DEFERRED_CONFIGURATION_ID
         : CREDENTIAL_CONFIGURATION_ID;
     const keyPair = await createTestDpopKeyPair();
-    const accessToken = await walletToken(
+    const token = await redeemWalletOffer(
       await builtInWallet(),
       keyPair,
       undefined,
       configurationId
     );
+    const accessToken = token.access_token;
+    const useCredentialIdentifier = flow === "immediate without deferral";
+    const credentialIdentifier = useCredentialIdentifier
+      ? token.authorization_details?.[0]?.credential_identifiers?.[0]
+      : undefined;
+    if (useCredentialIdentifier) {
+      expect(credentialIdentifier).toBeTypeOf("string");
+    }
+    const selector = credentialIdentifier
+      ? { credential_identifier: credentialIdentifier }
+      : { credential_configuration_id: configurationId };
     let transactionId: string | undefined;
     if (flow === "deferred poll") {
-      const pending = await requestCredential(
-        accessToken,
-        keyPair,
-        configurationId
-      );
+      const pending = await requestCredential(accessToken, keyPair, selector);
       expect(pending.status).toBe(202);
       ({ transaction_id: transactionId } = await pending.json());
       expect(transactionId).toEqual(expect.any(String));
@@ -736,7 +778,7 @@ describe("OIDC4VCI wallet subjects", () => {
       }
       response = transactionId
         ? await pollDeferredCredential(accessToken, keyPair, transactionId)
-        : await requestCredential(accessToken, keyPair, configurationId);
+        : await requestCredential(accessToken, keyPair, selector);
     } finally {
       issuer.options.deferredIssuance = configuredDeferral;
     }
@@ -766,7 +808,7 @@ describe("OIDC4VCI wallet subjects", () => {
     databaseClock.mockRestore();
     const retry = transactionId
       ? await pollDeferredCredential(accessToken, keyPair, transactionId)
-      : await requestCredential(accessToken, keyPair, configurationId);
+      : await requestCredential(accessToken, keyPair, selector);
     expect(retry.status).toBe(200);
     expect(await retry.json()).toMatchObject({
       credentials: [{ credential: expect.any(String) }],
@@ -856,7 +898,9 @@ describe("OIDC4VCI wallet subjects", () => {
           configurationId
         );
         const pendingResponse = deferred
-          ? await requestCredential(accessToken, keyPair, configurationId)
+          ? await requestCredential(accessToken, keyPair, {
+              credential_configuration_id: configurationId,
+            })
           : null;
         const transaction = pendingResponse
           ? ((await pendingResponse.json()) as { transaction_id: string })
@@ -906,7 +950,9 @@ describe("OIDC4VCI wallet subjects", () => {
               keyPair,
               transaction.transaction_id
             )
-          : await requestCredential(accessToken, keyPair, configurationId);
+          : await requestCredential(accessToken, keyPair, {
+              credential_configuration_id: configurationId,
+            });
         if (timing === "during signing") {
           expect(signed).toBe(true);
           expect(Date.now()).toBe(appNow);
