@@ -10,13 +10,17 @@ import { and, eq, isNull, max } from "drizzle-orm";
 import {
   BaseError,
   createWalletClient,
+  encodeAbiParameters,
   http,
   keccak256,
+  maxUint64,
   parseTransaction,
   publicActions,
   stringToHex,
   TransactionNotFoundError,
   TransactionReceiptNotFoundError,
+  toFunctionSelector,
+  zeroHash,
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 
@@ -313,31 +317,67 @@ function getMintReservation(id: string) {
     .get();
 }
 
-async function mintWasProcessed(
+function readMintCommitment(
   client: RegistrarClient,
   mint: MintReservation,
   height: bigint
 ) {
-  return (
-    (await client.readContract({
-      address: mint.tokenAddress,
-      abi: compliantErc20Abi,
-      functionName: "processedMints",
-      args: [mintIdForReservation(mint.id)],
-      blockNumber: height,
-    })) === true
-  );
+  return client.readContract({
+    address: mint.tokenAddress,
+    abi: compliantErc20Abi,
+    functionName: "processedMints",
+    args: [mintIdForReservation(mint.id)],
+    blockNumber: height,
+  });
 }
 
-function recordMintOutcome(
+type MintOutcome =
+  | { status: "succeeded"; minedHash: Hex | null }
+  | {
+      status: "failed";
+      failureReason: string;
+      mismatch?: { expected: Hex; observed: Hex };
+    };
+
+function mintOutcomeFromCommitment(
+  mint: MintReservation,
+  observed: Hex,
+  minedHash: Hex | null = null
+): MintOutcome | null {
+  if (observed === zeroHash) {
+    return null;
+  }
+  const expected = keccak256(
+    encodeAbiParameters(
+      [{ type: "address" }, { type: "uint256" }],
+      [mint.walletAddress as Address, BigInt(mint.amount)]
+    )
+  );
+  if (observed === expected) {
+    return { status: "succeeded", minedHash };
+  }
+  return {
+    status: "failed",
+    failureReason: "The finalized mint payload does not match the reservation.",
+    mismatch: { expected, observed },
+  };
+}
+
+async function recordMintOutcome(
   tx: DbExecutor,
   id: string,
-  status: "succeeded" | "reverted",
-  minedHash: Hex | null
+  outcome: MintOutcome
 ) {
-  return tx
+  const values =
+    outcome.status === "succeeded"
+      ? outcome
+      : {
+          status: outcome.status,
+          failureReason: outcome.failureReason,
+        };
+  const result = await tx
     .update(registrarMintReservations)
-    .set({ status, minedHash })
+    .set(values)
     .where(
       and(
         eq(registrarMintReservations.id, id),
@@ -345,6 +385,54 @@ function recordMintOutcome(
       )
     )
     .run();
+  if (result.rowsAffected && outcome.status === "failed" && outcome.mismatch) {
+    logger.error(
+      { mintReservationId: id, ...outcome.mismatch },
+      "Mint payload commitment mismatch"
+    );
+  }
+}
+
+async function checkMintBeforeSigning(
+  client: RegistrarClient,
+  mint: MintReservation,
+  height: bigint
+) {
+  const observed = await readMintCommitment(client, mint, height);
+  let outcome = mintOutcomeFromCommitment(mint, observed);
+  if (!outcome) {
+    const supply = await client.readContract({
+      address: mint.tokenAddress,
+      abi: compliantErc20Abi,
+      functionName: "totalSupply",
+      blockNumber: height,
+    });
+    if (supply + BigInt(mint.amount) <= maxUint64) {
+      return true;
+    }
+    outcome = {
+      status: "failed",
+      failureReason: "Mint exceeds the finalized token supply cap.",
+    };
+  }
+  const terminal = outcome;
+  await db.transaction(async (tx) => {
+    await assertFinalizedHead(client.chain.id, height, tx);
+    const open = await tx
+      .select({ id: registrarTransactions.id })
+      .from(registrarTransactions)
+      .where(
+        and(
+          eq(registrarTransactions.mintReservationId, mint.id),
+          isNull(registrarTransactions.settledAt)
+        )
+      )
+      .get();
+    if (!open) {
+      await recordMintOutcome(tx, mint.id, terminal);
+    }
+  });
+  return false;
 }
 
 async function settleReservation(
@@ -357,10 +445,14 @@ async function settleReservation(
   const mint = pending.mintReservationId
     ? await getMintReservation(pending.mintReservationId)
     : null;
-  const mintSucceeded =
-    mint?.status === "pending" &&
-    (receipt?.status === "success" ||
-      (await mintWasProcessed(client, mint, height)));
+  const mintOutcome =
+    mint?.status === "pending"
+      ? mintOutcomeFromCommitment(
+          mint,
+          await readMintCommitment(client, mint, height),
+          receipt?.status === "success" ? receipt.transactionHash : null
+        )
+      : null;
   let generation: string | null = null;
   if (pending.mirrorIssuanceId && receipt?.status === "success") {
     const original = pending.variants[0];
@@ -401,15 +493,8 @@ async function settleReservation(
     if (!settled.rowsAffected) {
       return;
     }
-    if (mintSucceeded && mint) {
-      await recordMintOutcome(
-        tx,
-        mint.id,
-        "succeeded",
-        receipt?.status === "success" ? receipt.transactionHash : null
-      );
-    } else if (mint && receipt?.status === "reverted") {
-      await recordMintOutcome(tx, mint.id, "reverted", receipt.transactionHash);
+    if (mint && mintOutcome) {
+      await recordMintOutcome(tx, mint.id, mintOutcome);
     }
     if (pending.mirrorIssuanceId && generation !== null) {
       await tx
@@ -422,6 +507,18 @@ async function settleReservation(
   return outcome;
 }
 
+const SUPPLY_CAP_SELECTOR = toFunctionSelector("TotalSupplyOverflow()");
+function isSupplyCapError(error: unknown) {
+  const matches = (cause: unknown) =>
+    cause instanceof Error &&
+    (cause.message.includes("TotalSupplyOverflow") ||
+      cause.message.includes(SUPPLY_CAP_SELECTOR));
+  return (
+    matches(error) ||
+    (error instanceof BaseError && Boolean(error.walk(matches)))
+  );
+}
+
 export function submitRegistrarCall(
   client: RegistrarClient,
   wallet: Address,
@@ -431,7 +528,7 @@ export function submitRegistrarCall(
   return reconcileRegistrarAccount(client, wallet, height, () =>
     Promise.resolve(call)
   ).catch(async (error: unknown) => {
-    if (call.mintReservationId) {
+    if (call.mintReservationId && !isSupplyCapError(error)) {
       const fallback =
         error instanceof Error ? error.message : "Mint preparation failed";
       const message =
@@ -515,7 +612,7 @@ export async function reconcileRegistrarAccount(
       return null;
     }
     const outcome = await settleReservation(client, pending, height);
-    if (outcome === "externally_consumed") {
+    if (pending.mintReservationId || outcome === "externally_consumed") {
       return null;
     }
   }
@@ -526,14 +623,10 @@ export async function reconcileRegistrarAccount(
   }
   if (call.mintReservationId) {
     const mint = await getMintReservation(call.mintReservationId);
-    if (mint?.status !== "pending") {
-      return null;
-    }
-    if (await mintWasProcessed(client, mint, height)) {
-      await db.transaction(async (tx) => {
-        await assertFinalizedHead(client.chain.id, height, tx);
-        await recordMintOutcome(tx, mint.id, "succeeded", null);
-      });
+    if (
+      mint?.status !== "pending" ||
+      !(await checkMintBeforeSigning(client, mint, height))
+    ) {
       return null;
     }
   }

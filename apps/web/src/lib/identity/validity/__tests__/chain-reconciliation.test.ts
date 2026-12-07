@@ -9,12 +9,15 @@ import { eq, isNull } from "drizzle-orm";
 import {
   ContractFunctionRevertedError,
   decodeFunctionData,
+  encodeAbiParameters,
   encodeFunctionData,
   keccak256,
+  maxUint64,
   parseTransaction,
   stringToHex,
   TransactionNotFoundError,
   TransactionReceiptNotFoundError,
+  zeroHash,
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -123,7 +126,13 @@ function registrarHarness(chainId: number) {
   let pendingNonce = 0;
   const signed: { nonce: number; data: `0x${string}`; maxFeePerGas: bigint }[] =
     [];
-  const readContract = vi.fn();
+  const defaults: Record<string, unknown> = {
+    processedMints: zeroHash,
+    totalSupply: 0n,
+  };
+  const readContract = vi
+    .fn()
+    .mockImplementation(({ functionName }) => defaults[functionName]);
   const accepted = new Set<string>();
   const send = vi.fn().mockImplementation(({ serializedTransaction }) => {
     pendingNonce = Math.max(
@@ -901,14 +910,14 @@ describe("registrar state reconciliation", () => {
     const rpc = registrarHarness(11_155_111);
     rpc.client.prepareTransactionRequest = vi
       .fn()
-      .mockRejectedValue(new Error("execution reverted: TotalSupplyOverflow"));
+      .mockRejectedValue(new Error("estimate unavailable"));
     await expect(
       submitRegistrarCall(rpc.client, wallet, 10n, {
         to: registry,
         data: "0x",
         mintReservationId: mint?.id,
       })
-    ).rejects.toThrow("TotalSupplyOverflow");
+    ).rejects.toThrow("estimate unavailable");
     expect(rpc.signed).toHaveLength(0);
     await expect(
       db.select().from(registrarMintReservations).all()
@@ -916,7 +925,7 @@ describe("registrar state reconciliation", () => {
       {
         id: mint?.id,
         status: "failed",
-        failureReason: "execution reverted: TotalSupplyOverflow",
+        failureReason: "estimate unavailable",
       },
     ]);
     await expect(
@@ -1064,6 +1073,62 @@ describe("registrar state reconciliation", () => {
     expect(rpc.signed.map(({ nonce }) => nonce)).toEqual([0, 1]);
   });
 
+  it("releases an unprocessed retry when finalized supply cannot cover it", async () => {
+    const rpc = registrarHarness(11_155_111);
+    const input = {
+      userId: await createTestUser(),
+      walletAddress: wallet,
+      networkId: "confidential_sepolia",
+      chainId: 11_155_111,
+      tokenAddress: registry,
+      amount: "2",
+    };
+    const mint = await createMintReservation(input);
+    if (!mint) {
+      throw new Error("Missing test mint reservation");
+    }
+    const call = {
+      to: registry,
+      data: "0x01" as const,
+      mintReservationId: mint.id,
+    };
+    await submitRegistrarCall(rpc.client, wallet, 10n, call);
+    vi.mocked(rpc.client.getTransactionCount).mockResolvedValue(1);
+    vi.mocked(rpc.client.getTransactionReceipt).mockImplementation(
+      ({ hash: txHash }) =>
+        Promise.reject(new TransactionReceiptNotFoundError({ hash: txHash }))
+    );
+    await submitRegistrarCall(rpc.client, wallet, 11n, call);
+    vi.mocked(rpc.client.prepareTransactionRequest).mockRejectedValue(
+      new Error("execution reverted: TotalSupplyOverflow")
+    );
+    await expect(
+      submitRegistrarCall(rpc.client, wallet, 12n, call)
+    ).rejects.toThrow("TotalSupplyOverflow");
+    expect((await createMintReservation({ ...input, amount: "1" }))?.id).toBe(
+      mint.id
+    );
+    rpc.readContract.mockImplementation(({ functionName }) =>
+      functionName === "totalSupply" ? maxUint64 - 1n : zeroHash
+    );
+    await submitRegistrarCall(rpc.client, wallet, 13n, call);
+    expect(await db.select().from(registrarTransactions).get()).toMatchObject({
+      settledAt: expect.any(String),
+      settlementOutcome: "externally_consumed",
+    });
+    expect(
+      await db.select().from(registrarMintReservations).get()
+    ).toMatchObject({
+      id: mint.id,
+      status: "failed",
+      failureReason: "Mint exceeds the finalized token supply cap.",
+    });
+    const retry = await createMintReservation({ ...input, amount: "1" });
+    expect(retry?.id).not.toBe(mint.id);
+    expect(retry?.amount).toBe("1");
+    expect(rpc.signed).toHaveLength(1);
+  });
+
   it.each([
     {
       processed: true,
@@ -1109,7 +1174,6 @@ describe("registrar state reconciliation", () => {
         }),
         mintReservationId: mint.id,
       };
-      rpc.readContract.mockResolvedValue(false);
       await submitRegistrarCall(rpc.client, wallet, 10n, call);
       vi.mocked(rpc.client.getTransactionCount).mockResolvedValue(1);
       vi.mocked(rpc.client.getTransactionReceipt).mockImplementation(
@@ -1127,7 +1191,17 @@ describe("registrar state reconciliation", () => {
                 new TransactionReceiptNotFoundError({ hash: txHash })
               )
       );
-      rpc.readContract.mockResolvedValue(processed);
+      const commitment = processed
+        ? keccak256(
+            encodeAbiParameters(
+              [{ type: "address" }, { type: "uint256" }],
+              [wallet, 1n]
+            )
+          )
+        : zeroHash;
+      rpc.readContract.mockImplementation(({ functionName }) =>
+        functionName === "processedMints" ? commitment : 0n
+      );
       await submitRegistrarCall(rpc.client, wallet, 12n, call);
       expect(await db.select().from(registrarTransactions).get()).toMatchObject(
         {
@@ -1161,8 +1235,52 @@ describe("registrar state reconciliation", () => {
     }
   );
 
+  it("fails and alerts when a finalized mint ID has a different payload", async () => {
+    const rpc = registrarHarness(11_155_111);
+    const mint = await createMintReservation({
+      userId: await createTestUser(),
+      walletAddress: wallet,
+      networkId: "confidential_sepolia",
+      chainId: 11_155_111,
+      tokenAddress: registry,
+      amount: "1",
+    });
+    if (!mint) {
+      throw new Error("Missing test mint reservation");
+    }
+    const call = {
+      to: registry,
+      data: "0x01" as const,
+      mintReservationId: mint.id,
+    };
+    await submitRegistrarCall(rpc.client, wallet, 10n, call);
+    rpc.finalize();
+    rpc.readContract.mockImplementation(({ functionName }) =>
+      functionName === "processedMints" ? hash : 0n
+    );
+    const alert = vi.spyOn(logger, "error").mockImplementation(() => undefined);
+    try {
+      await submitRegistrarCall(rpc.client, wallet, 12n, call);
+      const current = await db.select().from(registrarMintReservations).get();
+      expect(current).toMatchObject({
+        status: "failed",
+        minedHash: null,
+        failureReason:
+          "The finalized mint payload does not match the reservation.",
+      });
+      expect(alert).toHaveBeenCalledWith(
+        expect.objectContaining({ mintReservationId: mint.id }),
+        "Mint payload commitment mismatch"
+      );
+      await submitRegistrarCall(rpc.client, wallet, 13n, call);
+      expect(rpc.signed).toHaveLength(1);
+    } finally {
+      alert.mockRestore();
+    }
+  });
+
   it.each(["success", "reverted"] as const)(
-    "persists the original mint variant's %s receipt after a bump",
+    "reconciles an original %s receipt after a fee bump",
     async (status) => {
       const rpc = registrarHarness(11_155_111);
       const userId = await createTestUser();
@@ -1204,6 +1322,16 @@ describe("registrar state reconciliation", () => {
               )
       );
       rpc.finalize();
+      const commitment = keccak256(
+        encodeAbiParameters(
+          [{ type: "address" }, { type: "uint256" }],
+          [wallet, 1n]
+        )
+      );
+      const observed = status === "success" ? commitment : zeroHash;
+      rpc.readContract.mockImplementation(({ functionName }) =>
+        functionName === "processedMints" ? observed : 0n
+      );
       await submitRegistrarCall(rpc.client, wallet, 23n, call);
       await expect(
         db
@@ -1212,8 +1340,8 @@ describe("registrar state reconciliation", () => {
           .where(eq(registrarMintReservations.id, mint.id))
           .get()
       ).resolves.toMatchObject({
-        status: status === "success" ? "succeeded" : "reverted",
-        minedHash: original,
+        status: status === "success" ? "succeeded" : "pending",
+        minedHash: status === "success" ? original : null,
       });
       expect(rpc.signed).toHaveLength(2);
     }
