@@ -19,6 +19,7 @@ export const wineScenario: RouteScenario = {
   stepUpAction: "Complete Purchase",
   dcr: {
     clientName: "Vino Delivery",
+    idTokenSigningAlgorithm: "ML-DSA-65",
     requestedScopes: buildRequestedScopes(signInScopes, stepUpScopes),
   },
   compliance: [

@@ -99,15 +99,16 @@ function isEncryptedEnvelope(value: string): boolean {
 }
 
 // ---------------------------------------------------------------------------
-// Signing keys (RS256 / EdDSA) on the Better Auth JWT plugin's key store
+// Signing keys on the Better Auth JWT plugin's key store
 // ---------------------------------------------------------------------------
 
-type SigningAlg = "RS256" | "EdDSA";
-
 const SIGNING_KEY_CONFIGS = {
-  RS256: { alg: "RS256", modulusLength: 2048 },
+  RS256: { alg: "RS256", modulusLength: 3072 },
   EdDSA: { alg: "EdDSA", crv: "Ed25519" },
-} as const satisfies Record<SigningAlg, JWKOptions>;
+  "ML-DSA-65": { alg: "ML-DSA-65" },
+} as const satisfies Record<string, JWKOptions>;
+
+type SigningAlg = keyof typeof SIGNING_KEY_CONFIGS;
 
 const SIGNING_ALGS = Object.keys(SIGNING_KEY_CONFIGS) as SigningAlg[];
 
@@ -118,16 +119,16 @@ const KEY_ROTATION_INTERVAL_SECONDS = 90 * DAY_SECONDS;
 const KEY_GRACE_PERIOD_SECONDS = 365 * DAY_SECONDS;
 
 /**
- * The JWT plugin's key policy, which Zentity's signer applies as well. RS256
- * is the primary key because the OAuth provider computes `at_hash` for
- * `keyPairConfig.alg`. The EdDSA access-token key stays out of
- * `keyPairConfigs`, which the provider advertises as ID token algorithms.
- * Rows carry the `KEY_ENCRYPTION_KEY` envelope, so the adapter decrypts them
- * and the plugin must not decrypt again.
+ * The provider advertises the primary and additional algorithms for ID tokens.
+ * EdDSA is reserved for access tokens. The adapter decrypts each private key's
+ * `KEY_ENCRYPTION_KEY` envelope before passing the key to the plugin.
  */
 export const signingKeyOptions = {
   jwks: {
     keyPairConfig: SIGNING_KEY_CONFIGS.RS256,
+    ...(env.PQ_SIGNING_ENABLED
+      ? { keyPairConfigs: [SIGNING_KEY_CONFIGS["ML-DSA-65"]] }
+      : {}),
     disablePrivateKeyEncryption: true,
     rotationInterval: KEY_ROTATION_INTERVAL_SECONDS,
     gracePeriod: KEY_GRACE_PERIOD_SECONDS,
@@ -139,7 +140,25 @@ export const signingKeyOptions = {
 } satisfies JwtOptions;
 
 function isSigningAlg(alg: string | null | undefined): alg is SigningAlg {
-  return alg === "RS256" || alg === "EdDSA";
+  return typeof alg === "string" && Object.hasOwn(SIGNING_KEY_CONFIGS, alg);
+}
+
+export async function initializePqSigning(): Promise<void> {
+  if (!env.PQ_SIGNING_ENABLED) {
+    return;
+  }
+  try {
+    await generateExportedKeyPair({
+      jwks: { keyPairConfig: SIGNING_KEY_CONFIGS["ML-DSA-65"] },
+    });
+  } catch (cause) {
+    throw new Error(
+      "PQ_SIGNING_ENABLED=true requires ML-DSA-65 Web Crypto support (Node.js 24.7+ with OpenSSL 3.5+).",
+      { cause }
+    );
+  }
+  // RPs can cache the first JWKS they see before either client has signed in.
+  await Promise.all([getSigningKey("RS256"), getSigningKey("ML-DSA-65")]);
 }
 
 async function readSigningKeys(
@@ -269,6 +288,9 @@ async function getSigningKey(
 export async function rotateSigningKey(
   alg: SigningAlg
 ): Promise<{ newKid: string; retiredKids: string[] }> {
+  if (alg === "ML-DSA-65" && !env.PQ_SIGNING_ENABLED) {
+    throw new Error("ML-DSA-65 signing requires PQ_SIGNING_ENABLED=true");
+  }
   const newKey = await mintSigningKey(alg);
 
   const now = new Date();
@@ -355,6 +377,16 @@ export async function signJwt(
   const alg = signingConfig?.signingAlgorithm ?? (scoped ? "EdDSA" : "RS256");
   if (!isSigningAlg(alg)) {
     throw new Error(`Unsupported JWT signing algorithm: ${alg}`);
+  }
+  if (
+    alg === "ML-DSA-65" &&
+    !(
+      env.PQ_SIGNING_ENABLED &&
+      !scoped &&
+      (!header?.typ || header.typ === "JWT" || header.typ === "logout+jwt")
+    )
+  ) {
+    throw new Error("ML-DSA-65 is available for opted-in OIDC tokens only");
   }
   return signWithAlg(
     scoped ? await projectAudienceSubject(payload) : payload,

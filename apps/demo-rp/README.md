@@ -171,6 +171,7 @@ For the OAuth token transition release, push at the step the header of `apps/web
 | `NEXT_PUBLIC_ZENTITY_URL` | <http://localhost:3000> | Public Zentity URL. Links point here, VP verification expects `<url>/api/auth` as the credential issuer, and the status list is fetched from this origin, so the demo server must reach it |
 | `BETTER_AUTH_SECRET` | demo-rp-secret... | Auth secret |
 | `ZENTITY_URL` | <http://localhost:3000> | Zentity server URL |
+| `PQ_SIGNING_ENABLED` | `false` | Register Vino Delivery with ML-DSA-65 and verify its ID tokens with the same algorithm. Enable the flag in Zentity too. The other scenarios use RS256. |
 | `OAUTH_DPOP_KEY_SEED` | Required in production | Seed (min 32 chars) for the DPoP key that binds Zentity sign-in tokens. Keep it stable and different from `ZPAY_DPOP_KEY_SEED`. Without it, development uses a key that changes on every restart |
 | `DATABASE_URL` | file:./.data/demo-rp.db | SQLite database URL |
 | `OIDC4VCI_WALLET_CLIENT_ID` | unset | Registered VeriPass wallet client ID |

@@ -155,6 +155,7 @@
     "@commitlint/cli": "^21.2.4",
     "@commitlint/config-conventional": "^21.2.4",
     "@next/bundle-analyzer": "16.4.6",
+    "@noble/post-quantum": "^0.7.1",
     "@owf/token-status-list": "0.8.0",
     "@playwright/test": "1.65.1",
     "@tailwindcss/postcss": "4.3.5",

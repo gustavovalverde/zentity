@@ -139,6 +139,7 @@ export const env = createEnv({
     CLAIM_SIGNING_SECRET: z.string().min(32),
     CIPHERTEXT_HMAC_SECRET: z.string().min(32),
     KEY_ENCRYPTION_KEY: z.string().min(32),
+    PQ_SIGNING_ENABLED: booleanStringWithDefault(false),
     BBS_ISSUER_SECRET: z.string().optional(),
 
     // Social login

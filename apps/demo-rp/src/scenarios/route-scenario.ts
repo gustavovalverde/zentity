@@ -9,6 +9,7 @@ export interface RouteScenarioDcrConfig {
   authorizationDetailsTypes?: string[];
   clientName: string;
   grantTypes?: string[];
+  idTokenSigningAlgorithm?: "ML-DSA-65";
   requestedScopes: string;
 }
 

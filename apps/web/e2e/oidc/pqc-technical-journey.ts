@@ -1,6 +1,13 @@
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import {
+  createHash,
+  createPublicKey,
+  randomBytes,
+  randomUUID,
+  verify,
+} from "node:crypto";
 import { resolve } from "node:path";
 
+import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 import { decodeStatusListJwt, zStatusClaim } from "@owf/token-status-list";
 import { type APIRequestContext, expect, test } from "@playwright/test";
 import {
@@ -8,6 +15,7 @@ import {
   type StoredFirstPartyAuthState,
 } from "@zentity/sdk/fpa";
 import {
+  createDpopClient,
   createJwksTokenVerifier,
   requestTokenEndpoint,
   type TokenVerifier,
@@ -19,6 +27,7 @@ import { resolveJourneyEnvironment } from "../automation/journey-env";
 import { ensureOpaquePasswordRegistration } from "../helpers/opaque-account";
 import {
   createKbJwt,
+  fetchIssuerJwks,
   findIssuedCredentialRecord,
   issueCredentialForPresentation,
   oidcConfig,
@@ -29,8 +38,67 @@ import {
 
 const RP_ORIGIN = "https://journey-rp.example.test";
 const LOGOUT_URI = `${RP_ORIGIN}/logout`;
+const REDIRECT_URI = `${RP_ORIGIN}/callback`;
 const RESOURCE = process.env.MCP_PUBLIC_URL ?? "http://localhost:3300";
 const SCOPE = "openid offline_access";
+const PQ_ENABLED = ["true", "1"].includes(process.env.PQ_SIGNING_ENABLED ?? "");
+const HEADER_BUDGET = 8192;
+
+const registration = {
+  redirect_uris: [REDIRECT_URI],
+  post_logout_redirect_uris: [`${RP_ORIGIN}/signed-out`],
+  backchannel_logout_uri: LOGOUT_URI,
+  backchannel_logout_session_required: true,
+  grant_types: ["authorization_code", "refresh_token"],
+  response_types: ["code"],
+  scope: SCOPE,
+  token_endpoint_auth_method: "none",
+};
+
+type IdAlgorithm = "RS256" | "ML-DSA-65";
+
+async function verifyIndependentSignature(
+  request: APIRequestContext,
+  token: string,
+  alg: IdAlgorithm
+) {
+  const { kid } = decodeProtectedHeader(token);
+  expect(kid).toBeTruthy();
+  const { keys } = await fetchIssuerJwks(request);
+  const jwk = keys.find((key) => key.kid === kid);
+  if (!jwk) {
+    throw new Error("Token kid is missing from issuer JWKS");
+  }
+  expect(jwk.alg).toBe(alg);
+  const [header, payload, encodedSignature] = token.split(".");
+  if (!encodedSignature) {
+    throw new Error("Missing token signature");
+  }
+  const signingInput = Buffer.from(`${header}.${payload}`, "ascii");
+  const signature = Buffer.from(encodedSignature, "base64url");
+  if (alg === "RS256") {
+    const key = createPublicKey({ format: "jwk", key: jwk });
+    expect(key.asymmetricKeyDetails?.modulusLength).toBe(3072);
+    expect(verify("sha256", signingInput, key, signature)).toBe(true);
+    return;
+  }
+  expect(jwk.kty).toBe("AKP");
+  if (typeof jwk.pub !== "string") {
+    throw new Error("Missing AKP public key");
+  }
+  expect(
+    ml_dsa65.verify(signature, signingInput, Buffer.from(jwk.pub, "base64url"))
+  ).toBe(true);
+}
+
+function accessTokenHash(token: string, alg: IdAlgorithm): string {
+  const hash =
+    alg === "ML-DSA-65"
+      ? createHash("shake256", { outputLength: 64 })
+      : createHash("sha256");
+  const digest = hash.update(token, "ascii").digest();
+  return digest.subarray(0, digest.length / 2).toString("base64url");
+}
 
 const journeyCases = [
   {
@@ -43,10 +111,9 @@ const journeyCases = [
         .digest()
         .subarray(0, 16)
         .toString("base64url"),
-    logoutAlg: "RS256",
+    logoutAlg: "RS256" as const,
     credentialConfigurationId: oidcConfig.identityCredentialConfigurationId,
-    // The classical VCI plugin uses the newest signing key across both algorithms.
-    credentialAlgs: ["RS256", "EdDSA"],
+    credentialAlgs: ["RS256"],
     vct: oidcConfig.identityVct,
   },
 ];
@@ -114,13 +181,20 @@ async function verifyLogout(input: {
   sid: string;
   sub: string;
   verifier: TokenVerifier;
-  alg: string;
+  alg: IdAlgorithm;
   endpoint: string;
-}) {
+}): Promise<string> {
   let token: string | null = null;
   const requestId = randomUUID();
   const rp = await createProxyServer({
     async onFetch(testData, callback) {
+      if (
+        testData === requestId &&
+        callback.url === `${oidcConfig.authBaseUrl}/oauth2/jwks` &&
+        callback.method === "GET"
+      ) {
+        return "continue";
+      }
       if (
         testData !== requestId ||
         callback.url !== LOGOUT_URI ||
@@ -170,6 +244,7 @@ async function verifyLogout(input: {
   });
   expect(payload).not.toHaveProperty("nonce");
   reportJwt("logout", token);
+  return token;
 }
 
 async function checkCredential(
@@ -212,7 +287,7 @@ async function checkCredential(
     expect(claims.has(name)).toBe(false);
     claims.set(name, value);
   }
-  expect(claims.get("verified")).toBe(false);
+  expect(claims.get("verified")).toBe(true);
   expect(claims.has("verification_level")).toBe(true);
   expect(decodeProtectedHeader(issuerJwt ?? "").typ).toBe("dc+sd-jwt");
   const {
@@ -251,7 +326,7 @@ async function checkCredential(
   expect(await presented.json()).toMatchObject({
     verified: true,
     presentations: [
-      { issuer: oidcConfig.issuer, status: 0, claims: { verified: false } },
+      { issuer: oidcConfig.issuer, status: 0, claims: { verified: true } },
     ],
   });
   reportJwt("holder binding", kbJwt);
@@ -272,6 +347,211 @@ test.use({
   storageState: { cookies: [], origins: [] },
   trace: "off",
 });
+
+test("discovery reflects the ID token signing policy", async ({ request }) => {
+  const metadata = await request.get("/.well-known/openid-configuration");
+  expect(metadata.status()).toBe(200);
+  const { id_token_signing_alg_values_supported: algorithms } =
+    await metadata.json();
+  expect(algorithms).toEqual(PQ_ENABLED ? ["RS256", "ML-DSA-65"] : ["RS256"]);
+  console.log(
+    `discovery id_token_signing_alg_values_supported=${algorithms.join(",")}`
+  );
+  if (PQ_ENABLED) {
+    const { keys } = await fetchIssuerJwks(request);
+    expect(keys).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ alg: "RS256", kty: "RSA" }),
+        expect.objectContaining({ alg: "ML-DSA-65", kty: "AKP" }),
+      ])
+    );
+    console.log("initial signing JWKS contains RSA and AKP public keys");
+  } else {
+    const response = await request.post(
+      `${oidcConfig.authBaseUrl}/oauth2/register`,
+      {
+        data: { ...registration, id_token_signed_response_alg: "ML-DSA-65" },
+      }
+    );
+    expect(response.status()).toBe(400);
+    const error = await response.json();
+    expect(error.error).toBe("invalid_client_metadata");
+    expect(error.error_description).toContain("id_token_signed_response_alg");
+    console.log(
+      `ML-DSA-65 registration: ${response.status()} ${error.error} (${error.error_description})`
+    );
+  }
+});
+
+for (const alg of ["ML-DSA-65", "RS256"] as const) {
+  test(`${alg} relying party completes OIDC code, refresh, and logout`, async ({
+    request,
+  }) => {
+    test.skip(alg === "ML-DSA-65" && !PQ_ENABLED, "ML-DSA-65 is disabled");
+    test.setTimeout(120_000);
+    const { authBaseUrl, issuer } = oidcConfig;
+    const registrationResponse = await request.post(
+      `${authBaseUrl}/oauth2/register`,
+      {
+        data: {
+          ...registration,
+          client_name: `OIDC journey ${alg}`,
+          ...(alg === "ML-DSA-65" ? { id_token_signed_response_alg: alg } : {}),
+        },
+      }
+    );
+    expect(registrationResponse.status()).toBe(201);
+    const client = await registrationResponse.json();
+    expect(client.id_token_signed_response_alg).toBe(
+      alg === "ML-DSA-65" ? alg : undefined
+    );
+    const clientId: string = client.client_id;
+
+    const signIn = await request.post("/api/auth/sign-up/email", {
+      data: {
+        email: `oidc-journey-${randomUUID()}@example.com`,
+        password: randomBytes(24).toString("base64url"),
+        name: "OIDC journey",
+      },
+    });
+    expect(signIn.status()).toBe(200);
+    const codeVerifier = randomBytes(32).toString("base64url");
+    const nonce = randomUUID();
+    const state = randomUUID();
+    const params = new URLSearchParams({
+      client_id: clientId,
+      response_type: "code",
+      scope: SCOPE,
+      redirect_uri: REDIRECT_URI,
+      code_challenge: createHash("sha256")
+        .update(codeVerifier)
+        .digest("base64url"),
+      code_challenge_method: "S256",
+      nonce,
+      state,
+    });
+    const authorization = await request.get(
+      `${authBaseUrl}/oauth2/authorize?${params}`,
+      {
+        maxRedirects: 0,
+      }
+    );
+    expect(authorization.status()).toBe(302);
+    const consent = new URL(authorization.headers().location ?? "", issuer);
+    expect(consent.pathname).toBe("/oauth/consent");
+    const approved = await request.post(`${authBaseUrl}/oauth2/consent`, {
+      data: { accept: true, oauth_query: consent.search.slice(1) },
+    });
+    expect(approved.status()).toBe(200);
+    const { redirectURI, url } = await approved.json();
+    const callback = new URL(redirectURI ?? url);
+    expect(callback.origin + callback.pathname).toBe(REDIRECT_URI);
+    expect(callback.searchParams.get("state")).toBe(state);
+    const code = callback.searchParams.get("code");
+    if (!code) {
+      throw new Error("Authorization callback returned no code");
+    }
+
+    const dpop = await createDpopClient();
+    async function exchange(form: Record<string, string>) {
+      const { body, response } = await requestTokenEndpoint(
+        dpop,
+        `${authBaseUrl}/oauth2/token`,
+        new URLSearchParams(form),
+        { clientId }
+      );
+      expect(response.status).toBe(200);
+      expect(body).toMatchObject({
+        access_token: expect.any(String),
+        id_token: expect.any(String),
+        refresh_token: expect.any(String),
+      });
+      return body as {
+        access_token: string;
+        id_token: string;
+        refresh_token: string;
+      };
+    }
+    const verifier = createJwksTokenVerifier({
+      issuer,
+      jwksUrl: `${authBaseUrl}/oauth2/jwks`,
+    });
+    async function verifyId(
+      label: string,
+      tokens: Awaited<ReturnType<typeof exchange>>
+    ) {
+      const { payload } = await verifier.verify(tokens.id_token, {
+        audience: clientId,
+        algorithms: [alg],
+        requiredClaims: ["sub", "sid", "exp", "iat", "at_hash"],
+      });
+      expect(payload.at_hash).toBe(accessTokenHash(tokens.access_token, alg));
+      await verifyIndependentSignature(request, tokens.id_token, alg);
+      reportJwt(label, tokens.id_token);
+      return payload;
+    }
+
+    const original = await exchange({
+      grant_type: "authorization_code",
+      code,
+      code_verifier: codeVerifier,
+      redirect_uri: REDIRECT_URI,
+    });
+    const identity = await verifyId(
+      `${alg} authorization code ID token`,
+      original
+    );
+    expect(identity.nonce).toBe(nonce);
+    const refreshed = await exchange({
+      grant_type: "refresh_token",
+      refresh_token: original.refresh_token,
+    });
+    const refreshedIdentity = await verifyId(
+      `${alg} refreshed ID token`,
+      refreshed
+    );
+    expect(refreshedIdentity).toMatchObject({
+      sub: identity.sub,
+      sid: identity.sid,
+    });
+
+    const userinfo = await dpop.fetch(`${authBaseUrl}/oauth2/userinfo`, {
+      accessToken: refreshed.access_token,
+      fetch: (url, init) => {
+        const headers = new Headers(init?.headers);
+        const authorizationBytes = Buffer.byteLength(
+          headers.get("authorization") ?? ""
+        );
+        const dpopBytes = Buffer.byteLength(headers.get("dpop") ?? "");
+        expect(authorizationBytes).toBeGreaterThan(0);
+        expect(dpopBytes).toBeGreaterThan(0);
+        expect(authorizationBytes + dpopBytes).toBeLessThan(HEADER_BUDGET);
+        console.log(
+          `${alg} UserInfo authorization_value_bytes=${authorizationBytes} dpop_value_bytes=${dpopBytes}`
+        );
+        return fetch(url, init);
+      },
+    });
+    expect(userinfo.status).toBe(200);
+    expect((await userinfo.json()).sub).toBe(identity.sub);
+
+    const logout = await verifyLogout({
+      idToken: original.id_token,
+      clientId,
+      sid: identity.sid as string,
+      sub: identity.sub as string,
+      endpoint: `${authBaseUrl}/oauth2/end-session`,
+      verifier,
+      alg,
+    });
+    await verifyIndependentSignature(request, logout, alg);
+    const { keys } = await fetchIssuerJwks(request);
+    expect(keys.some(({ alg: keyAlg }) => keyAlg === "ML-DSA-65")).toBe(
+      PQ_ENABLED
+    );
+  });
+}
+
 for (const config of journeyCases) {
   test(`${config.name} OAuth and credential journey`, async ({ request }) => {
     resolveJourneyEnvironment(
@@ -308,14 +588,7 @@ for (const config of journeyCases) {
     const clientId = await client.ensureClientRegistration({
       request: {
         client_name: `Journey ${config.name}`,
-        redirect_uris: [`${RP_ORIGIN}/callback`],
-        post_logout_redirect_uris: [`${RP_ORIGIN}/signed-out`],
-        backchannel_logout_uri: LOGOUT_URI,
-        backchannel_logout_session_required: true,
-        grant_types: ["authorization_code", "refresh_token"],
-        response_types: ["code"],
-        scope: SCOPE,
-        token_endpoint_auth_method: "none",
+        ...registration,
         ...config.registration,
       },
     });
@@ -444,7 +717,7 @@ for (const config of journeyCases) {
     reportJwt("id", exchange.idToken);
     reportJwt("resource", exchange.accessToken);
     await verifyLogout({
-      idToken: exchange.idToken,
+      idToken: login.idToken,
       clientId,
       sid: id.sid as string,
       sub: id.sub as string,

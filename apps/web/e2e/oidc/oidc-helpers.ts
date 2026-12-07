@@ -614,7 +614,7 @@ export async function verifyIssuedCredential(input: {
   const jwkSet = createLocalJWKSet(input.jwks);
   const verified = await jwtVerify(sdJwt, jwkSet, {
     issuer: ISSUER,
-    algorithms: input.algorithms,
+    ...(input.algorithms ? { algorithms: input.algorithms } : {}),
   });
   const payload = verified.payload as Record<string, unknown>;
   // Holder binding is `cnf.jwk`; a subject would link the holder across

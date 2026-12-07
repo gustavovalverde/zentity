@@ -13,7 +13,7 @@ import { markDueIdentitiesStale } from "@/lib/identity/validity/freshness";
 
 import { adminProcedure, router } from "../server";
 
-const algSchema = z.enum(["RS256", "EdDSA"]);
+const algSchema = z.enum(["RS256", "EdDSA", "ML-DSA-65"]);
 
 export const adminRouter = router({
   rotateSigningKey: adminProcedure

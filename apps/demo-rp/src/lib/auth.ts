@@ -49,10 +49,11 @@ function getIdTokenVerifier() {
   return idTokenVerifier;
 }
 
-async function buildOAuthProfile(tokens: {
-  accessToken?: string | undefined;
-  idToken?: string | undefined;
-}) {
+async function buildOAuthProfile(
+  tokens: { accessToken?: string | undefined; idToken?: string | undefined },
+  clientId: string,
+  idTokenSigningAlgorithm: string
+) {
   let body: Record<string, unknown> = {};
 
   if (tokens.accessToken) {
@@ -75,7 +76,10 @@ async function buildOAuthProfile(tokens: {
       payload: idTokenClaims,
       protectedHeader,
       key,
-    } = await getIdTokenVerifier().verify(tokens.idToken);
+    } = await getIdTokenVerifier().verify(tokens.idToken, {
+      audience: clientId,
+      algorithms: [idTokenSigningAlgorithm],
+    });
 
     // Validate at_hash binding (OIDC Core §3.1.3.6)
     if (tokens.accessToken && idTokenClaims.at_hash !== undefined) {
@@ -172,6 +176,7 @@ function makeProviderConfig(
   clientSecret: string,
   scopes: string[],
   dpopKeyPair: DpopKeyPair,
+  idTokenSigningAlgorithm: string,
   authorizationUrlParams?: Record<string, string>
 ) {
   return {
@@ -192,7 +197,8 @@ function makeProviderConfig(
     pushedAuthorizationRequest: "auto" as const,
     overrideUserInfo: true,
     authorizationUrlParams,
-    getUserInfo: buildOAuthProfile,
+    getUserInfo: (tokens: Parameters<typeof buildOAuthProfile>[0]) =>
+      buildOAuthProfile(tokens, clientId, idTokenSigningAlgorithm),
     async mapProfileToUser(profile: Record<string, unknown>) {
       await pendingProfile.set({ providerId: oauthProviderId, profile });
       const subject =
@@ -291,6 +297,9 @@ function createAuth(
               client.clientSecret,
               scenario.signInScopes,
               dpopKeyPair,
+              (env.PQ_SIGNING_ENABLED &&
+                scenario.dcr.idTokenSigningAlgorithm) ||
+                "RS256",
               buildAuthorizationUrlParams(scenario)
             ),
           ];

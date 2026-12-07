@@ -217,7 +217,10 @@ describe("getAuth provider userinfo", () => {
     expect(authMocks.createOpenIdTokenVerifier).toHaveBeenCalledWith({
       issuerUrl: "http://zentity.example",
     });
-    expect(authMocks.verifyToken).toHaveBeenCalledWith("id-token");
+    expect(authMocks.verifyToken).toHaveBeenCalledWith("id-token", {
+      audience: "test-client",
+      algorithms: ["RS256"],
+    });
   });
 
   it("presents userinfo with the shared sign-in DPoP client", async () => {
