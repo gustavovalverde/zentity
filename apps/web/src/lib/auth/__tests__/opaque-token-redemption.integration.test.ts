@@ -217,6 +217,30 @@ describe("OPAQUE single-use tokens", () => {
       expect(userSessions).toHaveLength(1);
     });
 
+    it("completes concurrent sign-ups for different users", async () => {
+      const first = await startSignUp();
+      const second = await startSignUp();
+      const results = await Promise.all(
+        [first, second].map(({ signupToken, userId }) =>
+          post("/sign-up/opaque/complete", {
+            signupToken,
+            registrationRecord: registrationRecordFor(userId),
+          })
+        )
+      );
+
+      expect(statuses(results)).toEqual([200, 200]);
+      for (const { userId } of [first, second]) {
+        expect(
+          await db
+            .select()
+            .from(sessions)
+            .where(eq(sessions.userId, userId))
+            .all()
+        ).toHaveLength(1);
+      }
+    });
+
     it("rejects a token that was already redeemed", async () => {
       const { signupToken, userId } = await startSignUp();
       const registrationRecord = registrationRecordFor(userId);

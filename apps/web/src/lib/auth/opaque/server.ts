@@ -51,6 +51,21 @@ function buildResetUrl(params: {
   return url.toString();
 }
 
+// Claim each private, random token before writing the account or session.
+async function consumeOpaqueToken(
+  ctx: { context: AuthContext },
+  identifier: string
+) {
+  const adapter = await getCurrentAdapter(ctx.context.adapter);
+  return adapter.consumeOne<Verification>({
+    model: "verification",
+    where: [
+      { field: "identifier", value: identifier },
+      { field: "expiresAt", operator: "gt", value: new Date() },
+    ],
+  });
+}
+
 export const opaque = (options: OpaquePluginOptions) => {
   // Allow lazy evaluation of serverSetup to support Next.js builds
   // where env vars may not be available at module load time
@@ -555,19 +570,10 @@ export const opaque = (options: OpaquePluginOptions) => {
             "registration record"
           );
 
-          // Reset tokens have private, random identifiers. Claim one with a
-          // single delete-and-return before writing the new account record.
-          const adapter = await getCurrentAdapter(ctx.context.adapter);
-          const verification = await adapter.consumeOne<Verification>({
-            model: "verification",
-            where: [
-              {
-                field: "identifier",
-                value: `${RESET_TOKEN_PREFIX}:${ctx.body.token}`,
-              },
-              { field: "expiresAt", operator: "gt", value: new Date() },
-            ],
-          });
+          const verification = await consumeOpaqueToken(
+            ctx,
+            `${RESET_TOKEN_PREFIX}:${ctx.body.token}`
+          );
           if (!verification) {
             throw new APIError("BAD_REQUEST", {
               message: "Invalid reset token",
@@ -709,13 +715,10 @@ export const opaque = (options: OpaquePluginOptions) => {
             "registration record"
           );
 
-          // Consumed before any write so concurrent redemptions of one token
-          // cannot each create a session. A failure after this point burns
-          // the token.
-          const verification =
-            await ctx.context.internalAdapter.consumeVerificationValue(
-              `${SIGNUP_TOKEN_PREFIX}:${ctx.body.signupToken}`
-            );
+          const verification = await consumeOpaqueToken(
+            ctx,
+            `${SIGNUP_TOKEN_PREFIX}:${ctx.body.signupToken}`
+          );
           if (!verification) {
             throw new APIError("BAD_REQUEST", {
               message: "Invalid or expired sign-up token",
