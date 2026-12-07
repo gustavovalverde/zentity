@@ -24,3 +24,11 @@ Use Node 26 and the pnpm version pinned in the fork's `package.json`. Check out 
 3. Run `pnpm pack` in `packages/first-party-apps`, `packages/haip`, `packages/oidc4vci`, and `packages/oidc4vp`. pnpm resolves the `workspace:` peer ranges when it packs each artifact.
 4. Replace the four tarballs in this directory. Update the source commit above and record each archive's SHA-256 hash in the table. When the package version changes, update the `file:` references in `apps/web/package.json`.
 5. From the Zentity root, run `pnpm install --lockfile-only` to update the lockfile. Verify the resulting tarballs and lockfile with `pnpm install --frozen-lockfile` from a clean checkout so pnpm reads the new archives even when the filenames stay the same.
+
+## Confidential-chain contracts
+
+The web app and demo relying party install `zentity-contracts-c926b71.tgz` from this directory. The archive is from commit `c926b7148ea7221c5abb487266f0b0da69ff85d9` of `feat/consent-bound-permits` in the Zentity contracts repository. Its SHA-256 is `6047155188b8d2f951d78818a56cb91868294fa8e891ec559c3fe65b11fd8e06`.
+
+This is the `@zentity/contracts` 0.10.0 candidate. Its package metadata still reports 0.9.0. When 0.10.0 is published, update both applications and the lockfile to use the published package. The confidential-chain deployment must use the version 3 registry and matching compliance contracts.
+
+Registries with `revokeIdentityForAttestation` check the issuance ID when a revocation transaction executes. Base mirrors with `revokeAttestationForGeneration` check the observed compliance generation. The app logs the risk of revoking a replacement when it falls back to address-only revocation on older contracts such as `79579c0`.

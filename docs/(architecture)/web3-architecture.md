@@ -9,7 +9,7 @@ The decision record for the public-read mirror is [ADR-0005: Base compliance mir
 
 ## System Context
 
-The backend signs attestation permits from verified identity state. The browser encrypts identity attributes with the Zama confidential SDK and submits the attestation from the user's wallet. Users authorize decryption and access via explicit grants. The following sections move from system context through the transition flow to Web3-specific mechanics.
+The registrar encrypts the compliance level and blacklist flag for the registry and the user's wallet. It signs an attestation permit over the two resulting ciphertext handles. The user's wallet submits the permit, consent signature, and encrypted attributes. Users authorize decryption and access via explicit grants. The following sections move from system context through the transition flow to Web3-specific mechanics.
 
 ### Key technologies
 
@@ -25,7 +25,7 @@ The backend signs attestation permits from verified identity state. The browser 
 ### Key ideas
 
 - **Encrypted on-chain state**: ciphertext handles only, no plaintext in contracts.
-- **Client-side attestation encryption**: the backend signs the permit; the user's browser encrypts and submits the transaction.
+- **Registrar attestation encryption** binds the permit to the submitted ciphertext handles.
 - **User-controlled access**: decryption and access are gated by user-authorized grants.
 - **FHE-based compliance**: contracts evaluate policies on encrypted data.
 - **Base mirror compliance**: contracts and resource servers can read `isCompliant(user,minLevel)` without learning underlying PII.
@@ -87,15 +87,16 @@ sequenceDiagram
 
   Note over UI,IR: Phase 2 - Web3 Attestation
   UI->>UI: Connect wallet (Reown)
-  Note over UI: User unlocks passkey to authorize attributes
   UI->>BE: Request on-chain attestation
-  BE->>Registrar: Encrypt identity attributes
-  Registrar->>IR: attestIdentity(user, handles, proof)
+  BE->>Registrar: Encrypt compliance level and blacklist flag
+  Registrar-->>BE: Signed permit, ciphertext handles, and input proof
+  BE-->>UI: Permit and encrypted attributes
+  UI->>IR: Submit attestWithPermit with wallet consent
   BE->>BE: Record chain-confirmed validity event
   BE->>Mirror: recordCompliance(user, numericLevel)
 
   Note over User,ERC: Phase 3 - Compliance-Gated Actions
-  User->>IR: grantAccessTo(ComplianceRules)
+  User->>IR: grantAttributeAccess(ComplianceRules, mask, purpose)
   User->>ERC: transfer(to, encAmount, proof)
   ERC->>CR: checkCompliance(user)
   CR->>IR: Read encrypted attributes (ACL-protected)
@@ -122,19 +123,19 @@ sequenceDiagram
 - **Encrypted compliance checks** (no plaintext)
 - **Optional encrypted asset transfers** (demo)
 - **Public Base compliance mirror** for `isCompliant(user,minLevel)` reads
-- **Typical encrypted fields**: date of birth (dobDays), country code, compliance tier, and sanctions status
+- **Confidential registry attributes** are limited to the compliance level and blacklist flag.
 
 ### Encryption boundaries
 
 - **Web2**: Attributes are encrypted off-chain and stored as ciphertexts; only the user can decrypt.
-- **Web3**: Attestations are encrypted client-side and stored on-chain as ciphertext handles.
+- **Web3**: The registrar encrypts both attributes before signing. The registry stores ciphertext handles.
 - **Access**: Users grant contracts explicit access via ACLs; decryption requires user authorization.
 
 ### Encryption points
 
-1. **Client-side encryption** for on-chain attestations and user-initiated encrypted transfers.
-2. **Server-side signing** for registrar permits that authorize the attestation.
-3. **Never encrypted**: wallet addresses, transaction hashes, event metadata, and Base mirror attested/level state.
+1. The registrar encrypts and authorizes attestations with the Zama Node SDK. Local Hardhat uses the SDK’s cleartext test transport.
+2. The browser encrypts user-initiated transfers with the Zama browser SDK.
+3. Wallet addresses, transaction hashes, event metadata, and Base mirror attestation and level are public.
 
 ### Computation under encryption
 
@@ -159,7 +160,7 @@ sequenceDiagram
   participant CR as ComplianceRules
 
   Note over User,ACL: Phase 1 - User grants access
-  User->>IR: grantAccessTo(ComplianceRules)
+  User->>IR: grantAttributeAccess(ComplianceRules, mask, purpose)
   IR->>ACL: Allow CR to read user ciphertexts
   ACL-->>IR: Updated
   IR-->>User: AccessGranted event
@@ -215,8 +216,7 @@ Configuration details (network endpoints, contract addresses, registrar keys) ar
 
 Encrypted:
 
-- Date of birth (dobDays) and nationality
-- Compliance level and sanctions status
+- Compliance level and blacklist flag
 - Compliance results and encrypted balances
 
 Public:
@@ -281,26 +281,25 @@ flowchart TD
   EncIn["Encrypted transfer inputs"]
 
   User -- "Encrypt transfer" --> EncIn
-  Registrar -- "Sign permit" --> User
-  User -- "Encrypt attestation" --> AttIn
-
-  AttIn --> IR["IdentityRegistry"]
+  Registrar -- "Encrypt attributes and sign permit" --> AttIn
+  AttIn --> User
+  User -- "Submit permit, consent, and encrypted inputs" --> IR["IdentityRegistry"]
   EncIn --> ERC["CompliantERC20"]
 
-  IR -- "Stores encrypted attrs" --> IRState["dobDays, country, compliance"]
+  IR -- "Stores encrypted attrs" --> IRState["Compliance level and blacklist flag"]
   IR -- "ACL grants" --> ACL
   ERC --> CR["ComplianceRules"]
   CR --> IR
   CR -- "Encrypted result" --> ERC
 
-  User -- "grantAccessTo" --> IR
+  User -- "grantAttributeAccess" --> IR
 ```
 
 **Key points**:
 
-- **Attestation encryption** happens client-side after the backend signs a registrar permit.
+- **Attestation permits** commit to both ciphertext handles. Each input proof is scoped to the registry and the user’s wallet.
 - **Wallet-initiated operations** use the client-side Zama SDK.
-- **Contracts operate on ciphertexts only**; no plaintext is revealed.
+- **Sepolia confidential contracts** operate on ciphertext handles.
 - **Access is explicit**: users grant contract-level access to their ciphertexts.
 
 ---
@@ -347,7 +346,7 @@ sequenceDiagram
   participant S as Smart Contract
 
   User->>C: Enter value
-  C->>H: encryptTokenAmount() / encryptIdentityAttributesForAttestation()
+  C->>H: encryptTokenAmount()
   H->>SDK: encrypt(contractAddress, userAddress, values)
   SDK-->>H: encryptedValues + inputProof
   H-->>C: encrypted inputs
@@ -390,42 +389,52 @@ sequenceDiagram
   participant BC as IdentityRegistry
 
   User->>UI: Request on-chain attestation
-  UI->>API: Request registrar permit
-  API->>DB: Validate verified identity
-  API->>REG: Sign EIP-712 permit
-  REG-->>API: permit
-  API-->>UI: permit + attributes
-  UI->>UI: Encrypt attributes with Zama SDK
-  UI->>BC: attestWithPermit(permit, encryptedAttributes)
-  BC-->>UI: txHash
+  UI->>User: Request wallet consent signature
+  UI->>API: Request registrar permit with signed consent
+  API->>DB: Validate verified identity and eligibility
+  API->>BC: Read wallet revision and registry nonce
+  API->>REG: Encrypt for registry and wallet, then sign the handles
+  REG-->>API: Permit and encrypted attributes
+  API->>DB: Store the permit digest and authorized consent
+  API-->>UI: Permit and encrypted attributes
+  UI->>BC: Submit attestWithPermit with permit, consent, and encrypted attributes
+  BC-->>UI: Broadcast hash
+  UI->>API: Report the hash to prompt a scan
+  API->>BC: Read finalized registry events
+  API->>DB: Bind the issuance by the permit digest from the event
 ```
 
-### Revocation Flow
+The connected wallet must be linked to the account. Sign-In with Ethereum sign-up links the wallet. If you already have an account, choose **Link wallet** on the attestation page and sign the link request. Linking is a recovery factor change and follows the account's recovery confirmation rules. After linking, register with a passkey session or a Sign-In with Ethereum session for that wallet.
 
-On-chain attestation revocation is one delivery target of the canonical validity pipeline, not a separate business flow:
+An account can have one open permit per issuing registry. The registrar reads the wallet's registry revision and permit nonce at the same block, verifies the wallet's consent, and signs a permit for that nonce. The issuance records the wallet, chain, issuing registry, authorizing verification, the signed EIP-712 permit digest, and the authorized consent. The registrar signature covers the digest of the submitted consent fields. The registry checks that digest before accepting the permit.
 
-1. A revoke transition updates the current account snapshot and appends one `identity_validity_events` row.
-2. The same transition schedules `blockchain_attestation_revocation` in `identity_validity_deliveries` alongside other downstream targets such as credential-status updates, CIBA cancellation, and RP validity notice.
-3. The delivery worker attempts the on-chain revoke outside the snapshot transaction.
-4. If the chain call fails, the delivery stays retryable and the attestation moves to `revocation_pending`.
-5. The same delivery framework handles retries and operator visibility; `admin.retryOnChainRevocation` is an operational convenience, not a second revocation architecture.
+The wallet can report its broadcast hash to prompt a scan. A fee replacement or a lost browser response follows the same confirmation path. The finalized `IdentityAttested` event carries the wallet, attestation ID, and signed permit digest. Ingestion uses that digest to bind the event to the stored issuance. This also covers a forwarded consumption when a later call in the same block overwrites the wallet’s registry state.
 
-Chain-originated revocations and confirmations also feed back through the same validity pipeline, so "confirmed on chain," "revoked on chain," and "valid in product" converge on one lifecycle model.
+The dashboard shows **Submitted, waiting for finality** and the reported transaction after the wallet reports a broadcast. A newer reported permit can appear alongside the current confirmation. With an open permit and no report, the dashboard shows that the wallet has yet to send the transaction. Sepolia confirmation and expiry can lag mining by several minutes. Local Hardhat treats its latest block as finalized. A cancellation or revert leaves the permit open until the finalized timestamp for its issuing registry passes the signed deadline. The registrar caps that deadline at the earlier of the verification expiry, consent expiry, and one hour after the latest block, and requires at least five minutes to submit.
 
-### Base Mirror Flow
+Ingestion stores a height, hash, and most recent scan failure for each issuing registry. Ingestion and registrar reconciliation share a finalized height floor for each chain and reject older snapshots. A registry read used for cleanup must reach the issuance’s own block. If a node reports a different hash at an already finalized height, ingestion logs the mismatch and stops that registry’s scan. Ingestion owns issuance status and uses finalized events and finalized time to update it. Reconciliation records transactions and checks registry state without changing status. A registry stays scheduled while it has live local issuances. Other registries continue scanning and expiring permits. Permit issuance checks the selected registry’s cursor. Use `admin.ingestChainRevocations` to scan from a chosen height without skipping unprocessed finalized blocks.
 
-The Base mirror is a delivery target of the same validity pipeline:
+The permit and the consent receipt use EIP-712 domain version `3`. Consent covers both attributes with mask `0x0C`. Attribute grants support compliance checks (`0`), transfer gating (`1`), and audits (`2`). For Sepolia, deploy a fresh version 3 registry and matching compliance contracts. Before enabling the new deployment, reset the production test database and apply the current schema. This reset includes `blockchain_attestations`, `attestation_evidence`, `identity_validity_source_cursors`, `finalized_network_heads`, `registrar_transactions`, and `registrar_mint_reservations`. Earlier permit hashes, statuses, and cursors refer to the earlier registry interface. Set `CONFIDENTIAL_CHAIN_IDENTITY_REGISTRY`, `CONFIDENTIAL_CHAIN_COMPLIANCE_RULES`, and `CONFIDENTIAL_CHAIN_COMPLIANT_ERC20` to those addresses. The Sepolia deployment configures the app registrar as the token minter.
 
-1. A Sepolia `IdentityAttested` event is observed or an attestation refresh confirms a transaction.
-2. Zentity records a chain-sourced `verified` validity event.
-3. The delivery worker schedules `mirror_compliance_write`.
-4. The mirror writer reads the current compliance level from the identity read model at execution time.
-5. The writer calls Base `IdentityRegistryMirror.recordCompliance(user, level)`.
-6. A revoke transition schedules `mirror_revocation_write`, which calls `revokeAttestation(user)`.
+### Revocation flow
 
-This keeps the mirror eventually consistent with the canonical read model while avoiding a parallel queue or mirror-specific table.
+A validity transition records the desired revocation for the affected issuances. Credential status updates, CIBA cancellation, and RP notices use validity deliveries. A periodic registrar pass compares the desired revocation with finalized state on the original issuing registry. It uses `revokeIdentityForAttestation` to guard the write by the receipt-derived ID. The mirror uses the equivalent generation guard. A revocation belonging to an older verification preserves the current account snapshot.
 
-The mirror is not a second source of identity truth. It is a public delivery surface for payment-time reads, and any new public predicate must go through a separate privacy review before it is added.
+The registrar allocates from the finalized account nonce and its own reserved sequence. An unowned gap stops allocation for that registrar and raises an alert. The registrar saves every signed variant before broadcasting and recovers outstanding reservations before reading contract state for new writes. A finalized receipt for a recorded hash supplies the transaction outcome. A consumed nonce without a recorded receipt settles as externally consumed. Reconciliation then recomputes the desired registry and mirror state. `admin.retryPendingRevocations` runs the same pass on demand.
+
+A mint request returns the account’s open reservation immediately. Each signed or terminal reservation counts once toward the per-network limit. An unsigned mint queued after a transient error uses no slot. The dashboard polls the server’s latest reservation for its outcome and any recorded mined hash. Every attempt uses the same on-chain mint ID, recipient, and amount. The worker reads the finalized payload commitment both when settling a nonce and before signing a new attempt. A match confirms the mint. A mismatch fails it and raises an alert. A zero commitment leaves it pending for a fresh nonce unless the finalized supply proves the requested amount cannot fit. Before the first saved attempt, only a decoded permanent token revert can fail the mint based on estimation. Other errors leave it queued with backoff.
+
+A transaction that stalls for 12 finalized blocks is replaced at the same nonce with higher EIP-1559 fees. The registrar increases both the maximum fee and tip by at least 25%, or by the replacement minimum of 10% plus 1 wei if that is larger. If the cap blocks the bump, the registrar logs the reservation and tries to recover the newest non-rejected variant. If every variant was rejected, it retries the original signed bytes with a 12-finalized-block backoff. Set `REGISTRAR_MAX_FEE_PER_GAS_WEI` to configure the cap, which defaults to 100 gwei.
+
+Deleting an account detaches its live issuances and erases their verification and receipt data. Registry reconciliation purges a detached terminal issuance once a current finalized read shows that its ID is inactive. When the mirror is enabled, cleanup also checks that the mirror no longer holds the detached issuance’s generation. An open permit retains its digest and deadline through consumption or expiry so a late broadcast can also be revoked.
+
+### Base mirror flow
+
+The mirror registrar derives compliance from an issuance only while its ID is active in its issuing registry. A successor registry event marks earlier confirmations as superseded. The mirror records the generation associated with each successful compliance write so a successor generation permits cleanup of a detached issuance. If the wallet has no remaining confirmed issuance or the current verification lacks valid compliance evidence, the desired state is revoked. Each pass reads the finalized Base Sepolia mirror state and sends a write only when it differs. A pending compliance write must settle before the registrar can send a revocation for the same wallet.
+
+A disabled, unreachable, or unobserved issuing registry leaves its wallet’s mirror state unknown. New mirror reservations wait for a finalized read that reaches the issuance block and the source chain’s stored height. The registrar continues settling or recovering existing reservations while their source is unavailable. In the reservation transaction, it rechecks the source rows and heights and recomputes the exact prepared call from current verification evidence and the database clock. The reservation records the source heights, including for a revocation with no eligible issuance. A source change after the reservation commits can briefly leave the mirror stale. The next reconciliation corrects it after the reserved transaction settles.
+
+The checked-in Base Sepolia deployment artifact lists the earlier interface. The contract repository’s release commands deploy fresh Sepolia contracts and upgrade the Base Sepolia mirror proxy in place. Use the regenerated deployment manifests for release validation and app configuration.
 
 ### x402 Proof-of-Human presentation
 
@@ -468,10 +477,10 @@ The token's claims and lifetime are in [Proof of Human](<../(protocols)/oauth-in
 ## Data Privacy Model
 
 1. **Identity verification** happens off-chain (OCR, liveness, face match).
-2. **Identity attributes** are encrypted client-side by the user's browser for the target contract and wallet.
+2. **Attestation attributes** are encrypted by the registrar for the target registry and wallet. The registry requires a nonempty input proof.
 3. **Ciphertext handles** are stored on-chain (no plaintext).
 4. **Compliance checks** operate on ciphertexts (no decryption in contracts).
-5. **Attestation metadata** includes proof and policy hashes for auditability.
+5. **Attestation metadata** includes a proof set hash and numeric policy version. Zentity writes the policy hash to the attestation evidence at permit issuance.
 6. **User decryption** requires explicit authorization (signature-based). The Zama SDK keeps decrypted values, its transport key pair, and the decryption permit in memory only, so nothing decrypted reaches browser storage and a page reload asks for a new signature.
 
 ---

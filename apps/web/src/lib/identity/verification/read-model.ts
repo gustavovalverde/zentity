@@ -11,7 +11,10 @@ import { and, eq } from "drizzle-orm";
 import { cache } from "react";
 
 import { db } from "@/lib/db/connection";
-import { getBlockchainAttestationsByUserId } from "@/lib/db/queries/attestation";
+import {
+  attestationDisplayStatus,
+  getCurrentBlockchainAttestations,
+} from "@/lib/db/queries/attestation";
 import { listActiveHumanityCredentials } from "@/lib/db/queries/humanity";
 import {
   hasProfileSecret,
@@ -27,6 +30,7 @@ import { currentVerificationStatus } from "@/lib/identity/validity/freshness-dea
 
 import {
   type ComplianceResult,
+  complianceOnchainTier,
   deriveComplianceFromChecks,
   isFheComplete,
   type VerificationMethod,
@@ -160,11 +164,6 @@ async function getProofSummaries(
   }));
 }
 
-async function hasConfirmedAttestation(userId: string): Promise<boolean> {
-  const attestations = await getBlockchainAttestationsByUserId(userId);
-  return attestations.some((a) => a.status === "confirmed");
-}
-
 interface OcrClaimData {
   claimHashes?: {
     age?: string | null;
@@ -288,12 +287,12 @@ export async function loadVerificationReadModel(
   activeHumanity = listActiveHumanityCredentials(userId, db)
 ): Promise<VerificationReadModel> {
   // Batch 1: independent queries
-  const [accountIdentity, fheTypes, profileExists, attested, humanityRows] =
+  const [accountIdentity, fheTypes, profileExists, attestations, humanityRows] =
     await Promise.all([
       loadAccountIdentity(userId),
       getEncryptedAttributeTypesByUserId(userId),
       hasProfileSecret(userId),
-      hasConfirmedAttestation(userId),
+      getCurrentBlockchainAttestations(userId),
       activeHumanity,
     ]);
 
@@ -315,7 +314,7 @@ export async function loadVerificationReadModel(
       bundle,
       fheTypes,
       profileExists,
-      attested,
+      attested: false,
       groupedIdentity,
       humanityCredentials,
       humanityUsable,
@@ -375,7 +374,14 @@ export async function loadVerificationReadModel(
     bundle: currentBundle,
     fhe: { complete: isFheComplete(fheTypes), attributeTypes: fheTypes },
     vault: { hasProfileSecret: profileExists },
-    onChainAttested: attested,
+    onChainAttested:
+      isCurrent &&
+      complianceOnchainTier(compliance) > 0 &&
+      attestations.some(
+        (attestation) =>
+          attestation.issuedVerificationId === verificationId &&
+          attestationDisplayStatus(attestation) === "confirmed"
+      ),
     needsDocumentReprocessing:
       compliance.policy.checks.documentVerified && needsDocumentReprocessing,
     groupedIdentity,

@@ -11,7 +11,18 @@ import type {
   ValidityTransitionSource,
 } from "../schema/identity";
 
-import { and, asc, desc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  inArray,
+  isNull,
+  lte,
+  ne,
+  or,
+  sql,
+} from "drizzle-orm";
 
 import {
   LEGACY_SECOND_TIMESTAMP_LENGTH,
@@ -19,6 +30,7 @@ import {
 } from "@/lib/identity/validity/freshness-deadline";
 
 import { type DbExecutor, db } from "../connection";
+import { isoTimestampNow } from "../schema/auth";
 import {
   identityBundles,
   identityValidityDeliveries,
@@ -159,7 +171,7 @@ export async function getIdentityValiditySourceCursor(
 export async function upsertIdentityValiditySourceCursor(
   args: {
     cursor?: string | null;
-    lastSeenBlockHash?: string | null;
+    lastSeenBlockHash?: string | null | undefined;
     lastSeenBlockNumber?: number | null;
     network: string;
     source: ValidityTransitionSource;
@@ -170,6 +182,7 @@ export async function upsertIdentityValiditySourceCursor(
     cursor: args.cursor ?? null,
     lastSeenBlockNumber: args.lastSeenBlockNumber ?? null,
     lastSeenBlockHash: args.lastSeenBlockHash ?? null,
+    scanFailedAt: null,
   };
 
   await executor
@@ -186,6 +199,38 @@ export async function upsertIdentityValiditySourceCursor(
       ],
       set: fields,
     })
+    .run();
+}
+
+export async function recordRegistryScanFailure(scope: string): Promise<void> {
+  const values = {
+    source: "chain" as const,
+    network: scope,
+    scanFailedAt: isoTimestampNow,
+  };
+  await db
+    .insert(identityValiditySourceCursors)
+    .values(values)
+    .onConflictDoUpdate({
+      target: [
+        identityValiditySourceCursors.source,
+        identityValiditySourceCursors.network,
+      ],
+      set: { scanFailedAt: values.scanFailedAt },
+    })
+    .run();
+}
+
+export async function clearRegistryScanFailure(scope: string): Promise<void> {
+  await db
+    .update(identityValiditySourceCursors)
+    .set({ scanFailedAt: null })
+    .where(
+      and(
+        eq(identityValiditySourceCursors.source, "chain"),
+        eq(identityValiditySourceCursors.network, scope)
+      )
+    )
     .run();
 }
 
@@ -275,30 +320,30 @@ export async function createIdentityValidityDeliveries(
   >,
   executor: DbExecutor = db
 ): Promise<void> {
-  if (deliveries.length === 0) {
-    return;
+  const batchSize = 100;
+  for (let index = 0; index < deliveries.length; index += batchSize) {
+    const batch = deliveries.slice(index, index + batchSize);
+    await executor
+      .insert(identityValidityDeliveries)
+      .values(
+        batch.map((delivery) => ({
+          eventId: delivery.eventId,
+          userId: delivery.userId,
+          target: delivery.target,
+          targetKey: delivery.targetKey,
+          status: delivery.status ?? "pending",
+          availableAt: delivery.availableAt,
+        }))
+      )
+      .onConflictDoNothing({
+        target: [
+          identityValidityDeliveries.eventId,
+          identityValidityDeliveries.target,
+          identityValidityDeliveries.targetKey,
+        ],
+      })
+      .run();
   }
-
-  await executor
-    .insert(identityValidityDeliveries)
-    .values(
-      deliveries.map((delivery) => ({
-        eventId: delivery.eventId,
-        userId: delivery.userId,
-        target: delivery.target,
-        targetKey: delivery.targetKey,
-        status: delivery.status ?? "pending",
-        availableAt: delivery.availableAt,
-      }))
-    )
-    .onConflictDoNothing({
-      target: [
-        identityValidityDeliveries.eventId,
-        identityValidityDeliveries.target,
-        identityValidityDeliveries.targetKey,
-      ],
-    })
-    .run();
 }
 
 export async function listIdentityValidityDeliveriesForEvent(
@@ -367,7 +412,12 @@ export async function markIdentityValidityDeliveryDelivered(
       lastError: null,
       updatedAt: deliveredAt,
     })
-    .where(eq(identityValidityDeliveries.id, deliveryId))
+    .where(
+      and(
+        eq(identityValidityDeliveries.id, deliveryId),
+        ne(identityValidityDeliveries.status, "delivered")
+      )
+    )
     .run();
 }
 
@@ -389,6 +439,11 @@ export async function markIdentityValidityDeliveryRetrying(args: {
       lastError: args.error,
       updatedAt: args.lastAttemptedAt,
     })
-    .where(eq(identityValidityDeliveries.id, args.deliveryId))
+    .where(
+      and(
+        eq(identityValidityDeliveries.id, args.deliveryId),
+        ne(identityValidityDeliveries.status, "delivered")
+      )
+    )
     .run();
 }

@@ -109,7 +109,7 @@ pnpm test:e2e:ui     # Run E2E with Playwright UI
 **Hardhat (default):**
 
 - `pnpm test:e2e` starts its own dev server + Hardhat node via `e2e/automation/start-web3-dev.ts`, and deploys with the contracts repo's `deploy:local` script.
-- Contracts repo path defaults to `../zama/zentity-fhevm-contracts` (override with `E2E_CONTRACTS_PATH`). It must be on Hardhat 3 with `@fhevm/hardhat-plugin-v3`, whose node runs Zama's cleartext host contracts so local values can be decrypted.
+- Contracts repo path defaults to `../zama/zentity-fhevm-contracts` (override with `E2E_CONTRACTS_PATH`). Use the contracts revision recorded in `apps/web/vendor/README.md`. It runs Hardhat 3 with `@fhevm/hardhat-plugin-v3`, whose test contracts use Zama's cleartext transport.
 - Uses the seeded E2E database configured by the E2E runner.
 - `e2e/web3/metamask-hardhat.spec.ts` drives a real MetaMask extension through `@tenkeylabs/dappwright`, so the Hardhat project also needs the full Chromium build (`pnpm exec playwright install chromium` once) and downloads MetaMask from GitHub on the first run (set `GITHUB_TOKEN` to avoid the unauthenticated rate limit). dappwright keeps one wallet profile per worker index in the system temp directory, so do not run two Playwright runs on one machine at once.
 
@@ -121,7 +121,7 @@ pnpm test:e2e:ui     # Run E2E with Playwright UI
 **Sepolia (Zama Confidential):**
 
 - Start server with `NEXT_PUBLIC_ENABLE_CONFIDENTIAL_CHAIN=true` and `NEXT_PUBLIC_ENABLE_HARDHAT=false`.
-- Required envs: `E2E_SEPOLIA=true`, `E2E_SEPOLIA_RPC_URL`, and `CONFIDENTIAL_CHAIN_*` contract addresses + registrar key.
+- Required envs: `E2E_SEPOLIA=true`, `E2E_SEPOLIA_RPC_URL`, `E2E_SEPOLIA_SENDER_ADDRESS` for the seeded wallet link, and `CONFIDENTIAL_CHAIN_*` contract addresses + registrar key.
 - Run: `E2E_EXTERNAL_WEB_SERVER=true E2E_SEPOLIA=true pnpm exec playwright test --config playwright.config.mts --project=web3-sepolia` from `apps/web`.
 - The spec drives a real MetaMask extension through `@tenkeylabs/dappwright` (headless Chromium via `--headless=new` unless Playwright runs headed; run `pnpm exec playwright install chromium` once). Each worker imports `E2E_WALLET_SEED_PHRASE` (default: Hardhat's public mnemonic, so set a funded seed) into a fresh wallet, and `E2E_SEPOLIA_ACCOUNT_NAME` optionally selects an account by name.
 - Sepolia E2E **skips** if envs are missing or the MetaMask account has no SepoliaETH (grant compliance access is disabled).
@@ -364,7 +364,7 @@ NFC chip path: `documentVerified` always true; `livenessVerified`/`ageVerified`/
 
 For Noir and NFC evidence records, expiry, renewal, and verifier replacement, see [Verification evidence and retirement](<docs/(protocols)/zk-architecture.md#verification-evidence-and-retirement>).
 
-**Blockchain (optional)** → After verification, users can attest on-chain via `trpc.attestation.*`
+**Blockchain (optional)** → After verification, the registrar encrypts the compliance level and blacklist flag for the registry and user wallet and signs the ciphertext handles through `trpc.attestation.createPermit`. The wallet submits the permit, consent, and encrypted attributes. The dashboard links an unlinked wallet through a session-bound Sign-In with Ethereum challenge and the recovery-factor change gate. The registry commitment is recorded with permit issuance, and a current wallet link and matching commitment are required at confirmation.
 
 All API calls from the client use tRPC (`trpc.zk.*`, `trpc.liveness.*`, `trpc.attestation.*`, etc.).
 

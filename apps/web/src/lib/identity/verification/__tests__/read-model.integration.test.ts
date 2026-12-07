@@ -297,7 +297,7 @@ describe("verification read model", () => {
         identity_bound: false,
         sybil_resistant: false,
       });
-      expect(await getCurrentMirrorComplianceLevel(userId)).toBe(0);
+      expect(await getCurrentMirrorComplianceLevel(userId)).toBeNull();
       expect(await getRpValidityState({ clientId, sub: userId })).toMatchObject(
         { validityStatus: "stale", eventId: null }
       );
@@ -406,7 +406,7 @@ describe("verification read model", () => {
           storedStatus,
         }).toEqual({
           claim: isCurrent,
-          mirrorTier: isCurrent ? 3 : 0,
+          mirrorTier: isCurrent ? 3 : null,
           transitions: isCurrent ? 0 : 1,
           storedStatus: expected,
         });

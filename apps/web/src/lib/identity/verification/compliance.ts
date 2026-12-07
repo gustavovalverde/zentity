@@ -18,8 +18,6 @@
  * does NOT contribute to the on-chain numeric tier — it is its own surface.
  */
 
-import countries from "i18n-iso-countries";
-
 // ─── Orthogonal axes ────────────────────────────────────────────────
 
 export type VerificationMethod = "ocr" | "nfc_chip" | null;
@@ -311,12 +309,4 @@ function validateBirthYearOffset(value: number | null): number | null {
     return null;
   }
   return value;
-}
-
-/**
- * Map ISO 3166-1 alpha-3 country code to its numeric code, or 0 when unknown.
- */
-export function countryCodeToNumeric(alphaCode: string): number {
-  const numeric = countries.alpha3ToNumeric(alphaCode.toUpperCase());
-  return numeric ? Number(numeric) : 0;
 }

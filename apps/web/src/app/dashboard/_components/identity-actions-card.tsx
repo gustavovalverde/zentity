@@ -21,7 +21,6 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { canAccessFeature } from "@/lib/assurance/tier";
 import { cn } from "@/lib/cn";
 
 import { CredentialsSection } from "./credentials-section";
@@ -40,21 +39,9 @@ export function IdentityActionsCard({
   web3Enabled,
 }: Readonly<IdentityActionsCardProps>) {
   const assurance = posture?.assurance ?? null;
-  const auth = posture?.auth ?? null;
   const tier = assurance?.tier ?? 0;
 
   const [credentialsOpen, setCredentialsOpen] = useState(false);
-
-  const canAttest = canAccessFeature("attestation", tier, auth);
-
-  const needsStrongAuthForAttestation =
-    tier >= 2 && auth?.authStrength !== "strong";
-  let attestationPasskeyAction: "auth" | "enroll" | undefined;
-  if (!canAttest && needsStrongAuthForAttestation) {
-    attestationPasskeyAction = posture?.capabilities.hasPasskeys
-      ? "auth"
-      : "enroll";
-  }
 
   return (
     <>
@@ -85,7 +72,7 @@ export function IdentityActionsCard({
               title="Digital ID"
             />
 
-            {/* On-Chain Attestation - requires Tier 2 + strong auth */}
+            {/* On-Chain Attestation */}
             {web3Enabled && (
               <ActionCard
                 actionHref="/dashboard/attestation"
@@ -93,8 +80,7 @@ export function IdentityActionsCard({
                 badge="Web3"
                 description="Publish your verification status on-chain for DeFi and Web3 compliance."
                 icon={Stamp}
-                locked={!canAttest}
-                passkeyAction={attestationPasskeyAction}
+                locked={tier < 2}
                 requiredTier={2}
                 title="On-Chain Attestation"
               />

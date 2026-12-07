@@ -29,6 +29,7 @@ import {
 import {
   attestationEvidence,
   blockchainAttestations,
+  finalizedNetworkHeads,
   humanityChallenges,
   humanityCredentials,
   identityBundles,
@@ -38,6 +39,8 @@ import {
   identityVerificationDrafts,
   identityVerificationJobs,
   identityVerifications,
+  registrarMintReservations,
+  registrarTransactions,
 } from "@/lib/db/schema/identity";
 import {
   firstPartyAuthSessions,
@@ -122,6 +125,9 @@ export async function resetDatabase(): Promise<void> {
   await db.transaction(async (tx) => {
     await tx.delete(attestationEvidence).run();
     await tx.delete(blockchainAttestations).run();
+    await tx.delete(registrarTransactions).run();
+    await tx.delete(registrarMintReservations).run();
+    await tx.delete(finalizedNetworkHeads).run();
     await tx.delete(humanityChallenges).run();
     await tx.delete(humanityCredentials).run();
     await tx.delete(signedClaims).run();

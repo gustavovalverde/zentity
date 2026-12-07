@@ -2,6 +2,7 @@ import type { Hex } from "viem";
 
 import crypto from "node:crypto";
 
+import { makeSignature } from "better-auth/crypto";
 import { and, eq } from "drizzle-orm";
 import { parseSignature, serializeSignature } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
@@ -11,11 +12,21 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { env } from "@/env";
 import { auth } from "@/lib/auth/auth-config";
 import {
+  createSessionAuthenticationContext,
+  getSessionWalletAddress,
+} from "@/lib/auth/auth-context";
+import {
   issueSiweChallenge,
   redeemSiweChallenge,
 } from "@/lib/auth/siwe/server";
 import { db } from "@/lib/db/connection";
-import { accounts, verifications, walletAddresses } from "@/lib/db/schema/auth";
+import {
+  accounts,
+  passkeys,
+  sessions,
+  verifications,
+  walletAddresses,
+} from "@/lib/db/schema/auth";
 import { createTestUser, resetDatabase } from "@/test-utils/db-test-utils";
 
 const AUTH_BASE = "http://localhost:3000/api/auth";
@@ -31,12 +42,16 @@ const UNSTABLE_SIGNATURE_ERROR = /not stable/;
 
 async function post(
   path: string,
-  body: Record<string, unknown>
+  body: Record<string, unknown>,
+  cookie?: string
 ): Promise<{ status: number; json: Record<string, unknown> }> {
   const response = await auth.handler(
     new Request(`${AUTH_BASE}${path}`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        ...(cookie ? { Cookie: cookie, Origin: APP_URL.origin } : {}),
+      },
       body: JSON.stringify(body),
     })
   );
@@ -349,5 +364,117 @@ describe("Sign-In with Ethereum sign-up", () => {
 
     const { status } = await completeSignUp(message, signature);
     expect(status).toBe(401);
+  });
+});
+
+const mockNotifyRecoveryFactorChange = vi.hoisted(() => vi.fn());
+vi.mock(import("@/lib/auth/recovery-factors"), async (importOriginal) => ({
+  ...(await importOriginal()),
+  notifyRecoveryFactorChange: mockNotifyRecoveryFactorChange,
+}));
+
+async function passwordSession(userId: string) {
+  const id = crypto.randomUUID();
+  const token = crypto.randomUUID();
+  await db
+    .insert(sessions)
+    .values({
+      id,
+      token,
+      userId,
+      expiresAt: new Date(Date.now() + 60_000),
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    })
+    .run();
+  await createSessionAuthenticationContext({
+    userId,
+    sessionId: id,
+    loginMethod: "opaque",
+    sourceKind: "better_auth",
+  });
+  return {
+    id,
+    cookie: `better-auth.session_token=${token}.${await makeSignature(token, env.BETTER_AUTH_SECRET)}`,
+  };
+}
+
+const LINK_CHALLENGE = "/wallet/siwe/link/challenge";
+const LINK_COMPLETE = "/wallet/siwe/link/complete";
+const LINK_INPUT = { address: WALLET.address, chainId: CHAIN_ID };
+
+describe("linking a wallet to an established account", () => {
+  beforeEach(async () => {
+    await resetDatabase();
+    mockNotifyRecoveryFactorChange.mockClear();
+  });
+
+  it("links the wallet to the same account, authenticates the wallet, and sends a notice", async () => {
+    const userId = await createTestUser();
+    const session = await passwordSession(userId);
+    const challenge = await post(LINK_CHALLENGE, LINK_INPUT, session.cookie);
+    expect(challenge.status).toBe(200);
+    const message = challenge.json.message as string;
+    const signature = await WALLET.signMessage({ message });
+    expect(
+      (await post(LINK_COMPLETE, { message, signature }, session.cookie)).status
+    ).toBe(200);
+    await expect(getSessionWalletAddress(session.id)).resolves.toBe(
+      WALLET.address
+    );
+    const record = await db
+      .select()
+      .from(walletAddresses)
+      .where(eq(walletAddresses.address, WALLET.address))
+      .get();
+    expect(record?.userId).toBe(userId);
+    const signInMessage = await requestChallenge("sign-in");
+    const signedIn = await completeSignIn(
+      signInMessage,
+      await WALLET.signMessage({ message: signInMessage })
+    );
+    expect(signedIn.json.user).toMatchObject({ id: userId });
+    expect(mockNotifyRecoveryFactorChange).toHaveBeenCalledExactlyOnceWith({
+      userId,
+      notice: "wallet_linked",
+    });
+  });
+
+  it("refuses a link signature submitted from a different session", async () => {
+    const userId = await createTestUser();
+    const session = await passwordSession(userId);
+    const anotherSession = await passwordSession(userId);
+    const challenge = await post(LINK_CHALLENGE, LINK_INPUT, session.cookie);
+    expect(challenge.status).toBe(200);
+    const message = challenge.json.message as string;
+    const signature = await WALLET.signMessage({ message });
+    expect(
+      (await post(LINK_COMPLETE, { message, signature }, anotherSession.cookie))
+        .status
+    ).toBe(401);
+    expect(mockNotifyRecoveryFactorChange).not.toHaveBeenCalled();
+  });
+
+  it("requires re-verification before adding a wallet to a passkey account", async () => {
+    const userId = await createTestUser();
+    const session = await passwordSession(userId);
+    await db
+      .insert(passkeys)
+      .values({
+        id: crypto.randomUUID(),
+        userId,
+        name: "My passkey",
+        publicKey: "fixture",
+        credentialID: crypto.randomUUID(),
+        counter: 0,
+        deviceType: "singleDevice",
+        backedUp: false,
+        createdAt: new Date(),
+      })
+      .run();
+    const response = await post(LINK_CHALLENGE, LINK_INPUT, session.cookie);
+    expect(response.status).toBe(403);
+    expect(response.json.code).toBe("REVERIFICATION_REQUIRED");
+    expect(mockNotifyRecoveryFactorChange).not.toHaveBeenCalled();
   });
 });

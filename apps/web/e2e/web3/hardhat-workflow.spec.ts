@@ -9,7 +9,17 @@
  * To run locally:
  * E2E_RUN_WEB3=true pnpm test:e2e --project=web3-hardhat
  */
+import { createClient } from "@libsql/client";
 import { expect, type Page, test } from "@playwright/test";
+import { identityRegistryAbi } from "@zentity/contracts";
+import {
+  createPublicClient,
+  createTestClient,
+  createWalletClient,
+  decodeFunctionData,
+  http,
+} from "viem";
+import { hardhat } from "viem/chains";
 
 import {
   connectHardhatWallet,
@@ -29,8 +39,6 @@ const LOCAL_HARDHAT_BUTTON = /Local \(Hardhat\) Encrypted/i;
 const REGISTER_ON_BUTTON = /Register on/i;
 const UPDATE_ATTESTATION_BUTTON = /Update Attestation/i;
 const ATTESTED_ON_TEXT = /Attested on/i;
-const TRANSACTION_PENDING_TEXT = /Transaction Pending/i;
-const CHECK_STATUS_BUTTON = /Check Status/i;
 const ATTESTED_ON_CONFIDENTIAL_SEPOLIA_TEXT =
   /Attested on Zama Confidential Sepolia/i;
 const LOCAL_HARDHAT_TEXT = /Local \\(Hardhat\\)/i;
@@ -62,7 +70,192 @@ const recipientAddress =
   process.env.E2E_RECIPIENT_ADDRESS ??
   "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
 const hardhatChainId = 31_337;
+const BYTES_PATTERN = /^0x(?:[a-f0-9]{2})+$/i;
+const BYTES32_PATTERN = /^0x[a-f0-9]{64}$/i;
 const hardhatRpcUrl = `http://127.0.0.1:${process.env.E2E_HARDHAT_PORT ?? 8545}`;
+
+async function expectEncryptedAttestation(
+  page: Page,
+  submit: () => Promise<void>
+) {
+  const node = createTestClient({
+    chain: hardhat,
+    mode: "hardhat",
+    transport: http(hardhatRpcUrl),
+  });
+  await node.setAutomine(false);
+  try {
+    await replacePendingAttestation(page, submit, node.mine);
+  } finally {
+    await node.setAutomine(true);
+  }
+}
+
+async function replacePendingAttestation(
+  page: Page,
+  submit: () => Promise<void>,
+  mine: (args: { blocks: number }) => Promise<void>
+) {
+  const [permitResponse, submissionResponse] = await Promise.all([
+    page.waitForResponse((response) =>
+      response.url().includes("/api/trpc/attestation.createPermit")
+    ),
+    page.waitForResponse((response) =>
+      response.url().includes("/api/trpc/attestation.recordSubmission")
+    ),
+    submit(),
+  ]);
+  expect(permitResponse.ok()).toBe(true);
+  expect(submissionResponse.ok()).toBe(true);
+  const [
+    {
+      result: { data },
+    },
+  ] = await permitResponse.json();
+  expect(data).toEqual({
+    issuanceId: expect.any(String),
+    permit: {
+      proofSetHash: expect.stringMatching(BYTES32_PATTERN),
+      consentDigest: expect.stringMatching(BYTES32_PATTERN),
+      policyVersion: 1,
+      deadline: expect.any(Number),
+      v: expect.any(Number),
+      r: expect.stringMatching(BYTES32_PATTERN),
+      s: expect.stringMatching(BYTES32_PATTERN),
+    },
+    encryptedAttributes: {
+      complianceLevel: expect.stringMatching(BYTES32_PATTERN),
+      isBlacklisted: expect.stringMatching(BYTES32_PATTERN),
+      inputProof: expect.stringMatching(BYTES_PATTERN),
+    },
+    networkConfig: {
+      chainId: hardhatChainId,
+      registryAddress: expect.any(String),
+    },
+  });
+
+  const [
+    {
+      result: {
+        data: { txHash },
+      },
+    },
+  ] = await submissionResponse.json();
+  const client = createPublicClient({
+    chain: hardhat,
+    transport: http(hardhatRpcUrl),
+  });
+  const transaction = await client.getTransaction({ hash: txHash });
+  const decoded = decodeFunctionData({
+    abi: identityRegistryAbi,
+    data: transaction.input,
+  });
+  expect(decoded.functionName).toBe("attestWithPermit");
+  if (decoded.functionName !== "attestWithPermit") {
+    throw new Error("Expected the submitted attestation transaction");
+  }
+  const [
+    permit,
+    consentV,
+    consentR,
+    consentS,
+    mask,
+    consentDeadline,
+    encryptedAttributes,
+  ] = decoded.args;
+  expect(permit).toEqual({
+    ...data.permit,
+    deadline: BigInt(data.permit.deadline),
+  });
+  expect(mask).toBe(0x0c);
+  expect(encryptedAttributes).toEqual(data.encryptedAttributes);
+
+  if (!transaction.to) {
+    throw new Error("Missing registry transaction recipient");
+  }
+  const wallet = createWalletClient({
+    account: transaction.from,
+    chain: hardhat,
+    transport: http(hardhatRpcUrl),
+  });
+  const replacementHash = await wallet.sendTransaction({
+    to: transaction.to,
+    data: transaction.input,
+    value: transaction.value,
+    gas: transaction.gas,
+    nonce: transaction.nonce,
+    gasPrice: 3n * (transaction.gasPrice ?? transaction.maxFeePerGas ?? 1n),
+  });
+  const duplicateHash = await wallet.sendTransaction({
+    to: transaction.to,
+    data: transaction.input,
+    value: transaction.value,
+    gas: transaction.gas,
+    nonce: transaction.nonce + 1,
+    gasPrice: 3n * (transaction.gasPrice ?? transaction.maxFeePerGas ?? 1n),
+  });
+  expect(replacementHash).not.toBe(txHash);
+  await mine({ blocks: 1 });
+  const receipt = await client.getTransactionReceipt({ hash: replacementHash });
+  expect(receipt.status).toBe("success");
+  expect(
+    (await client.getTransactionReceipt({ hash: duplicateHash })).status
+  ).toBe("reverted");
+  await expect(
+    client.getTransactionReceipt({ hash: txHash })
+  ).rejects.toThrow();
+  expect(await client.getTransaction({ hash: replacementHash })).toMatchObject({
+    from: transaction.from,
+    nonce: transaction.nonce,
+  });
+
+  const db = createClient({
+    url: `file:${process.env.E2E_DATABASE_PATH}`,
+  });
+  try {
+    await expect
+      .poll(
+        async () => {
+          const result = await db.execute({
+            sql: `select issuance.status, issuance.submission_hash, issuance.tx_hash,
+              issuance.confirming_block_hash, issuance.consent_receipt
+              from blockchain_attestations issuance
+              where issuance.id = ?`,
+            args: [data.issuanceId],
+          });
+          return result.rows[0];
+        },
+        { timeout: 75_000, intervals: [1000] }
+      )
+      .toMatchObject({
+        status: "confirmed",
+        submission_hash: txHash,
+        tx_hash: replacementHash,
+        confirming_block_hash: receipt.blockHash,
+        consent_receipt: expect.stringMatching(BYTES_PATTERN),
+      });
+  } finally {
+    db.close();
+  }
+  await expect(
+    client.simulateContract({
+      abi: identityRegistryAbi,
+      address: data.networkConfig.registryAddress,
+      account: transaction.from,
+      blockNumber: receipt.blockNumber - 1n,
+      functionName: "attestWithPermit",
+      args: [
+        permit,
+        consentV,
+        consentR,
+        consentS,
+        mask,
+        consentDeadline,
+        { ...encryptedAttributes, inputProof: "0x" },
+      ],
+    })
+  ).rejects.toThrow("MissingInputProof");
+}
 
 /** Lists every browser storage key that holds SDK-persisted decryption state. */
 function findPersistedDecryptionKeys(page: Page): Promise<string[]> {
@@ -119,10 +312,10 @@ test.describe("Web3 workflow (Hardhat + mock relayer)", () => {
     "Web3 tests skipped. Set E2E_RUN_WEB3=true to run. See file header for instructions."
   );
 
-  test("attest, decrypt after reload, grant compliance, mint, and transfer", async ({
+  test("speed up attestation, decrypt after reload, grant compliance, mint, and transfer", async ({
     page,
   }) => {
-    test.setTimeout(180_000);
+    test.setTimeout(240_000);
     const userId = readTestUserId();
     if (userId) {
       process.env.E2E_USER_ID = userId;
@@ -153,6 +346,21 @@ test.describe("Web3 workflow (Hardhat + mock relayer)", () => {
       await hardhatNetworkButton.click();
     }
 
+    const linkWalletButton = page.getByRole("button", {
+      name: "Link wallet",
+      exact: true,
+    });
+    const registerOnNetwork = page.getByRole("button", {
+      name: REGISTER_ON_BUTTON,
+    });
+    await expect(linkWalletButton.or(registerOnNetwork)).toBeVisible({
+      timeout: 60_000,
+    });
+    if (await linkWalletButton.isVisible()) {
+      await linkWalletButton.click();
+      await expect(registerOnNetwork).toBeVisible({ timeout: 60_000 });
+    }
+
     const registerButton = page.getByRole("button", {
       name: REGISTER_ON_BUTTON,
     });
@@ -160,42 +368,14 @@ test.describe("Web3 workflow (Hardhat + mock relayer)", () => {
       name: UPDATE_ATTESTATION_BUTTON,
     });
     const attestedText = page.getByText(ATTESTED_ON_TEXT, { exact: false });
-    const pendingText = page.getByText(TRANSACTION_PENDING_TEXT, {
-      exact: false,
-    });
 
-    await expect(
-      registerButton
-        .or(updateAttestationButton)
-        .or(attestedText)
-        .or(pendingText)
-    ).toBeVisible({ timeout: 60_000 });
-
-    if (await registerButton.isVisible()) {
-      await registerButton.click();
-    } else if (await updateAttestationButton.isVisible()) {
-      await updateAttestationButton.click();
-    }
-
-    await expect(attestedText.or(pendingText)).toBeVisible({
+    await expect(registerButton.or(updateAttestationButton)).toBeVisible({
       timeout: 60_000,
     });
-
-    if (await pendingText.isVisible()) {
-      const checkStatus = page.getByRole("button", {
-        name: CHECK_STATUS_BUTTON,
-      });
-      for (let attempt = 0; attempt < 5; attempt++) {
-        await checkStatus.click();
-        try {
-          await expect(attestedText).toBeVisible({ timeout: 10_000 });
-          break;
-        } catch {
-          await page.waitForTimeout(1000);
-        }
-      }
-    }
-
+    const issue = (await registerButton.isVisible())
+      ? registerButton
+      : updateAttestationButton;
+    await expectEncryptedAttestation(page, () => issue.click());
     await expect(attestedText).toBeVisible({ timeout: 60_000 });
 
     const sepoliaConfirmed = page.getByText(
@@ -220,8 +400,8 @@ test.describe("Web3 workflow (Hardhat + mock relayer)", () => {
     await expect(decryptButton).toBeEnabled({ timeout: 60_000 });
     await decryptButton.click();
 
-    await expect(page.getByText("1990")).toBeVisible({ timeout: 60_000 });
-    await expect(page.getByText("Level 2")).toBeVisible();
+    await expect(page.getByText("Level 2")).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByText("Clear", { exact: true })).toBeVisible();
     // Decrypted identity attributes must not persist in the browser.
     expect(await findPersistedDecryptionKeys(page)).toEqual([]);
 
@@ -271,8 +451,8 @@ test.describe("Web3 workflow (Hardhat + mock relayer)", () => {
     await expect(
       page.getByRole("button", { name: HIDE_DATA_BUTTON })
     ).toBeVisible({ timeout: 60_000 });
-    await expect(page.getByText("1990")).toBeVisible();
     await expect(page.getByText("Level 2")).toBeVisible();
+    await expect(page.getByText("Clear", { exact: true })).toBeVisible();
     expect(await findPersistedDecryptionKeys(page)).toEqual([]);
 
     const complianceGrantedText = page.getByText(COMPLIANCE_GRANTED_TEXT, {

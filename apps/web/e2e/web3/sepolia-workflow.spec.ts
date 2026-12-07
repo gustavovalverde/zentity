@@ -75,6 +75,7 @@ const sepoliaNetwork = {
 const sepoliaEnabled =
   process.env.E2E_SEPOLIA === "true" &&
   Boolean(sepoliaRpcUrl) &&
+  Boolean(senderAddress) &&
   Boolean(process.env.CONFIDENTIAL_CHAIN_REGISTRAR_PRIVATE_KEY) &&
   Boolean(process.env.CONFIDENTIAL_CHAIN_IDENTITY_REGISTRY) &&
   Boolean(process.env.CONFIDENTIAL_CHAIN_COMPLIANCE_RULES) &&
@@ -111,7 +112,7 @@ test.describe("Web3 workflow (Sepolia)", () => {
   test.describe.configure({ timeout: 300_000 });
   test.skip(
     !sepoliaEnabled,
-    "Set E2E_SEPOLIA=true and configure CONFIDENTIAL_CHAIN_* contract addresses + RPC URL to run Sepolia E2E."
+    "Set E2E_SEPOLIA=true and configure E2E_SEPOLIA_SENDER_ADDRESS, CONFIDENTIAL_CHAIN_* contract addresses, and an RPC URL to run Sepolia E2E."
   );
 
   test("attest, decrypt, grant compliance (and optionally mint + transfer)", async ({
@@ -227,8 +228,8 @@ test.describe("Web3 workflow (Sepolia)", () => {
     await decryptButton.click();
     await wallet.sign();
 
-    await expect(page.getByText("1990")).toBeVisible({ timeout: 60_000 });
-    await expect(page.getByText("Level 3")).toBeVisible();
+    await expect(page.getByText("Level 3")).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByText("Clear", { exact: true })).toBeVisible();
 
     const complianceGrantedText = page.getByText(COMPLIANCE_GRANTED_TEXT, {
       exact: false,

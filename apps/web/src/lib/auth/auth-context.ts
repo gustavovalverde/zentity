@@ -50,6 +50,7 @@ interface CreateSessionAuthenticationContextInput {
   sessionId: string;
   sourceKind: AuthenticationSourceKind;
   userId: string;
+  walletAddress?: string;
 }
 
 function assertValidTimestamp(value: Date, fieldName: string): Date {
@@ -180,6 +181,7 @@ export function createSessionAuthenticationContext(
           `session ${input.sessionId} createdAt`
         ),
         sourceSessionId: input.sessionId,
+        walletAddress: loginMethod === "eip712" ? input.walletAddress : null,
         referenceType: "session",
         referenceId: input.sessionId,
       } satisfies NewAuthenticationContext)
@@ -238,6 +240,7 @@ export function replaceSessionAuthenticationContext(
         authStrength,
         authenticatedAt: new Date(),
         sourceSessionId: input.sessionId,
+        walletAddress: loginMethod === "eip712" ? input.walletAddress : null,
         referenceType: "session",
         referenceId: input.sessionId,
       } satisfies NewAuthenticationContext)
@@ -276,6 +279,29 @@ async function getAuthenticationStateById(
   }
 
   return toAuthenticationState(row);
+}
+
+export async function getSessionWalletAddress(
+  sessionId: string
+): Promise<string | null> {
+  const row = await db
+    .select({ address: authenticationContexts.walletAddress })
+    .from(sessions)
+    .innerJoin(
+      authenticationContexts,
+      eq(sessions.authContextId, authenticationContexts.id)
+    )
+    .where(
+      and(
+        eq(sessions.id, sessionId),
+        eq(sessions.userId, authenticationContexts.userId),
+        eq(authenticationContexts.sourceSessionId, sessionId),
+        eq(authenticationContexts.sourceKind, "better_auth"),
+        eq(authenticationContexts.loginMethod, "eip712")
+      )
+    )
+    .get();
+  return row?.address ?? null;
 }
 
 export async function getAuthenticationStateBySessionId(

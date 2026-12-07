@@ -58,6 +58,7 @@ import {
   passkeys,
   users,
   verifications,
+  walletAddresses,
 } from "@/lib/db/schema/auth";
 import { secretWrappers } from "@/lib/db/schema/privacy";
 import { sendAccountSecurityNotice } from "@/lib/email/auth";
@@ -615,6 +616,7 @@ type RecoveryFactorNotice =
   | "social_account_removed"
   | "vault_reset"
   | "vault_root_replaced"
+  | "wallet_linked"
   | "wallet_removed";
 
 const NOTICE_SUMMARIES: Record<
@@ -643,6 +645,7 @@ const NOTICE_SUMMARIES: Record<
   vault_reset: "The encryption keys of your Zentity account were reset.",
   vault_root_replaced:
     "New encryption keys were set up for your Zentity account.",
+  wallet_linked: "A wallet was linked to your Zentity account.",
   wallet_removed: "A wallet was removed from your Zentity account.",
 };
 
@@ -1202,6 +1205,12 @@ async function afterRemoval(ctx: HookCtx) {
   const returned = (ctx.context as { returned?: unknown }).returned;
   if (!pending || isAPIError(returned)) {
     return;
+  }
+  if (pending.notice === "wallet_removed") {
+    await db
+      .delete(walletAddresses)
+      .where(eq(walletAddresses.userId, pending.userId))
+      .run();
   }
   await notifyRecoveryFactorChange(pending);
 }

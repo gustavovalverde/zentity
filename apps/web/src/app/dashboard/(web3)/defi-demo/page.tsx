@@ -3,7 +3,7 @@ import { redirect } from "next/navigation";
 
 import { isWeb3Enabled } from "@/env";
 import { getCachedSession } from "@/lib/auth/session";
-import { getBlockchainAttestationsByUserId } from "@/lib/db/queries/attestation";
+import { getCurrentBlockchainAttestations } from "@/lib/db/queries/attestation";
 import { getComplianceStatus } from "@/lib/identity/verification/read-model";
 
 import { DefiDemoClient } from "./_components/defi-demo-client";
@@ -22,7 +22,7 @@ export default async function DefiDemoPage() {
   const [verificationStatus, attestations] = userId
     ? await Promise.all([
         getComplianceStatus(userId),
-        getBlockchainAttestationsByUserId(userId),
+        getCurrentBlockchainAttestations(userId),
       ])
     : [null, []];
 

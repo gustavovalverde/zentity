@@ -48,7 +48,6 @@ minimumReleaseAgeExclude:
   - marked@18.2.1
   - minimatch@11.0.9
   - viem@2.58.0
-  - '@zentity/contracts@0.9.0'
 
 overrides:
   # The Better Auth UI still pulls in API Key with a better-call 1.4.5 peer.
@@ -58,6 +57,7 @@ overrides:
   '@mapbox/node-pre-gyp@1.0.9>tar': 8.1.3
   'cross-spawn@>=7.0.0 <7.1.1': 7.1.2
   'mermaid>dompurify@<3.5.0': 3.5.1
+  'tar@<7.5.22': 7.5.23
   'ws@>=8.0.0 <8.22.0': 8.23.0
   'glob@>=9.0.0 <14.0.2': 14.0.6
   'minimatch@>=7.0.0 <11.0.1': 11.0.9

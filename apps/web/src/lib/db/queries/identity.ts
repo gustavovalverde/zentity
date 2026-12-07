@@ -51,6 +51,8 @@ import {
   signedClaims,
   zkChallenges,
 } from "../schema/privacy";
+import { detachAttestationsForRevocation } from "./attestation";
+import { retireHumanityCredentials } from "./humanity";
 import { identityVerificationExpiry } from "./identity-validity";
 
 export function isChipVerified(v: IdentityVerification | null): boolean {
@@ -238,6 +240,7 @@ export async function resolveDedupKeyForUser(args: {
 
 export async function deleteIdentityData(userId: string): Promise<void> {
   await db.transaction(async (tx) => {
+    await detachAttestationsForRevocation(userId, tx);
     await tx
       .delete(pushSubscriptions)
       .where(eq(pushSubscriptions.userId, userId))
@@ -1142,16 +1145,7 @@ export async function revokeIdentity(
     // gates on bundle validity). Auditors can still read the row by
     // `revokedAt`; the unique-active index releases the provider slot for
     // a future re-attach.
-    await tx
-      .update(humanityCredentials)
-      .set({ revokedAt: now, updatedAt: now })
-      .where(
-        and(
-          eq(humanityCredentials.userId, userId),
-          isNull(humanityCredentials.revokedAt)
-        )
-      )
-      .run();
+    await retireHumanityCredentials(userId, now, tx);
 
     // Step 3: Clear selected credential state on the identity bundle
     let shouldRecordRevocation = false;

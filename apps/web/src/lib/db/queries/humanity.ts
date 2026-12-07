@@ -102,6 +102,23 @@ export async function listActiveHumanityCredentials(
   return await selectActiveHumanityCredentials(userId, executor);
 }
 
+export async function retireHumanityCredentials(
+  userId: string,
+  revokedAt: string,
+  executor: DbExecutor
+): Promise<void> {
+  await executor
+    .update(humanityCredentials)
+    .set({ revokedAt, updatedAt: revokedAt })
+    .where(
+      and(
+        eq(humanityCredentials.userId, userId),
+        isNull(humanityCredentials.revokedAt)
+      )
+    )
+    .run();
+}
+
 // ─── Challenge lifecycle ─────────────────────────────────────────────
 
 export async function createHumanityChallenge(args: {

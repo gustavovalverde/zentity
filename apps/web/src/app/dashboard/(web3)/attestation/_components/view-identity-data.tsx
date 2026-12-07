@@ -14,11 +14,9 @@ import { useAppKitAccount } from "@reown/appkit/react";
 import { useQuery } from "@tanstack/react-query";
 import { identityRegistryAbi } from "@zentity/contracts";
 import {
-  CalendarDays,
   Eye,
   EyeOff,
   Flag,
-  Globe,
   KeyRound,
   Lock,
   RefreshCw,
@@ -54,7 +52,6 @@ import {
   resolveIdentityAttributeHandles,
 } from "@/lib/blockchain/confidential/identity-attributes";
 import { cn } from "@/lib/cn";
-import { getCountryName } from "@/lib/privacy/zk/country";
 import { useTRPC } from "@/lib/trpc/client";
 
 const CONFIDENTIAL_SESSION_TTL_HOURS = Math.round(
@@ -160,21 +157,12 @@ export function ViewIdentityData() {
     if (!networksData?.networks) {
       return null;
     }
-    if (chainId) {
-      const matching = networksData.networks.find(
-        (n) =>
-          n.attestation?.status === "confirmed" &&
-          n.identityRegistry &&
-          n.chainId === chainId
-      );
-      if (matching) {
-        return matching;
-      }
-      return null;
-    }
     return (
       networksData.networks.find(
-        (n) => n.attestation?.status === "confirmed" && n.identityRegistry
+        (network) =>
+          network.attestation?.status === "confirmed" &&
+          network.identityRegistry &&
+          (!chainId || network.chainId === chainId)
       ) ?? null
     );
   }, [networksData, chainId]);
@@ -208,26 +196,6 @@ export function ViewIdentityData() {
     query: { enabled: readEnabled },
   });
 
-  const { data: birthYearHandle, isLoading: isBirthYearLoading } =
-    useReadContract({
-      address: contractAddress,
-      abi: identityRegistryAbi,
-      functionName: "getBirthYearOffset",
-      args: address ? [address] : undefined,
-      account: address,
-      query: { enabled: readEnabled },
-    });
-
-  const { data: countryCodeHandle, isLoading: isCountryLoading } =
-    useReadContract({
-      address: contractAddress,
-      abi: identityRegistryAbi,
-      functionName: "getCountryCode",
-      args: address ? [address] : undefined,
-      account: address,
-      query: { enabled: readEnabled },
-    });
-
   const { data: complianceLevelHandle, isLoading: isComplianceLoading } =
     useReadContract({
       address: contractAddress,
@@ -249,39 +217,25 @@ export function ViewIdentityData() {
     });
 
   const isLoadingContract =
-    isAttestedLoading ||
-    isBirthYearLoading ||
-    isCountryLoading ||
-    isComplianceLoading ||
-    isBlacklistLoading;
+    isAttestedLoading || isComplianceLoading || isBlacklistLoading;
 
   const identityAttributeHandles = useMemo(
     () =>
       resolveIdentityAttributeHandles({
-        birthYearOffset: birthYearHandle,
-        countryCode: countryCodeHandle,
         complianceLevel: complianceLevelHandle,
         isBlacklisted: blacklistHandle,
       }),
-    [birthYearHandle, countryCodeHandle, complianceLevelHandle, blacklistHandle]
+    [complianceLevelHandle, blacklistHandle]
   );
 
   const encryptedIdentitySnapshotKey = useMemo(
     () =>
       [
         contractAddress ?? "missing-contract",
-        birthYearHandle ?? "missing-birth-year",
-        countryCodeHandle ?? "missing-country",
         complianceLevelHandle ?? "missing-compliance",
         blacklistHandle ?? "missing-blacklist",
       ].join(":"),
-    [
-      contractAddress,
-      birthYearHandle,
-      countryCodeHandle,
-      complianceLevelHandle,
-      blacklistHandle,
-    ]
+    [contractAddress, complianceLevelHandle, blacklistHandle]
   );
 
   const canDecrypt = Boolean(
@@ -367,17 +321,6 @@ export function ViewIdentityData() {
     !(walletMismatch || isDecrypting) &&
       (isVisible || decryptedData || canDecrypt)
   );
-
-  // Calculate birth year from offset
-  const birthYear = decryptedData
-    ? 1900 + decryptedData.birthYearOffset
-    : undefined;
-
-  // Get country name from numeric code
-  const countryName = decryptedData
-    ? (getCountryName(decryptedData.countryCode) ??
-      `Unknown (${decryptedData.countryCode})`)
-    : undefined;
 
   // Not connected, no confirmed attestation, or no contract address
   if (!(address && confirmedNetwork && contractAddress)) {
@@ -494,18 +437,6 @@ export function ViewIdentityData() {
 
         {/* Identity Data Display */}
         <div className="space-y-3">
-          <IdentityField
-            icon={CalendarDays}
-            isVisible={isVisible}
-            label="Birth Year"
-            value={birthYear?.toString()}
-          />
-          <IdentityField
-            icon={Globe}
-            isVisible={isVisible}
-            label="Country"
-            value={countryName}
-          />
           <IdentityField
             icon={ShieldCheck}
             isVisible={isVisible}

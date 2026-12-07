@@ -15,10 +15,6 @@ import { createAuthenticationContext } from "@/lib/auth/auth-context";
 import { POLICY_VERSION } from "@/lib/blockchain/attestation/policy";
 import { db } from "@/lib/db/connection";
 import {
-  createBlockchainAttestation,
-  updateBlockchainAttestationConfirmed,
-} from "@/lib/db/queries/attestation";
-import {
   createVerification,
   reconcileIdentityBundle,
   upsertIdentityBundle,
@@ -30,6 +26,7 @@ import {
   insertSignedClaim,
 } from "@/lib/db/queries/privacy";
 import { passkeys, sessions } from "@/lib/db/schema/auth";
+import { blockchainAttestations } from "@/lib/db/schema/identity";
 import { materializeVerificationChecks } from "@/lib/identity/verification/materialize";
 import { createTestUser, resetDatabase } from "@/test-utils/db-test-utils";
 
@@ -316,13 +313,28 @@ describe("assurance data layer", () => {
     const userId = await createTestUser();
     await createBundleWithKeys(userId);
 
-    const attestation = await createBlockchainAttestation({
-      userId,
-      walletAddress: "0x1234567890abcdef1234567890abcdef12345678",
-      networkId: "sepolia",
-      chainId: 11_155_111,
-    });
-    await updateBlockchainAttestationConfirmed(attestation.id, 12_345);
+    await db
+      .insert(blockchainAttestations)
+      .values({
+        userId,
+        walletAddress: "0x1234567890abcdef1234567890abcdef12345678",
+        networkId: "sepolia",
+        chainId: 11_155_111,
+        status: "confirmed",
+        permitHash: "0xfingerprint",
+        registryAddress: "0x0000000000000000000000000000000000000001",
+        issuedCommitment: "0xcommitment",
+        issuedVerificationId: crypto.randomUUID(),
+        permitDeadline: 1_800_000_000,
+        permitNonce: "0",
+        consentReceipt: "0xconsent",
+        consentScope: "0x0c",
+        confirmingBlockHash: "0xblock",
+        chainAttestationId: "1",
+        txHash: `0x${"a".repeat(64)}`,
+        blockNumber: 12_345,
+      })
+      .run();
 
     const assurance = await getAccountAssurance(userId);
     expect(assurance.details.onChainAttested).toBe(true);

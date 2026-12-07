@@ -1,22 +1,43 @@
 import "server-only";
 
-import { and, eq, inArray, sql, TransactionRollbackError } from "drizzle-orm";
+import { identityRegistryAbi } from "@zentity/contracts";
+import { and, eq, ne, sql } from "drizzle-orm";
 import { parseAbiItem } from "viem";
 
+import {
+  assertFinalizedHead,
+  observeFinalizedHead,
+} from "@/lib/blockchain/attestation/finalized-head";
 import {
   createNetworkPublicClient,
   getNetworkById,
 } from "@/lib/blockchain/networks";
-import { db } from "@/lib/db/connection";
+import { type DbExecutor, db } from "@/lib/db/connection";
 import {
+  type AttestationReceipt,
+  expireAttestationPermits,
+  findAttestationPermit,
+  getRegistryIssuance,
+  listActiveIssuanceRegistries,
+  type RegistryWallet,
+  supersedeOlderIssuances,
+} from "@/lib/db/queries/attestation";
+import { retireHumanityCredentials } from "@/lib/db/queries/humanity";
+import {
+  clearRegistryScanFailure,
   getIdentityValiditySnapshot,
   getIdentityValiditySourceCursor,
+  recordRegistryScanFailure,
   upsertIdentityValiditySourceCursor,
 } from "@/lib/db/queries/identity-validity";
 import {
   blockchainAttestations,
   identityBundles,
+  identityValidityEvents,
+  identityVerifications,
 } from "@/lib/db/schema/identity";
+import { logError } from "@/lib/logging/error-logger";
+import { logger } from "@/lib/logging/logger";
 
 import {
   recordChainAttestationConfirmed,
@@ -25,7 +46,7 @@ import {
 
 const MAX_BLOCK_RANGE = 50_000;
 const IDENTITY_ATTESTED_EVENT = parseAbiItem(
-  "event IdentityAttested(address indexed user)"
+  "event IdentityAttested(address indexed user, uint256 indexed attestationId, bytes32 indexed permitHash)"
 );
 const IDENTITY_REVOKED_EVENT = parseAbiItem(
   "event IdentityRevoked(address indexed user)"
@@ -63,10 +84,75 @@ function compareLogPosition(
   return (left.logIndex ?? -1) - (right.logIndex ?? -1);
 }
 
+type ChainNetwork = NonNullable<ReturnType<typeof getNetworkById>>;
+const scans = new Map<string, ReturnType<typeof scanRegistry>>();
+
+function scanIssuingRegistry(
+  network: ChainNetwork,
+  registry: string,
+  fromBlock?: number
+): ReturnType<typeof scanRegistry> {
+  const key = `${network.id}:${network.chainId}:${registry}`;
+  const active = scans.get(key);
+  if (active) {
+    return fromBlock === undefined
+      ? active
+      : active.then(() => scanIssuingRegistry(network, registry, fromBlock));
+  }
+  const running = scanRegistry(network, registry, fromBlock)
+    .catch(async (error: unknown) => {
+      logError(error, { path: "validity.chain-ingest", operation: key });
+      await recordRegistryScanFailure(key);
+      throw error;
+    })
+    .finally(() => scans.delete(key));
+  scans.set(key, running);
+  return running;
+}
+
 export async function ingestChainValidityEvents(args: {
-  fromBlock?: number;
   networkId: string;
-}): Promise<{
+  registryAddress?: string;
+  fromBlock?: number;
+}) {
+  const network = getNetworkById(args.networkId);
+  if (!(network?.enabled && network.contracts.identityRegistry)) {
+    throw new Error(
+      `Chain validity ingress is not configured for ${args.networkId}`
+    );
+  }
+  if (args.registryAddress) {
+    return scanIssuingRegistry(
+      network,
+      args.registryAddress.toLowerCase(),
+      args.fromBlock
+    );
+  }
+
+  const registry = network.contracts.identityRegistry.toLowerCase();
+  try {
+    return await scanIssuingRegistry(network, registry, args.fromBlock);
+  } finally {
+    const oldScopes = await listActiveIssuanceRegistries(
+      network.id,
+      network.chainId
+    );
+    for (const { registryAddress } of oldScopes) {
+      if (registryAddress && registryAddress !== registry) {
+        // scanIssuingRegistry records the failure against this scope before rejecting.
+        await scanIssuingRegistry(network, registryAddress).catch(
+          () => undefined
+        );
+      }
+    }
+  }
+}
+
+async function scanRegistry(
+  network: NonNullable<ReturnType<typeof getNetworkById>>,
+  address: string,
+  requestedFrom?: number
+): Promise<{
   cursorAdvancedTo: number | null;
   eventsSeen: number;
   fromBlock: number;
@@ -76,35 +162,62 @@ export async function ingestChainValidityEvents(args: {
   skippedUnknownSubject: number;
   skippedUserAlreadyRevoked: number;
   attestationsConfirmed: number;
+  attestationsMarkedForRevocation: number;
   toBlock: number;
   transitionsCreated: number;
 }> {
-  const network = getNetworkById(args.networkId);
-  if (!(network?.enabled && network.contracts.identityRegistry)) {
-    throw new Error(
-      `Chain validity ingress is not configured for ${args.networkId}`
-    );
-  }
-
   const client = createNetworkPublicClient(network);
-
-  const currentBlock = Number(await client.getBlockNumber());
-  const cursor = await getIdentityValiditySourceCursor("chain", args.networkId);
+  const registry = address as `0x${string}`;
+  const registryKey = `${network.chainId}:${registry}`;
+  const cursorKey = `${network.id}:${registryKey}`;
+  const finalBlock = await client.getBlock({
+    blockTag: network.id === "hardhat" ? "latest" : "finalized",
+  });
+  await observeFinalizedHead(network.chainId, finalBlock.number);
+  const currentBlock = Number(finalBlock.number);
+  const cursor = await getIdentityValiditySourceCursor("chain", cursorKey);
+  const lastHeight = cursor?.lastSeenBlockNumber ?? -1;
+  const assertCursor = async () => {
+    if (
+      cursor?.lastSeenBlockHash &&
+      (lastHeight > currentBlock ||
+        (await client.getBlock({ blockNumber: BigInt(lastHeight) })).hash !==
+          cursor.lastSeenBlockHash)
+    ) {
+      logger.error(
+        { networkId: network.id, registry, lastHeight },
+        "Finalized registry cursor hash changed"
+      );
+      throw new Error("Finalized registry cursor hash changed");
+    }
+  };
+  await assertCursor();
+  const scope = {
+    networkId: network.id,
+    chainId: network.chainId,
+    registryAddress: registry,
+  };
+  const nextBlock =
+    lastHeight >= 0
+      ? lastHeight + 1
+      : Math.max(0, currentBlock - MAX_BLOCK_RANGE + 1);
   const fromBlock =
-    args.fromBlock ??
-    (cursor?.lastSeenBlockNumber !== null &&
-    cursor?.lastSeenBlockNumber !== undefined
-      ? cursor.lastSeenBlockNumber + 1
-      : Math.max(0, currentBlock - MAX_BLOCK_RANGE));
+    lastHeight >= 0
+      ? Math.min(requestedFrom ?? nextBlock, nextBlock)
+      : (requestedFrom ?? nextBlock);
   const toBlock = Math.min(currentBlock, fromBlock + MAX_BLOCK_RANGE - 1);
 
   if (toBlock < fromBlock) {
+    if (cursor?.scanFailedAt) {
+      await clearRegistryScanFailure(cursorKey);
+    }
     return {
-      networkId: args.networkId,
+      networkId: network.id,
       fromBlock,
       toBlock,
       eventsSeen: 0,
       attestationsConfirmed: 0,
+      attestationsMarkedForRevocation: 0,
       transitionsCreated: 0,
       skippedDuplicate: 0,
       skippedUnknownAttestation: 0,
@@ -114,15 +227,16 @@ export async function ingestChainValidityEvents(args: {
     };
   }
 
-  const [attestationLogs, revocationLogs] = await Promise.all([
+  const [rangeEnd, attestationLogs, revocationLogs] = await Promise.all([
+    client.getBlock({ blockNumber: BigInt(toBlock) }),
     client.getLogs({
-      address: network.contracts.identityRegistry as `0x${string}`,
+      address: registry,
       event: IDENTITY_ATTESTED_EVENT,
       fromBlock: BigInt(fromBlock),
       toBlock: BigInt(toBlock),
     }),
     client.getLogs({
-      address: network.contracts.identityRegistry as `0x${string}`,
+      address: registry,
       event: IDENTITY_REVOKED_EVENT,
       fromBlock: BigInt(fromBlock),
       toBlock: BigInt(toBlock),
@@ -130,201 +244,369 @@ export async function ingestChainValidityEvents(args: {
   ]);
 
   let attestationsConfirmed = 0;
+  let attestationsMarkedForRevocation = 0;
   let transitionsCreated = 0;
   let skippedDuplicate = 0;
   let skippedUnknownAttestation = 0;
   let skippedUnknownSubject = 0;
   let skippedUserAlreadyRevoked = 0;
 
+  const observations: (
+    | {
+        kind: "attested";
+        scope: RegistryWallet;
+        binding: AttestationReceipt;
+      }
+    | { kind: "revoked"; revocation: ChainRevocation }
+  )[] = [];
+
   const orderedLogs = [
     ...attestationLogs.map((log) => ({ kind: "attested" as const, log })),
     ...revocationLogs.map((log) => ({ kind: "revoked" as const, log })),
   ].sort((left, right) => compareLogPosition(left.log, right.log));
 
-  const walletAddresses = new Set<string>();
-  for (const { log } of orderedLogs) {
-    if (typeof log.args.user === "string") {
-      walletAddresses.add(log.args.user.toLowerCase());
+  const activeIssuances = new Map<string, string | null>();
+  let eventBlockHash: `0x${string}` | undefined;
+  let parentHash: `0x${string}` | undefined;
+
+  for (const { kind, log } of orderedLogs) {
+    const wallet = log.args.user;
+    if (!wallet || log.blockNumber === null || log.transactionHash === null) {
+      continue;
     }
-  }
+    const { blockHash, logIndex, transactionHash } = log;
+    if (
+      !blockHash ||
+      logIndex === null ||
+      log.removed ||
+      log.address.toLowerCase() !== registry ||
+      log.blockNumber < BigInt(fromBlock) ||
+      log.blockNumber > BigInt(toBlock)
+    ) {
+      throw new Error(
+        "Chain validity log is missing a canonical block position"
+      );
+    }
+    if (eventBlockHash !== blockHash) {
+      // The event block must be canonical, even when its parent is still canonical.
+      await client.readContract({
+        abi: identityRegistryAbi,
+        address: registry,
+        functionName: "latestAttestationId",
+        blockHash,
+        requireCanonical: true,
+      });
+      eventBlockHash = blockHash;
+      activeIssuances.clear();
+      parentHash = undefined;
+    }
+    const walletKey = wallet.toLowerCase();
+    const blockNumber = getLogBlockNumber(log);
 
-  const attestationRows =
-    walletAddresses.size === 0
-      ? []
-      : await db
-          .select()
-          .from(blockchainAttestations)
-          .where(
-            and(
-              eq(blockchainAttestations.networkId, args.networkId),
-              inArray(
-                sql<string>`lower(${blockchainAttestations.walletAddress})`,
-                [...walletAddresses]
-              )
-            )
-          )
-          .all();
-  const attestationByWallet = new Map(
-    attestationRows.map((attestation) => [
-      attestation.walletAddress.toLowerCase(),
-      attestation,
-    ])
-  );
-
-  for (const event of orderedLogs) {
-    const { log } = event;
-    const walletAddress = log.args.user;
-    if (typeof walletAddress !== "string") {
+    if (kind === "attested") {
+      const { attestationId, permitHash } = log.args;
+      if (attestationId === undefined || !permitHash) {
+        throw new Error("Finalized registry event lacks issuance identity");
+      }
+      const chainAttestationId = String(attestationId);
+      activeIssuances.set(walletKey, chainAttestationId);
+      observations.push({
+        kind,
+        scope: { ...scope, walletAddress: wallet },
+        binding: {
+          chainAttestationId,
+          permitHash,
+          blockHash,
+          txHash: transactionHash,
+          blockNumber: Number(log.blockNumber),
+        },
+      });
       continue;
     }
 
-    if (event.kind === "revoked") {
-      const attestation = attestationByWallet.get(walletAddress.toLowerCase());
-      if (!attestation) {
-        skippedUnknownSubject += 1;
-        continue;
-      }
+    let issuance = activeIssuances.get(walletKey);
+    if (issuance === undefined) {
+      parentHash ??= (await client.getBlock({ blockHash })).parentHash;
+      const read = {
+        abi: identityRegistryAbi,
+        address: registry,
+        args: [wallet] as const,
+        blockHash: parentHash,
+        requireCanonical: true,
+      };
+      const id = await client.readContract({
+        ...read,
+        functionName: "currentAttestationId",
+      });
+      issuance = id === 0n ? null : String(id);
+    }
+    activeIssuances.set(walletKey, null);
+    if (!issuance) {
+      skippedUnknownSubject += 1;
+      continue;
+    }
+    const revocation = {
+      ...scope,
+      chainAttestationId: issuance,
+      id: `${registryKey}:${getLogSourceEventId(log)}`,
+      walletAddress: wallet.toLowerCase(),
+      blockNumber,
+      occurredAt: new Date().toISOString(),
+    };
+    observations.push({ kind, revocation });
+  }
 
-      const sourceEventId = getLogSourceEventId(log);
-      const occurredAt = new Date().toISOString();
-
-      try {
-        let createdTransition = false;
-
-        await db.transaction(async (tx) => {
-          const snapshot = await getIdentityValiditySnapshot(
-            attestation.userId,
-            tx
-          );
-
-          await tx
-            .update(blockchainAttestations)
-            .set({
-              status: "revoked",
-              revokedAt: occurredAt,
-              blockNumber: getLogBlockNumber(log) ?? attestation.blockNumber,
-              updatedAt: occurredAt,
-            })
-            .where(eq(blockchainAttestations.id, attestation.id))
-            .run();
-
-          if (snapshot?.validityStatus === "revoked") {
-            skippedUserAlreadyRevoked += 1;
-            return;
-          }
-
-          await tx
-            .update(identityBundles)
-            .set({
-              effectiveVerificationId: null,
-              nullifierSeed: null,
-              updatedAt: occurredAt,
-            })
-            .where(eq(identityBundles.userId, attestation.userId))
-            .run();
-
-          const recorded = await recordValidityTransition({
-            executor: tx,
-            userId: attestation.userId,
-            verificationId: snapshot?.effectiveVerificationId ?? null,
-            eventKind: "revoked",
-            source: "chain",
-            sourceEventId,
-            sourceNetwork: args.networkId,
-            sourceBlockNumber: getLogBlockNumber(log),
-            occurredAt,
-            reason: "blockchain_attestation_revoked",
-            bundleSnapshot: {
-              effectiveVerificationId: null,
-              freshnessCheckedAt: snapshot?.freshnessCheckedAt ?? null,
-              verificationExpiresAt: snapshot?.verificationExpiresAt ?? null,
-              validityStatus: "revoked",
-              revokedAt: occurredAt,
-              revokedBy: "chain",
-              revokedReason: "blockchain_attestation_revoked",
-            },
-          });
-
-          // A replayed chain event was already applied: undo this pass.
-          if (!recorded) {
-            tx.rollback();
-          }
-
-          createdTransition = true;
-        });
-
-        if (createdTransition) {
-          transitionsCreated += 1;
+  await assertCursor();
+  const canonicalEnd = await client.getBlock({ blockNumber: BigInt(toBlock) });
+  const finalizedTip =
+    toBlock === currentBlock
+      ? canonicalEnd
+      : await client.getBlock({ blockNumber: finalBlock.number });
+  if (
+    canonicalEnd.hash !== rangeEnd.hash ||
+    finalizedTip.hash !== finalBlock.hash
+  ) {
+    throw new Error("Chain changed during validity ingestion");
+  }
+  await db.transaction(async (tx) => {
+    await assertFinalizedHead(network.chainId, finalBlock.number, tx);
+    const currentCursor = await getIdentityValiditySourceCursor(
+      "chain",
+      cursorKey,
+      tx
+    );
+    if (
+      currentCursor?.lastSeenBlockHash !== cursor?.lastSeenBlockHash ||
+      currentCursor?.lastSeenBlockNumber !== cursor?.lastSeenBlockNumber
+    ) {
+      throw new Error("Chain validity cursor advanced during ingestion");
+    }
+    for (const observation of observations) {
+      if (observation.kind === "attested") {
+        await supersedeOlderIssuances(
+          observation.scope,
+          observation.binding.chainAttestationId,
+          observation.binding.blockNumber,
+          tx
+        );
+        const attestation = await findAttestationPermit(
+          observation.scope,
+          observation.binding,
+          tx
+        );
+        if (!attestation) {
+          skippedUnknownAttestation += 1;
+          continue;
         }
-      } catch (error) {
-        if (error instanceof TransactionRollbackError) {
+        if (attestation.chainAttestationId) {
           skippedDuplicate += 1;
           continue;
         }
-
-        throw error;
+        const result = await recordChainAttestationConfirmed(
+          {
+            ...observation.binding,
+            attestation,
+          },
+          tx
+        );
+        if (result.status === "unmatched") {
+          skippedUnknownAttestation += 1;
+        } else if (result.status === "revocation_pending") {
+          attestationsMarkedForRevocation += 1;
+          if (result.eventCreated) {
+            transitionsCreated += 1;
+          }
+        } else if (result.eventCreated) {
+          attestationsConfirmed += 1;
+        } else {
+          skippedDuplicate += 1;
+        }
+        continue;
       }
-
-      continue;
+      const outcome = await applyRegistryRevocation(observation.revocation, tx);
+      if (outcome === "unknown") {
+        skippedUnknownSubject += 1;
+        continue;
+      }
+      if (outcome === "transition") {
+        transitionsCreated += 1;
+      } else if (outcome === "already_revoked") {
+        skippedUserAlreadyRevoked += 1;
+      } else if (outcome === "duplicate") {
+        skippedDuplicate += 1;
+      }
     }
-
-    const attestation = attestationByWallet.get(walletAddress.toLowerCase());
-    if (!attestation) {
-      skippedUnknownAttestation += 1;
-      continue;
+    if (toBlock >= lastHeight) {
+      await expireAttestationPermits(scope, rangeEnd.timestamp, tx);
+      await upsertIdentityValiditySourceCursor(
+        {
+          source: "chain",
+          network: cursorKey,
+          cursor: String(toBlock),
+          lastSeenBlockNumber: toBlock,
+          lastSeenBlockHash: canonicalEnd.hash,
+        },
+        tx
+      );
     }
-
-    const sourceEventId = getLogSourceEventId(log);
-    const blockNumber = getLogBlockNumber(log);
-
-    await db
-      .update(blockchainAttestations)
-      .set({
-        status: "confirmed",
-        blockNumber,
-        confirmedAt: new Date().toISOString(),
-      })
-      .where(eq(blockchainAttestations.id, attestation.id))
-      .run();
-
-    const created = await recordChainAttestationConfirmed({
-      userId: attestation.userId,
-      networkId: args.networkId,
-      sourceEventId,
-      blockNumber,
-    });
-
-    if (created) {
-      attestationsConfirmed += 1;
-    } else {
-      skippedDuplicate += 1;
-    }
-  }
-
-  const block =
-    toBlock === 0
-      ? null
-      : await client.getBlock({ blockNumber: BigInt(toBlock) });
-
-  await upsertIdentityValiditySourceCursor({
-    source: "chain",
-    network: args.networkId,
-    cursor: String(toBlock),
-    lastSeenBlockNumber: toBlock,
-    lastSeenBlockHash: block?.hash ?? null,
   });
 
   return {
-    networkId: args.networkId,
+    networkId: network.id,
     fromBlock,
     toBlock,
     eventsSeen: attestationLogs.length + revocationLogs.length,
     attestationsConfirmed,
+    attestationsMarkedForRevocation,
     transitionsCreated,
     skippedDuplicate,
     skippedUnknownAttestation,
     skippedUnknownSubject,
     skippedUserAlreadyRevoked,
-    cursorAdvancedTo: toBlock,
+    cursorAdvancedTo: Math.max(lastHeight, toBlock),
   };
+}
+
+type ChainRevocation = RegistryWallet & {
+  id: string;
+  blockNumber: number | null;
+  occurredAt: string;
+  chainAttestationId: string;
+};
+
+async function applyRegistryRevocation(
+  revocation: ChainRevocation,
+  tx: DbExecutor
+) {
+  const attestation = await getRegistryIssuance(revocation, tx);
+  if (!attestation) {
+    return "unknown";
+  }
+  if (
+    revocation.blockNumber === null ||
+    attestation.blockNumber === null ||
+    revocation.blockNumber < attestation.blockNumber
+  ) {
+    throw new Error("Finalized registry revocation predates its issuance");
+  }
+  if (!(attestation.userId && attestation.issuedVerificationId)) {
+    await tx
+      .update(blockchainAttestations)
+      .set({
+        status: "revoked",
+        revokedAt: revocation.occurredAt,
+        version: sql`${blockchainAttestations.version} + 1`,
+      })
+      .where(
+        and(
+          eq(blockchainAttestations.id, attestation.id),
+          ne(blockchainAttestations.status, "revoked")
+        )
+      )
+      .run();
+    return "already_revoked";
+  }
+  const existing = await tx
+    .select({ id: identityValidityEvents.id })
+    .from(identityValidityEvents)
+    .where(
+      and(
+        eq(identityValidityEvents.source, "chain"),
+        eq(identityValidityEvents.sourceNetwork, revocation.networkId),
+        eq(identityValidityEvents.sourceEventId, revocation.id)
+      )
+    )
+    .get();
+  if (existing) {
+    return "duplicate";
+  }
+  const snapshot = await getIdentityValiditySnapshot(attestation.userId, tx);
+
+  const verificationId = attestation.issuedVerificationId;
+
+  const alreadyRevoked = !snapshot || snapshot.validityStatus === "revoked";
+  const historical =
+    alreadyRevoked || snapshot.effectiveVerificationId !== verificationId;
+
+  const updated = await tx
+    .update(blockchainAttestations)
+    .set({
+      status: "revoked",
+      version: sql`${blockchainAttestations.version} + 1`,
+      revokedAt: revocation.occurredAt,
+      updatedAt: revocation.occurredAt,
+    })
+    .where(
+      and(
+        eq(blockchainAttestations.id, attestation.id),
+        ne(blockchainAttestations.status, "revoked")
+      )
+    )
+    .run();
+
+  if (
+    !(updated.rowsAffected || (historical && attestation.status === "revoked"))
+  ) {
+    return "duplicate";
+  }
+  await tx
+    .update(identityVerifications)
+    .set({
+      status: "revoked",
+      revokedAt: revocation.occurredAt,
+      revokedBy: "chain",
+      revokedReason: "blockchain_attestation_revoked",
+      updatedAt: revocation.occurredAt,
+    })
+    .where(
+      and(
+        eq(identityVerifications.id, verificationId),
+        eq(identityVerifications.userId, attestation.userId),
+        ne(identityVerifications.status, "revoked")
+      )
+    )
+    .run();
+  if (!historical) {
+    await retireHumanityCredentials(
+      attestation.userId,
+      revocation.occurredAt,
+      tx
+    );
+    await tx
+      .update(identityBundles)
+      .set({ nullifierSeed: null, updatedAt: revocation.occurredAt })
+      .where(eq(identityBundles.userId, attestation.userId))
+      .run();
+  }
+  const recorded = await recordValidityTransition({
+    executor: tx,
+    userId: attestation.userId,
+    verificationId,
+    eventKind: "revoked",
+    source: "chain",
+    sourceEventId: revocation.id,
+    sourceNetwork: revocation.networkId,
+    sourceBlockNumber: revocation.blockNumber,
+    occurredAt: revocation.occurredAt,
+    reason: "blockchain_attestation_revoked",
+    registryOnly: historical,
+    ...(!historical && {
+      bundleSnapshot: {
+        effectiveVerificationId: null,
+        freshnessCheckedAt: snapshot.freshnessCheckedAt ?? null,
+        verificationExpiresAt: snapshot.verificationExpiresAt ?? null,
+        validityStatus: "revoked",
+        revokedAt: revocation.occurredAt,
+        revokedBy: "chain",
+        revokedReason: "blockchain_attestation_revoked",
+      },
+    }),
+  });
+  if (!recorded) {
+    throw new Error("Could not record chain revocation");
+  }
+  if (alreadyRevoked) {
+    return "already_revoked";
+  }
+  return historical ? "historical" : "transition";
 }
