@@ -173,7 +173,8 @@ For the OAuth token transition release, push at the step the header of `apps/web
 | `ZENTITY_URL` | <http://localhost:3000> | Zentity server URL |
 | `OAUTH_DPOP_KEY_SEED` | Required in production | Seed (min 32 chars) for the DPoP key that binds Zentity sign-in tokens. Keep it stable and different from `ZPAY_DPOP_KEY_SEED`. Without it, development uses a key that changes on every restart |
 | `DATABASE_URL` | file:./.data/demo-rp.db | SQLite database URL |
-| `OIDC4VCI_WALLET_CLIENT_ID` | zentity-wallet | OID4VCI wallet client ID |
+| `OIDC4VCI_WALLET_CLIENT_ID` | unset | Registered VeriPass wallet client ID |
+| `OIDC4VCI_WALLET_CLIENT_SECRET` | unset | Server-only secret of the registered wallet client |
 | `VERIFIER_CERT_PATH` | .data/certs/ | Path to x509 dev certificates |
 | `VERIFIER_LEAF_PEM` | — | Base64 leaf certificate PEM (production) |
 | `VERIFIER_CA_PEM` | — | Base64 CA certificate PEM (production) |
@@ -195,7 +196,7 @@ For the OAuth token transition release, push at the step the header of `apps/web
 
 ### OID4VCI Issuance Flow
 
-The VeriPass wallet can receive credentials from Zentity via the `/api/veripass/issue` endpoint:
+Register VeriPass with Zentity using `client_secret_basic`, the pre-authorized code grant, and the `openid` scope. Set the wallet client ID and secret in the demo server environment. Create offers for that client ID. The wallet receives them through `/api/veripass/issue`.
 
 1. Pre-authorized code grant: wallet exchanges code for DPoP-bound access token
 2. Nonce: wallet requests a fresh `c_nonce` from Zentity's `POST /api/auth/oidc4vci/nonce`

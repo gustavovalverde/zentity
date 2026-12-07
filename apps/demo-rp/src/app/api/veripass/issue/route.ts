@@ -16,7 +16,10 @@ interface CredentialOffer {
   };
 }
 
-async function parseOfferUri(raw: string): Promise<CredentialOffer> {
+async function parseOfferUri(
+  raw: string,
+  issuer: string
+): Promise<CredentialOffer> {
   const trimmed = raw.trim();
 
   if (trimmed.startsWith("{")) {
@@ -35,7 +38,15 @@ async function parseOfferUri(raw: string): Promise<CredentialOffer> {
 
   const offerUri = params.get("credential_offer_uri");
   if (offerUri) {
-    const res = await fetch(offerUri);
+    const offerUrl = new URL(offerUri);
+    const offerEndpoint = new URL(`${issuer}/oidc4vci/credential-offer`);
+    if (
+      offerUrl.origin !== offerEndpoint.origin ||
+      offerUrl.pathname !== offerEndpoint.pathname
+    ) {
+      throw new Error("Offer URL does not belong to the configured issuer");
+    }
+    const res = await fetch(offerUrl, { redirect: "error" });
     if (!res.ok) {
       throw new Error(`Failed to fetch offer: ${res.status}`);
     }
@@ -59,10 +70,20 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Missing offerUri" }, { status: 400 });
   }
 
-  try {
-    const offer = await parseOfferUri(body.offerUri);
+  const clientId = env.OIDC4VCI_WALLET_CLIENT_ID;
+  const clientSecret = env.OIDC4VCI_WALLET_CLIENT_SECRET;
+  if (!(clientId && clientSecret)) {
+    return NextResponse.json(
+      { error: "VeriPass wallet registration is not configured" },
+      { status: 503 }
+    );
+  }
 
-    if (!(offer.credential_issuer && offer.grants)) {
+  const issuer = `${env.ZENTITY_URL}/api/auth`;
+  try {
+    const offer = await parseOfferUri(body.offerUri, issuer);
+
+    if (offer.credential_issuer !== issuer || !offer.grants) {
       return NextResponse.json(
         { error: "Invalid credential offer" },
         { status: 400 }
@@ -81,18 +102,18 @@ export async function POST(request: Request) {
     // Create ephemeral DPoP client for this issuance session
     const dpop = await createDpopClient();
 
-    const tokenUrl = `${offer.credential_issuer}/oauth2/token`;
-    const credentialUrl = `${offer.credential_issuer}/oidc4vci/credential`;
+    const tokenUrl = `${issuer}/oauth2/token`;
+    const credentialUrl = `${issuer}/oidc4vci/credential`;
 
     // 1. Exchange pre-authorized code for token (with DPoP)
     const { response: tokenRes, body: tokenBody } = await requestTokenEndpoint(
-      dpop,
+      { fetch: (url, init) => dpop.fetch(url, { ...init, redirect: "error" }) },
       tokenUrl,
       new URLSearchParams({
         grant_type: "urn:ietf:params:oauth:grant-type:pre-authorized_code",
         "pre-authorized_code": grant["pre-authorized_code"],
-        client_id: env.OIDC4VCI_WALLET_CLIENT_ID,
-      })
+      }),
+      { clientId, clientSecret }
     );
 
     if (!tokenRes.ok) {

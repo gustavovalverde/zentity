@@ -18,7 +18,11 @@ vi.mock("@/lib/auth", () => ({
   })),
 }));
 vi.mock("@/lib/env", () => ({
-  env: { OIDC4VCI_WALLET_CLIENT_ID: "veripass-wallet" },
+  env: {
+    ZENTITY_URL: "https://app.zentity.xyz",
+    OIDC4VCI_WALLET_CLIENT_ID: "veripass-wallet",
+    OIDC4VCI_WALLET_CLIENT_SECRET: "veripass-test-wallet-secret",
+  },
 }));
 vi.mock("@zentity/sdk/rp", () => ({
   createDpopClient: vi.fn(async () => ({ fetch: mocks.dpopFetch })),
@@ -69,6 +73,15 @@ describe("POST /api/veripass/issue", () => {
     };
 
     expect(res.status).toBe(200);
+    expect(mocks.requestTokenEndpoint).toHaveBeenCalledWith(
+      expect.any(Object),
+      `${ISSUER}/oauth2/token`,
+      expect.any(URLSearchParams),
+      {
+        clientId: "veripass-wallet",
+        clientSecret: "veripass-test-wallet-secret",
+      }
+    );
     expect(body.credential).toBe("sd-jwt-vc");
     const [, init] = mocks.dpopFetch.mock.calls[0] as [
       string,

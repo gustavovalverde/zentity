@@ -60,7 +60,8 @@ export const env = createEnv({
     DATABASE_URL: z.string().default("file:./.data/demo-rp.db"),
     DATABASE_AUTH_TOKEN: z.string().optional(),
 
-    OIDC4VCI_WALLET_CLIENT_ID: z.string().default("zentity-wallet"),
+    OIDC4VCI_WALLET_CLIENT_ID: z.string().optional(),
+    OIDC4VCI_WALLET_CLIENT_SECRET: z.string().optional(),
     VERIFIER_CERT_PATH: z.string().default(".data/certs/"),
     VERIFIER_LEAF_PEM: z.string().optional(),
     VERIFIER_CA_PEM: z.string().optional(),
@@ -97,6 +98,7 @@ export const env = createEnv({
     DATABASE_URL: process.env.DATABASE_URL,
     DATABASE_AUTH_TOKEN: process.env.DATABASE_AUTH_TOKEN,
     OIDC4VCI_WALLET_CLIENT_ID: process.env.OIDC4VCI_WALLET_CLIENT_ID,
+    OIDC4VCI_WALLET_CLIENT_SECRET: process.env.OIDC4VCI_WALLET_CLIENT_SECRET,
     VERIFIER_CERT_PATH: process.env.VERIFIER_CERT_PATH,
     VERIFIER_LEAF_PEM: process.env.VERIFIER_LEAF_PEM,
     VERIFIER_CA_PEM: process.env.VERIFIER_CA_PEM,
