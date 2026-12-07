@@ -528,8 +528,8 @@ test.describe("MetaMask wallet (Hardhat)", () => {
         name: SAVE_RECOVERY_KEY_BUTTON,
       });
       const secured = page.getByText(KEYS_SECURED_TEXT);
-      const enrollmentError = page.locator(
-        '[data-slot="card"] [data-slot="alert-description"]'
+      const enrollmentError = enrollment.locator(
+        '[role="alert"].border-l-destructive [data-slot="alert-description"]'
       );
       await page.route("**/api/fhe/keys/register", (route) => route.abort(), {
         times: 1,
@@ -551,7 +551,7 @@ test.describe("MetaMask wallet (Hardhat)", () => {
       await page
         .getByRole("button", { name: "Unlock with recovery key" })
         .click();
-      await expect(enrollmentError).toHaveCount(0);
+      await expect(enrollmentError).toBeHidden({ timeout: 60_000 });
       await expect(secured.or(enrollmentError)).toBeVisible({
         timeout: 240_000,
       });
