@@ -9,7 +9,7 @@ Zentity's SSI architecture makes verification artifacts portable: credentials is
 
 Zentity issues **portable verifiable credentials** following OpenID standards while preserving the existing privacy model: no server-decryptable PII, passkey-secured secrets, and ZK/FHE-derived claims.
 
-- **OIDC4VCI**: Credential issuance with pre-authorized code flow; SD-JWT VC format.
+- **OIDC4VCI**: SD-JWT VC issuance through authorization-code and pre-authorized code grants.
 - **OIDC4VP**: Presentation requests from verifiers; Presentation Exchange (PEX) support.
 - **Derived claims only**: Credentials contain verification flags, not raw PII.
 - **Snapshot-based issuance**: Credentials are issued from the account snapshot rather than from an ad hoc row selection.
@@ -108,17 +108,21 @@ sequenceDiagram
 ### Pre-authorized code flow
 
 1. User completes identity verification (document + liveness + face match).
-2. Server creates credential offer with pre-authorized code.
+2. Server creates a pre-authorized offer for a registered wallet client.
 3. Wallet scans QR or follows deep link.
-4. Wallet exchanges code for access token.
+4. Wallet authenticates and exchanges the code for a DPoP-bound JWT access token.
 5. Wallet requests a fresh `c_nonce` from the nonce endpoint.
 6. Wallet requests credential with a holder binding proof (`proofs.jwt`) that carries the nonce.
 7. Server validates proof, generates SD-JWT VC, and returns it as `{ "credentials": [{ "credential": "..." }] }`. The credential carries no `sub`; it is bound to the holder through `cnf.jwk`.
 
+### Authorization-code flow
+
+The wallet uses PAR with PKCE and requests the credential scope or an authorization detail. Zentity shows the selected configurations and claims for fresh consent. The OAuth provider verifies the revocable JWT at every issuance request, and the issuer records one spend per grant and configuration.
+
 ### Credential type
 
-- Identifier: `zentity_identity`
-- VCT: `urn:zentity:credential:identity`
+- Identifier and scope: `identity_verification`
+- VCT: `urn:credential:identity-verification:v1`
 - Format: `dc+sd-jwt` (SD-JWT VC with selective disclosure)
 
 ---

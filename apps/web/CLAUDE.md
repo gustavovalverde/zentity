@@ -36,7 +36,7 @@ Each sub-directory is a bounded context; the filename inside identifies the conc
 | `agents/` | Agent host/session model, host attestation, capability grants, the per-sector actor subject (`actor-subject.ts`), the CIBA approval record a token is read from (`approval-record.ts`), approval evaluate/resolve, web push |
 | `assurance/` | Assurance tier computation, security posture queries, OIDC claims, feature gating |
 | `auth/` | Better-auth config, session read (`session.ts`) + client cleanup (`session-cleanup.ts`), resource-auth (Bearer/DPoP), auth context events, the reserved address domain of Zentity's own service accounts (`service-account.ts`), the placeholder email domains of anonymous and wallet sign-ups (`synthetic-email.ts`), the rule for changing what recovers a passkey account (`recovery-factors.ts`), per-method sub-dirs: `opaque/`, `passkey/` (PRF evaluation, and `step-up.ts`, the request-bound passkey confirmation for CIBA approvals), `siwe/`, `oidc/` |
-| `auth/oidc/` | OIDC provider: JWT signing, disclosure, HAIP (DPoP/PAR/JARM), back-channel logout, step-up, token exchange (`token-exchange.ts`), the bc-authorize pin for purchase requests (`purchase-request.ts`), the Proof-of-Human mint (`proof-of-human.ts`), and the MCP HTTP client provisioning behind `pnpm mcp:provision` (`mcp-client.ts`) |
+| `auth/oidc/` | OIDC provider: JWT signing, disclosure, HAIP credential authorization and JARM, back-channel logout, step-up, token exchange (`token-exchange.ts`), the bc-authorize pin for purchase requests (`purchase-request.ts`), the Proof-of-Human mint (`proof-of-human.ts`), and the MCP HTTP client provisioning behind `pnpm mcp:provision` (`mcp-client.ts`) |
 | `blockchain/` | Confidential-chain provider + helpers (`confidential/`), on-chain attestation (`attestation/`), wagmi config, tx error mapping |
 | `db/` | Drizzle schema (`schema/`) + queries (`queries/`), one file per bounded context |
 | `email/` | Resend transport + domain mailers (auth, including account security notices, and CIBA) |
@@ -53,6 +53,8 @@ Each sub-directory is a bounded context; the filename inside identifies the conc
 - `chrome/` — layout/branding: logo, page-header, mode-toggle
 - `providers/` — top-level React providers
 - Root — cross-route shared components only (`agent-approval-view.tsx`, `vault-unlock.tsx`, `tier-badge.tsx`)
+
+OIDC4VCI uses `oidc-credentials.ts` for grant selections, one-time approvals, spends, quota, offers, and credential status. The OAuth provider owns token activity and revocation. Keep Better Auth's Drizzle transactions enabled and seed the credential audience with JWT access tokens. The consent page displays configurations and claims from the provider-signed OAuth query.
 
 ## When you are tempted to split
 

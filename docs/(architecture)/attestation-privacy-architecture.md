@@ -258,7 +258,7 @@ erDiagram
   OAUTH_CLIENT ||--o{ AGENT_HOSTS : installs
 
   USERS ||--o{ OIDC4VCI_ISSUED_CREDENTIALS : holds
-  OIDC4VCI_OFFERS ||--o| OIDC4VCI_ISSUED_CREDENTIALS : fulfills
+  USERS ||--o{ OIDC4VCI_OFFERS : requests
 
   USERS ||--o{ AGENT_HOSTS : owns
   AGENT_HOSTS ||--o{ AGENT_SESSIONS : runs
@@ -357,8 +357,12 @@ Zentity issues SD-JWT verifiable credentials containing **derived claims only**:
 
 ### Credential tables
 
-- `oidc4vci_offers`: Pre-authorized credential offers (short-lived). Supports deferred issuance for credentials requiring asynchronous verification.
-- `oidc4vci_issued_credentials`: Issued credential metadata + status, without a copy of the credential. Includes `statusListId` + a random `statusListIndex` for revocation through the Token Status List.
+- `oidc4vci_offer` holds short-lived offers bound to a wallet client.
+- `oidc4vci_approval` holds one-time issuer approvals for offer redemption and credential issuance, including deferred transactions.
+- `oidc4vci_grant_selection` holds the encrypted authorization-code selection under a digest of the OAuth provider's grant ID. The OAuth provider verifies grant activity.
+- `oidc4vci_credential_spend` records one publication per grant and configuration.
+- `oidc4vci_credential_quota` serializes quota updates per user and configuration.
+- `oidc4vci_issued_credential` holds signed validity times, evidence references, and a random Token Status List entry. The wallet holds the credential.
 - `jwks`: Signing and encryption key material (RS256, EdDSA, ECDH-ES). Keys are generated on first use; public keys served via `/api/auth/oauth2/jwks`.
 
 ### Selective disclosure
