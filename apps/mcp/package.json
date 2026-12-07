@@ -23,12 +23,12 @@
     "test:e2e": "pnpm run build:sdk && tsx scripts/e2e-smoke.ts"
   },
   "dependencies": {
-    "@better-auth/core": "1.8.0-beta.12",
-    "@better-auth/mcp": "1.8.0-beta.12",
+    "@better-auth/core": "1.8.0-beta.13",
+    "@better-auth/mcp": "1.8.0-beta.13",
     "@hono/node-server": "^2.1.9",
     "@modelcontextprotocol/server": "2.4.0",
     "@zentity/sdk": "workspace:*",
-    "better-auth": "1.8.0-beta.12",
+    "better-auth": "1.8.0-beta.13",
     "better-call": "1.4.6",
     "hono": "^4.13.19",
     "jose": "^6.2.17",

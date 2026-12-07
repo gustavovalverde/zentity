@@ -51,6 +51,7 @@ export const oauthClients = sqliteTable(
     responseTypes: text("response_types"),
     requirePKCE: integer("require_pkce", { mode: "boolean" }),
     subjectType: text("subject_type"),
+    idTokenSignedResponseAlg: text("id_token_signed_response_alg"),
     sectorIdentifier: text("sector_identifier"),
     referenceId: text("reference_id"),
     metadata: text("metadata"),

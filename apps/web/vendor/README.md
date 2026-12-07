@@ -4,14 +4,14 @@ This directory holds packages that are not published to a public registry. Each 
 
 ## Better Auth plugins
 
-These four artifacts come from the Better Auth fork's `feat/oidc4vci-signing-key-selection` branch, commit `5cf9d274f3628af79092615cd485d2d2ae0cb6cd`. Their peer dependencies use Better Auth `1.8.0-beta.12`.
+These four artifacts come from the Better Auth fork's `feat/zentity-plugins-beta13` branch, commit `617fe490681de74723b99a787e7c3903f5e474d7`. Their peer dependencies use Better Auth `1.8.0-beta.13`.
 
 | Tarball | SHA-256 |
 | --- | --- |
-| `better-auth-first-party-apps-1.8.0-beta.12.tgz` | 441bd0f8462bd328946ea99a4b2860216d0e9cf1029087edf2885d75bd9a4215 |
-| `better-auth-haip-1.8.0-beta.12.tgz` | ccb876d5c87041707910ebe98b7e9aa4aa788622ad71d5faa46dba2e9eb8c3ff |
-| `better-auth-oidc4vci-1.8.0-beta.12.tgz` | 6db7b4de1f132360aa9d996a5235211d3301c84cfab9d2397f1d73674be965a0 |
-| `better-auth-oidc4vp-1.8.0-beta.12.tgz` | 932c55f177e5fb034131727eb5e9e7fb5966b3500932c33af91fdc778b138188 |
+| `better-auth-first-party-apps-1.8.0-beta.13.tgz` | c9644fafa301d6b323569ac01d45abac27e81e1eff85357eda87619a1673a899 |
+| `better-auth-haip-1.8.0-beta.13.tgz` | 0231a60bea08f0ada2d4496874fc3377b1c02becf5f51c58f29e3b1722b8ac83 |
+| `better-auth-oidc4vci-1.8.0-beta.13.tgz` | 1a575d4e16782ace1b7a79371c60030513a8a84c24e8c70b62b29f389bc4826e |
+| `better-auth-oidc4vp-1.8.0-beta.13.tgz` | 0e1a39b1aa59fe58b3943a6fc3b150377b413b197e956f835a570d6d39826908 |
 
 CIBA comes from the published `@better-auth/ciba` package. Zentity implements OpenID Connect for Identity Assurance (`verified_claims`) as an OAuth provider claims extension.
 
