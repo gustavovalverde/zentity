@@ -84,6 +84,7 @@ export const accounts = sqliteTable(
     scope: text("scope"),
     password: text("password"),
     registrationRecord: text("registrationRecord"),
+    registrationVersion: text("registrationVersion"),
     /** How the password was last set (`recovery-factors.ts`). */
     passwordSetMethod: text("passwordSetMethod"),
     createdAt: integer("createdAt", { mode: "timestamp_ms" }).notNull(),

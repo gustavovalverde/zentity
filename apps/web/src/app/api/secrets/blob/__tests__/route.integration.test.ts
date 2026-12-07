@@ -11,6 +11,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { POST as registerKeys } from "@/app/api/fhe/keys/register/route";
 import { env } from "@/env";
 import { getAccountAssurance } from "@/lib/assurance/posture";
+import { runAuthWriteTransaction } from "@/lib/auth/auth-config";
 import { db } from "@/lib/db/connection";
 import { deleteExpiredAnonymousUsers, eraseUser } from "@/lib/db/queries/auth";
 import { recordVaultFheRegistration } from "@/lib/db/queries/privacy";
@@ -125,6 +126,7 @@ async function newUpload(
     wrappedDek: JSON.stringify({ alg: "A256GCM", iv: "aa", ciphertext: "bb" }),
   };
   const record = `opaque-test-${userId}`;
+  const version = `opaque-version-${userId}`;
   if (secretType === "fhe_keys") {
     const now = new Date();
     await db
@@ -135,6 +137,7 @@ async function newUpload(
         userId,
         providerId: "opaque",
         registrationRecord: record,
+        registrationVersion: version,
         createdAt: now,
         updatedAt: now,
       })
@@ -155,10 +158,7 @@ async function newUpload(
             { ...input, userId, vaultSigningPublicKey: publicKey },
             {
               expectedVersion: 0,
-              credentialVersion: crypto
-                .createHash("sha256")
-                .update(record)
-                .digest("hex"),
+              credentialVersion: version,
             }
           )
         : undefined,
@@ -319,7 +319,7 @@ describe("secret blob uploads", () => {
     const uploadResult = receiveSecretBlob({ secretId, userId, body });
     await started.promise;
     try {
-      await eraseUser(userId);
+      await eraseUser(userId, runAuthWriteTransaction);
       expect(await db.select().from(pendingSecretUploads).all()).toEqual([]);
     } finally {
       finish.resolve();
@@ -467,9 +467,11 @@ describe("secret blob uploads", () => {
             .update(users)
             .set({ isAnonymous: true, createdAt: new Date(0) })
             .where(eq(users.id, userId));
-          await expect(deleteExpiredAnonymousUsers(60_000)).resolves.toBe(1);
+          await expect(
+            deleteExpiredAnonymousUsers(60_000, runAuthWriteTransaction)
+          ).resolves.toBe(1);
         } else if (operation === "account deletion") {
-          await eraseUser(userId);
+          await eraseUser(userId, runAuthWriteTransaction);
         } else {
           await resetCurrentVault(owner);
           await expect(owner.storeSecret(pending)).rejects.toMatchObject({
@@ -783,7 +785,9 @@ describe("secret blob uploads", () => {
       .set({ isAnonymous: true, createdAt: new Date(0) })
       .where(eq(users.id, userId));
 
-    await expect(deleteExpiredAnonymousUsers(60_000)).resolves.toBe(1);
+    await expect(
+      deleteExpiredAnonymousUsers(60_000, runAuthWriteTransaction)
+    ).resolves.toBe(1);
 
     await expect(db.select().from(pendingSecretUploads).all()).resolves.toEqual(
       []

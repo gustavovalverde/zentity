@@ -20,10 +20,7 @@ import { loginMethodToAmr } from "@/lib/assurance/oidc-claims";
 import { getAccountAssurance } from "@/lib/assurance/posture";
 import { createAuthenticationContext } from "@/lib/auth/auth-context";
 import { findSatisfiedAcr } from "@/lib/auth/oidc/step-up";
-import {
-  opaqueCredentialVersion,
-  finishOpaqueLogin as verifyOpaqueLogin,
-} from "@/lib/auth/opaque/login";
+import { finishOpaqueLogin as verifyOpaqueLogin } from "@/lib/auth/opaque/login";
 import {
   createDummyRegistrationRecord,
   encryptServerLoginState,
@@ -60,13 +57,21 @@ function isWalletAddress(hint: string): boolean {
   return ETH_ADDRESS_RE.test(hint);
 }
 
-async function findRegistrationRecord(userId: string): Promise<string | null> {
+async function findRegistration(userId: string) {
   const account = await db
-    .select({ registrationRecord: accounts.registrationRecord })
+    .select({
+      registrationRecord: accounts.registrationRecord,
+      registrationVersion: accounts.registrationVersion,
+    })
     .from(accounts)
     .where(and(eq(accounts.userId, userId), eq(accounts.providerId, "opaque")))
     .get();
-  return account?.registrationRecord ?? null;
+  return account?.registrationRecord && account.registrationVersion
+    ? {
+        registrationRecord: account.registrationRecord,
+        registrationVersion: account.registrationVersion,
+      }
+    : null;
 }
 
 // ── OPAQUE (three rounds) ───────────────────────────────
@@ -106,12 +111,10 @@ async function startOpaqueLogin(
       LOGIN_REQUEST_LENGTH,
       "login request"
     );
-    const registrationRecord = userId
-      ? await findRegistrationRecord(userId)
-      : null;
+    const registration = userId ? await findRegistration(userId) : null;
     const record =
-      registrationRecord && userId
-        ? { registrationRecord, userIdentifier: userId }
+      registration && userId
+        ? { ...registration, userIdentifier: userId }
         : await createDummyRegistrationRecord();
     const { serverLoginState, loginResponse } = server.startLogin({
       serverSetup: env.OPAQUE_SERVER_SETUP,
@@ -122,10 +125,8 @@ async function startOpaqueLogin(
     const state: OpaqueState = {
       serverLoginState: await encryptServerLoginState({
         serverLoginState,
-        userId: registrationRecord ? userId : null,
-        credentialVersion: registrationRecord
-          ? opaqueCredentialVersion(registrationRecord)
-          : null,
+        userId: registration ? userId : null,
+        credentialVersion: registration?.registrationVersion ?? null,
         secret: getOpaqueStateKey(),
       }),
     };
@@ -171,7 +172,7 @@ function opaqueMethod(): FirstPartyMethod {
     responseParameters: ["opaque_login_request", "opaque_finish_request"],
     async start({ loginHint, user }) {
       if (user) {
-        return (await findRegistrationRecord(user.id))
+        return (await findRegistration(user.id))
           ? opaqueChallenge(user.id)
           : null;
       }
@@ -187,7 +188,7 @@ function opaqueMethod(): FirstPartyMethod {
       if (!found) {
         return opaqueChallenge(null);
       }
-      return (await findRegistrationRecord(found.id))
+      return (await findRegistration(found.id))
         ? opaqueChallenge(found.id)
         : { type: "redirect_to_web" };
     },

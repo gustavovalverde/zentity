@@ -46,6 +46,7 @@ import { unwrapDek, wrapDek } from "@/lib/privacy/credentials/wrap";
 import {
   base64ToBytes,
   bytesToBase64,
+  bytesToBase64Url,
   sha256Hex,
 } from "@/lib/privacy/primitives/symmetric";
 import { trpc } from "@/lib/trpc/client";
@@ -413,7 +414,7 @@ export async function preparePasswordVaultWrapper(
   vault: Pick<VaultKey, "key" | "secretId" | "userId" | "wrapperVersion">,
   currentCredentialVersion: string,
   exportKey: Uint8Array,
-  replacementCredentialVersion: string
+  replacementRegistrationDigest: string
 ) {
   const { secretId, userId, key } = vault;
   const wrappedDek = await wrapForCredential(
@@ -432,7 +433,7 @@ export async function preparePasswordVaultWrapper(
       credentialId: OPAQUE_CREDENTIAL_ID,
       kekSource: "opaque",
       wrappedDek,
-      replacementCredentialVersion,
+      replacementRegistrationDigest,
     },
     {
       expectedVersion: vault.wrapperVersion ?? 0,
@@ -475,7 +476,7 @@ export async function rewrapVaultForPasswordReset(
   vault: import("@/lib/auth/opaque/client").PasswordResetVault,
   recoveryKey: Uint8Array,
   exportKey: Uint8Array,
-  replacementCredentialVersion: string
+  replacementRegistrationDigest: string
 ) {
   if (!vault.recoveryWrappedDek) {
     throw new Error(
@@ -496,12 +497,18 @@ export async function rewrapVaultForPasswordReset(
   } catch {
     throw new Error("This recovery key can't open your encrypted data.");
   }
-  return preparePasswordVaultWrapper(
+  const wrapper = await preparePasswordVaultWrapper(
     { ...vault, key },
     vault.credentialVersion,
     exportKey,
-    replacementCredentialVersion
+    replacementRegistrationDigest
   );
+  return {
+    ...wrapper,
+    recoveryKeyVerifier: bytesToBase64Url(
+      await deriveRecoveryKeyVerifier(recoveryKey, userId)
+    ),
+  };
 }
 
 function readEnvelopeFormat(

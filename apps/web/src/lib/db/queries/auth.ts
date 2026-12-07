@@ -1,3 +1,5 @@
+import type { AuthContext } from "@better-auth/core";
+
 import {
   and,
   desc,
@@ -15,10 +17,7 @@ import { getAddress, isAddress } from "viem";
 
 import { deletePairwiseSubjectsForUser } from "@/lib/auth/oidc/pairwise-subject-index";
 import { WALLET_EMAIL_DOMAIN } from "@/lib/auth/synthetic-email";
-import {
-  deleteRetiredSecretBlob,
-  runSecretBlobTransaction,
-} from "@/lib/privacy/secrets/uploads.server";
+import { deleteRetiredSecretBlob } from "@/lib/privacy/secrets/uploads.server";
 
 import { type DbExecutor, db } from "../connection";
 import {
@@ -172,46 +171,44 @@ export const userHasPassword = cache(async function userHasPassword(
   return Boolean(row.password && row.password.length > 0);
 });
 
-type SessionRevocation =
-  | { userId: string; exceptSessionId?: string | null }
-  | { tokens: string[] };
+type SessionAdapter = Pick<AuthContext["internalAdapter"], "deleteSessions">;
+export type AuthWriteOperation<T> = (
+  tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
+  adapter: SessionAdapter
+) => Promise<T>;
+export type AuthWrite = <T>(operation: AuthWriteOperation<T>) => Promise<T>;
 
-export function revokeSessions(
-  scope: SessionRevocation,
-  executor?: DbExecutor
-): Promise<number> {
-  const revoke = async (tx: DbExecutor) => {
-    const revoked = await tx
-      .delete(sessions)
-      .where(
-        "userId" in scope
-          ? and(
-              eq(sessions.userId, scope.userId),
-              scope.exceptSessionId
-                ? ne(sessions.id, scope.exceptSessionId)
-                : undefined
-            )
-          : inArray(sessions.token, scope.tokens)
+export async function revokeUserSessions(
+  userId: string,
+  tx: DbExecutor,
+  adapter: SessionAdapter,
+  exceptSessionId?: string | null
+): Promise<void> {
+  const revoked = await tx
+    .select({ token: sessions.token })
+    .from(sessions)
+    .where(
+      and(
+        eq(sessions.userId, userId),
+        exceptSessionId ? ne(sessions.id, exceptSessionId) : undefined
       )
-      .returning({ userId: sessions.userId })
-      .all();
-    const users =
-      "userId" in scope
-        ? [scope.userId]
-        : new Set(revoked.map(({ userId }) => userId));
-    for (const userId of users) {
-      await denyPendingCibaRequestsForUser(userId, tx);
-    }
-    return revoked.length;
-  };
-  return executor ? revoke(executor) : runSecretBlobTransaction(revoke);
+    )
+    .all();
+  if (revoked.length) {
+    await adapter.deleteSessions(revoked.map(({ token }) => token));
+  } else {
+    await denyPendingCibaRequestsForUser(userId, tx);
+  }
 }
 
-async function deleteUsersWithVaults(where: SQL | undefined): Promise<number> {
+async function deleteUsersWithVaults(
+  where: SQL | undefined,
+  write: AuthWrite
+): Promise<number> {
   if (!where) {
     throw new Error("User deletion requires a filter.");
   }
-  const { blobIds, deleted } = await runSecretBlobTransaction(async (tx) => {
+  const { blobIds, deleted } = await write(async (tx, adapter) => {
     const owners = await tx
       .select({ id: users.id, email: users.email })
       .from(users)
@@ -275,6 +272,7 @@ async function deleteUsersWithVaults(where: SQL | undefined): Promise<number> {
         })
         .where(eq(oidc4vciIssuedCredentials.userId, owner.id))
         .run();
+      await revokeUserSessions(owner.id, tx, adapter);
       await deletePairwiseSubjectsForUser(owner.id, tx);
       blobIds.push(...(await deleteIdentityData(owner.id, tx)));
     }
@@ -287,8 +285,11 @@ async function deleteUsersWithVaults(where: SQL | undefined): Promise<number> {
   return deleted;
 }
 
-export async function eraseUser(userId: string): Promise<void> {
-  await deleteUsersWithVaults(eq(users.id, userId));
+export async function eraseUser(
+  userId: string,
+  write: AuthWrite
+): Promise<void> {
+  await deleteUsersWithVaults(eq(users.id, userId), write);
 }
 
 /**
@@ -296,10 +297,14 @@ export async function eraseUser(userId: string): Promise<void> {
  * passkeys, wallet addresses, etc. via FK `ON DELETE CASCADE`. Used by the
  * scheduled cleanup cron to keep orphaned sign-up state bounded.
  */
-export function deleteExpiredAnonymousUsers(maxAgeMs: number): Promise<number> {
+export function deleteExpiredAnonymousUsers(
+  maxAgeMs: number,
+  write: AuthWrite
+): Promise<number> {
   const cutoff = new Date(Date.now() - maxAgeMs);
   return deleteUsersWithVaults(
-    and(eq(users.isAnonymous, true), lt(users.createdAt, cutoff))
+    and(eq(users.isAnonymous, true), lt(users.createdAt, cutoff)),
+    write
   );
 }
 
@@ -334,14 +339,16 @@ export async function emailBelongsToAnotherAccount(
  */
 export async function deleteStaleAnonymousUserByEmail(
   email: string,
-  excludeUserId: string
+  excludeUserId: string,
+  write: AuthWrite
 ): Promise<void> {
   await deleteUsersWithVaults(
     and(
       eq(users.email, email),
       eq(users.isAnonymous, true),
       ne(users.id, excludeUserId)
-    )
+    ),
+    write
   );
 }
 
@@ -362,13 +369,19 @@ export async function deleteStaleAnonymousUserByEmail(
  * a fresh credential. The orphaned credential is harmless but not automatically
  * cleaned from the authenticator.
  */
-export async function deleteIncompleteSignup(userId: string): Promise<void> {
-  // Delete the user - cascades to:
-  //    - sessions, accounts, passkeys (auth)
-  //    - proofArtifacts, encryptedAttributes, signedClaims, encryptedSecrets, secretWrappers (crypto)
-  //    - identityBundles, identityVerifications, identityVerificationJobs (identity)
-  //    - attestationEvidence, attestationState (attestation)
-  await eraseUser(userId);
+export async function deleteIncompleteSignup(
+  userId: string,
+  write: AuthWrite
+): Promise<boolean> {
+  const deleted = await deleteUsersWithVaults(
+    and(
+      eq(users.id, userId),
+      eq(users.isAnonymous, true),
+      eq(users.emailVerified, false)
+    ),
+    write
+  );
+  return deleted === 1;
 }
 
 /**

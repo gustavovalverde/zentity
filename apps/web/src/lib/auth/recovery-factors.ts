@@ -32,8 +32,6 @@ import type { GenericEndpointContext } from "@better-auth/core";
 import type { BetterAuthPlugin } from "better-auth";
 import type { PasswordChangeVia } from "@/lib/auth/opaque/types";
 
-import { createHash, timingSafeEqual } from "node:crypto";
-
 import { defineRequestState, hasRequestState } from "@better-auth/core/context";
 import {
   APIError,
@@ -43,7 +41,18 @@ import {
   isAPIError,
   sensitiveSessionMiddleware,
 } from "better-auth/api";
-import { and, asc, eq, gt, gte, inArray, isNotNull, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  eq,
+  exists,
+  gt,
+  gte,
+  inArray,
+  isNotNull,
+  ne,
+  sql,
+} from "drizzle-orm";
 import { jwtVerify } from "jose";
 import { z } from "zod";
 
@@ -72,7 +81,10 @@ import {
 } from "@/lib/privacy/secrets/catalog";
 import { runSecretBlobTransaction } from "@/lib/privacy/secrets/uploads.server";
 import { wrapperProofSchema } from "@/lib/privacy/secrets/wrapper-proof";
-import { changeVaultWrapper } from "@/lib/privacy/secrets/wrappers.server";
+import {
+  changeVaultWrapper,
+  matchesRecoveryKeyVerifier,
+} from "@/lib/privacy/secrets/wrappers.server";
 
 export const PASSKEY_REVERIFICATION_WINDOW_MS = 5 * 60 * 1000;
 /** Also covers encryption key setup between its passkey sign-in and the save. */
@@ -1097,13 +1109,17 @@ export async function persistPasskeyRegistration<T>(
             prfSalt: wrapper.prfSalt,
           },
         },
-        async (change) => {
-          if (
-            !(await checkRecoveryFactorChange({ ...enrollment, change }, tx))
-              .allowed
-          ) {
-            throw reverificationRequired();
-          }
+        {
+          kind: "browser_session",
+          sessionId: enrollment.sessionId,
+          authorize: async (change) => {
+            if (
+              !(await checkRecoveryFactorChange({ ...enrollment, change }, tx))
+                .allowed
+            ) {
+              throw reverificationRequired();
+            }
+          },
         },
         { proof: wrapper.proof }
       );
@@ -1177,7 +1193,7 @@ export const LAST_PASSKEY_MESSAGE =
   "Add another passkey before you remove this one.";
 
 type PasskeyRemovalDecision =
-  | { allowed: true; undo: SessionRecord | null }
+  | { allowed: true; mayRemoveLast: boolean; undo: SessionRecord | null }
   | { allowed: false; reason: "last_passkey" | "reverification_required" };
 
 /**
@@ -1225,7 +1241,7 @@ export async function checkPasskeyRemoval(
       ).filter((record) => record.value.passkeyId === target.id)
     : [];
   if (ownEnrollment) {
-    return { allowed: true, undo: ownEnrollment };
+    return { allowed: true, mayRemoveLast: true, undo: ownEnrollment };
   }
   const decision = await checkRecoveryFactorChange(
     {
@@ -1244,17 +1260,21 @@ export async function checkPasskeyRemoval(
   if (!decision.allowed) {
     return { allowed: false, reason: "reverification_required" };
   }
-  return { allowed: true, undo: null };
+  return { allowed: true, mayRemoveLast, undo: null };
 }
 
-/** A passkey enrollment a successful deletion takes back. */
-const pendingUndo = defineRequestState<SessionRecord | null>(() => null);
+const pendingPasskeyRemoval = defineRequestState<{
+  passkeyId: string;
+  sessionId: string;
+  userId: string;
+} | null>(() => null);
 
 async function requireDetachedVaultCredential(
   userId: string,
-  credentialId: string
+  credentialId: string,
+  executor: DbExecutor = db
 ) {
-  const wrapper = await db
+  const wrapper = await executor
     .select({ id: secretWrappers.id })
     .from(secretWrappers)
     .where(
@@ -1278,63 +1298,88 @@ async function beforeDeletePasskey(ctx: HookCtx) {
   if (!(session && passkeyId)) {
     return;
   }
-  const userId = session.user.id;
-  const decision = await checkPasskeyRemoval({
-    passkey: { id: passkeyId },
+  await pendingPasskeyRemoval.set({
+    passkeyId,
     sessionId: session.session.id,
-    userId,
+    userId: session.user.id,
   });
-  if (!decision) {
-    // The endpoint answers for a passkey the user does not hold.
-    return;
+}
+
+const lastPasskeyError = () =>
+  new APIError("BAD_REQUEST", {
+    code: "LAST_PASSKEY",
+    message: LAST_PASSKEY_MESSAGE,
+  });
+
+export async function persistPasskeyRemoval(passkeyId: string) {
+  const removal = (await hasRequestState())
+    ? await pendingPasskeyRemoval.get()
+    : null;
+  if (!removal || removal.passkeyId !== passkeyId) {
+    throw reverificationRequired();
   }
-  if (!decision.allowed) {
-    throw decision.reason === "last_passkey"
-      ? new APIError("BAD_REQUEST", {
-          code: "LAST_PASSKEY",
-          message: LAST_PASSKEY_MESSAGE,
-        })
-      : reverificationRequired();
-  }
-  const target = await db
-    .select({ credentialId: passkeys.credentialID })
-    .from(passkeys)
-    .where(and(eq(passkeys.id, passkeyId), eq(passkeys.userId, userId)))
-    .get();
-  if (target) {
-    await requireDetachedVaultCredential(userId, target.credentialId);
-  }
-  await pendingUndo.set(decision.undo);
+  const { sessionId, userId } = removal;
+  await runSecretBlobTransaction(async (tx) => {
+    const target = await tx
+      .select({ credentialId: passkeys.credentialID })
+      .from(passkeys)
+      .where(and(eq(passkeys.id, passkeyId), eq(passkeys.userId, userId)))
+      .get();
+    if (!target) {
+      throw new APIError("NOT_FOUND", { message: "Passkey not found." });
+    }
+    const session = await tx
+      .select({ id: sessions.id })
+      .from(sessions)
+      .where(
+        and(
+          eq(sessions.id, sessionId),
+          eq(sessions.userId, userId),
+          gt(sessions.expiresAt, new Date())
+        )
+      )
+      .get();
+    if (!session) {
+      throw reverificationRequired();
+    }
+    const decision = await checkPasskeyRemoval(
+      { passkey: { id: passkeyId }, sessionId, userId },
+      tx
+    );
+    if (!decision?.allowed) {
+      throw decision?.reason === "last_passkey"
+        ? lastPasskeyError()
+        : reverificationRequired();
+    }
+    await requireDetachedVaultCredential(userId, target.credentialId, tx);
+    const anotherPasskey = tx
+      .select({ id: passkeys.id })
+      .from(passkeys)
+      .where(and(eq(passkeys.userId, userId), ne(passkeys.id, passkeyId)));
+    const result = await tx
+      .delete(passkeys)
+      .where(
+        and(
+          eq(passkeys.id, passkeyId),
+          eq(passkeys.userId, userId),
+          decision.mayRemoveLast ? undefined : exists(anotherPasskey)
+        )
+      )
+      .run();
+    if (result.rowsAffected !== 1) {
+      throw lastPasskeyError();
+    }
+    if (decision.undo) {
+      await tx
+        .delete(verifications)
+        .where(eq(verifications.id, decision.undo.id))
+        .run();
+    }
+  });
   await pendingNotice.set({ notice: "passkey_removed", userId });
 }
 
-async function afterDeletePasskey(ctx: HookCtx) {
-  const undo = await pendingUndo.get();
-  const returned = (ctx.context as { returned?: unknown }).returned;
-  if (undo && !isAPIError(returned)) {
-    // The recovery that allowed it may add a passkey again.
-    await db.delete(verifications).where(eq(verifications.id, undo.id)).run();
-  }
-  await afterRemoval(ctx);
-}
-
 // ── Recovery key ──────────────────────────────────────────
-
-const RECOVERY_KEY_VERIFIER_BYTES = 32;
-
-export function matchesRecoveryKeyVerifier(
-  encodedVerifier: string,
-  verifierHash: string
-): boolean {
-  const verifier = Buffer.from(encodedVerifier, "base64url");
-  return (
-    verifier.byteLength === RECOVERY_KEY_VERIFIER_BYTES &&
-    timingSafeEqual(
-      createHash("sha256").update(verifier).digest(),
-      Buffer.from(verifierHash, "hex")
-    )
-  );
-}
 
 /**
  * Proves the recovery key without revealing it: the browser derives a
@@ -1912,7 +1957,7 @@ export function recoveryFactorsPlugin() {
         },
         {
           matcher: (ctx) => ctx.path === "/passkey/delete-passkey",
-          handler: createAuthMiddleware(afterDeletePasskey),
+          handler: createAuthMiddleware(afterRemoval),
         },
         {
           matcher: (ctx) => ctx.path === "/unlink-account",

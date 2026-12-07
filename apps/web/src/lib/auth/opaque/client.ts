@@ -318,13 +318,13 @@ async function runOpaqueRegistration<
   completeBody?: (
     challenge: TChallenge,
     exportKey: Uint8Array,
-    credentialVersion: string
+    registrationDigest: string
   ) => Record<string, unknown> | Promise<Record<string, unknown>>;
   messages: RoundTripMessages;
 }): Promise<{
   complete: TComplete;
   exportKey: Uint8Array;
-  credentialVersion: string;
+  registrationDigest: string;
 }> {
   await ready;
   const { clientRegistrationState, registrationRequest } =
@@ -352,7 +352,7 @@ async function runOpaqueRegistration<
   await assertServerPublicKey(serverStaticPublicKey, params.options);
 
   const exportKeyBytes = base64UrlToBytes(exportKey);
-  const credentialVersion = await sha256Hex(registrationRecord);
+  const registrationDigest = await sha256Hex(registrationRecord);
   const complete = await fetchOrThrow<TComplete>(
     params.$fetch,
     params.completePath,
@@ -360,14 +360,14 @@ async function runOpaqueRegistration<
       ...(await params.completeBody?.(
         challenge,
         exportKeyBytes,
-        credentialVersion
+        registrationDigest
       )),
       registrationRecord,
     },
     params.messages.completeFailed
   );
 
-  return { complete, exportKey: exportKeyBytes, credentialVersion };
+  return { complete, exportKey: exportKeyBytes, registrationDigest };
 }
 
 export interface PasswordResetVault {
@@ -382,6 +382,7 @@ export interface PasswordResetVault {
 
 interface PasswordVaultWrapper {
   proof: WrapperProof;
+  recoveryKeyVerifier?: string;
   secretId: string;
   wrappedDek: string;
 }
@@ -409,9 +410,9 @@ export const opaqueClient = (options: OpaqueClientOptions = {}) => {
         }>
       > => {
         try {
-          const { exportKey, credentialVersion } = await runOpaqueRegistration<
+          const { complete, exportKey } = await runOpaqueRegistration<
             { challenge: string },
-            { success: boolean }
+            { success: boolean; credentialVersion: string }
           >({
             $fetch,
             options,
@@ -427,7 +428,11 @@ export const opaqueClient = (options: OpaqueClientOptions = {}) => {
                 "Failed to complete password setup. Please try again.",
             },
           });
-          return wrapResult({ success: true, exportKey, credentialVersion });
+          return wrapResult({
+            success: true,
+            exportKey,
+            credentialVersion: complete.credentialVersion,
+          });
         } catch (error) {
           return wrapError(error);
         }

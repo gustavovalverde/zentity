@@ -186,10 +186,7 @@ async function passkeyMaterial() {
 }
 
 const TEST_PASSWORD_RECORD = "vault-recovery-test-record";
-const TEST_PASSWORD_VERSION = crypto
-  .createHash("sha256")
-  .update(TEST_PASSWORD_RECORD)
-  .digest("hex");
+const TEST_PASSWORD_VERSION = crypto.randomUUID();
 
 async function createPasswordRecord() {
   await db
@@ -200,6 +197,7 @@ async function createPasswordRecord() {
       providerId: "opaque",
       userId: state.userId,
       registrationRecord: TEST_PASSWORD_RECORD,
+      registrationVersion: TEST_PASSWORD_VERSION,
       createdAt: new Date(),
       updatedAt: new Date(),
     })

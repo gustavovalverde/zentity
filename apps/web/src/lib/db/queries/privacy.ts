@@ -529,13 +529,11 @@ export async function getPasswordCredentialVersion(
   executor: DbExecutor = db
 ) {
   const account = await executor
-    .select({ record: accounts.registrationRecord })
+    .select({ version: accounts.registrationVersion })
     .from(accounts)
     .where(and(eq(accounts.userId, userId), eq(accounts.providerId, "opaque")))
     .get();
-  return account?.record
-    ? crypto.createHash("sha256").update(account.record).digest("hex")
-    : null;
+  return account?.version ?? null;
 }
 
 export async function getVaultEnrollment(
@@ -551,7 +549,7 @@ export async function getVaultEnrollment(
       credentialVersion: secretWrappers.credentialVersion,
       wrapperSource: secretWrappers.kekSource,
       passkeyId: passkeys.id,
-      passwordRecord: accounts.registrationRecord,
+      passwordVersion: accounts.registrationVersion,
       commitment: encryptedSecrets.bindingCommitment,
     })
     .from(encryptedSecrets)
@@ -599,12 +597,8 @@ export async function getVaultEnrollment(
         row.wrapperSource === "recovery_key" ||
         (row.wrapperSource === "prf" && row.passkeyId !== null) ||
         (row.wrapperSource === "opaque" &&
-          row.passwordRecord !== null &&
-          row.credentialVersion ===
-            crypto
-              .createHash("sha256")
-              .update(row.passwordRecord)
-              .digest("hex"))
+          row.passwordVersion !== null &&
+          row.credentialVersion === row.passwordVersion)
     ),
     commitment: root.commitment,
   };

@@ -1,5 +1,6 @@
 import type { User as BetterAuthUser } from "better-auth";
 import type { DbExecutor } from "@/lib/db/connection";
+import type { AuthWrite } from "@/lib/db/queries/auth";
 
 interface OpaquePasswordResetOptions {
   /**
@@ -54,6 +55,7 @@ export interface OpaquePluginOptions
    * Generate with: npx @serenity-kit/opaque@latest create-server-setup
    */
   serverSetup: string | (() => string);
+  write: AuthWrite;
 }
 
 export interface OpaqueClientOptions {

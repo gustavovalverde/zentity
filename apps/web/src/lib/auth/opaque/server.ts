@@ -22,7 +22,7 @@ import {
 } from "@/lib/auth/recovery-factors";
 import { isServiceAccountEmail } from "@/lib/auth/service-account";
 import { db } from "@/lib/db/connection";
-import { revokeSessions } from "@/lib/db/queries/auth";
+import { revokeUserSessions } from "@/lib/db/queries/auth";
 import {
   getEncryptedSecretByUserAndType,
   getSecretWrappersBySecretId,
@@ -41,7 +41,6 @@ import { changeVaultWrapper } from "@/lib/privacy/secrets/wrappers.server";
 import {
   finishOpaqueLogin,
   OpaqueLoginError,
-  opaqueCredentialVersion,
   requireCurrentOpaqueRegistration,
   startOpaqueLogin,
 } from "./login";
@@ -58,6 +57,7 @@ import {
 } from "./validation";
 
 const passwordWrapperSchema = z.object({
+  recoveryKeyVerifier: z.base64url().optional(),
   secretId: z.string().min(1),
   wrappedDek: wrappedDekSchema,
   proof: wrapperProofSchema,
@@ -130,7 +130,7 @@ export const opaque = (options: OpaquePluginOptions) => {
     afterCommit?: () => Promise<void>
   ) => {
     try {
-      await runSecretBlobTransaction(async (tx) => {
+      const version = await options.write(async (tx, adapter) => {
         if (params.via === "registration") {
           const session = await tx
             .select({ id: sessions.id })
@@ -182,11 +182,8 @@ export const opaque = (options: OpaquePluginOptions) => {
           (wrapper) => wrapper.credentialId === OPAQUE_CREDENTIAL_ID
         );
         const replacement = params.vaultWrapper;
-        const credentialVersion = existing?.registrationRecord
-          ? createHash("sha256")
-              .update(existing.registrationRecord)
-              .digest("hex")
-          : null;
+        const credentialVersion = existing?.registrationVersion;
+        const registrationVersion = crypto.randomUUID();
         if (
           params.via === "registration" &&
           passwordWrapper &&
@@ -198,23 +195,7 @@ export const opaque = (options: OpaquePluginOptions) => {
               "Open your encrypted data before changing the password that protects it.",
           });
         }
-        if (replacement && params.via === "reset") {
-          const decision = await checkRecoveryFactorChange(
-            {
-              change: "password",
-              userId: params.userId,
-              sessionId: params.sessionId,
-            },
-            tx
-          );
-          if (!decision.allowed) {
-            throw new APIError("FORBIDDEN", {
-              code: REVERIFICATION_REQUIRED,
-              message:
-                "Confirm your sign-in before resetting the password that protects this vault.",
-            });
-          }
-        }
+        let resetUserId: string | undefined;
         if (params.resetVerification) {
           const consumed = await tx
             .delete(verifications)
@@ -225,16 +206,18 @@ export const opaque = (options: OpaquePluginOptions) => {
                   verifications.identifier,
                   params.resetVerification.identifier
                 ),
+                eq(verifications.value, params.userId),
                 gt(verifications.expiresAt, new Date())
               )
             )
-            .returning({ id: verifications.id })
+            .returning({ userId: verifications.value })
             .get();
           if (!consumed) {
             throw new APIError("BAD_REQUEST", {
               message: "Invalid reset token",
             });
           }
+          resetUserId = consumed.userId;
         }
         if (params.via !== "sign_up") {
           await tx
@@ -246,15 +229,18 @@ export const opaque = (options: OpaquePluginOptions) => {
               )
             )
             .run();
-          await revokeSessions(
-            { userId: params.userId, exceptSessionId: params.sessionId },
-            tx
+          await revokeUserSessions(
+            params.userId,
+            tx,
+            adapter,
+            params.sessionId
           );
         }
         const credentialWrite = async () => {
           const now = new Date();
           const record = {
             registrationRecord: params.registrationRecord,
+            registrationVersion,
             passwordSetMethod,
             updatedAt: now,
           };
@@ -283,6 +269,13 @@ export const opaque = (options: OpaquePluginOptions) => {
           }
         };
         if (replacement) {
+          const recoveryKeyVerifier = replacement.recoveryKeyVerifier;
+          const sessionId = params.sessionId;
+          if (!((resetUserId && recoveryKeyVerifier) || sessionId)) {
+            throw new APIError("FORBIDDEN", {
+              message: "Enter the recovery key that protects this vault.",
+            });
+          }
           await changeVaultWrapper(
             tx,
             params.userId,
@@ -295,18 +288,42 @@ export const opaque = (options: OpaquePluginOptions) => {
                 wrappedDek: replacement.wrappedDek,
               },
             },
-            () => {
-              if (params.via === "sign_up" || !passwordSetMethod) {
-                throw new APIError("FORBIDDEN", {
-                  message:
-                    "Confirm your sign-in before replacing this wrapper.",
-                });
-              }
-            },
+            resetUserId && recoveryKeyVerifier
+              ? {
+                  kind: "reset_link_recovery",
+                  resetUserId,
+                  recoveryKeyVerifier,
+                }
+              : {
+                  kind: "browser_session",
+                  sessionId: sessionId ?? "",
+                  authorize: async () => {
+                    const decision = await checkRecoveryFactorChange(
+                      {
+                        change: "password",
+                        userId: params.userId,
+                        sessionId,
+                      },
+                      tx
+                    );
+                    if (
+                      !decision.allowed ||
+                      params.via === "sign_up" ||
+                      !passwordSetMethod
+                    ) {
+                      throw new APIError("FORBIDDEN", {
+                        code: REVERIFICATION_REQUIRED,
+                        message:
+                          "Confirm your sign-in before replacing this wrapper.",
+                      });
+                    }
+                  },
+                },
             {
               proof: replacement.proof,
               credentialWrite,
-              replacementCredentialVersion: createHash("sha256")
+              replacementCredentialVersion: registrationVersion,
+              replacementRegistrationDigest: createHash("sha256")
                 .update(params.registrationRecord)
                 .digest("hex"),
             }
@@ -314,7 +331,10 @@ export const opaque = (options: OpaquePluginOptions) => {
         } else {
           await credentialWrite();
         }
-      }, afterCommit);
+        return registrationVersion;
+      });
+      await afterCommit?.();
+      return version;
     } catch (error) {
       if (error instanceof TRPCError) {
         throw new APIError(
@@ -342,6 +362,11 @@ export const opaque = (options: OpaquePluginOptions) => {
             type: "string",
             required: false,
             unique: true,
+          },
+          registrationVersion: {
+            type: "string",
+            required: false,
+            input: false,
           },
           passwordSetMethod: {
             type: "string",
@@ -496,7 +521,7 @@ export const opaque = (options: OpaquePluginOptions) => {
           }
 
           const sessionId = ctx.context.session?.session?.id;
-          await storePassword(
+          const credentialVersion = await storePassword(
             ctx,
             {
               registrationRecord: ctx.body.registrationRecord,
@@ -517,7 +542,7 @@ export const opaque = (options: OpaquePluginOptions) => {
             }
           );
 
-          return ctx.json({ success: true });
+          return ctx.json({ success: true, credentialVersion });
         }
       ),
       getPasswordVerifyChallenge: createAuthEndpoint(
@@ -545,7 +570,12 @@ export const opaque = (options: OpaquePluginOptions) => {
           const accounts =
             await ctx.context.internalAdapter.findAccounts(userId);
           const opaqueAccount = findOpaqueAccount(accounts);
-          if (!opaqueAccount?.registrationRecord) {
+          if (
+            !(
+              opaqueAccount?.registrationRecord &&
+              opaqueAccount.registrationVersion
+            )
+          ) {
             throw new APIError("BAD_REQUEST", {
               message: "Password not set",
             });
@@ -558,9 +588,7 @@ export const opaque = (options: OpaquePluginOptions) => {
             startLoginRequest: ctx.body.loginRequest,
           });
 
-          const credentialVersion = opaqueCredentialVersion(
-            opaqueAccount.registrationRecord
-          );
+          const credentialVersion = opaqueAccount.registrationVersion;
           const encryptedServerState = await encryptServerLoginState({
             serverLoginState,
             userId,
@@ -760,7 +788,7 @@ export const opaque = (options: OpaquePluginOptions) => {
             ({ credentialId }) => credentialId === OPAQUE_CREDENTIAL_ID
           );
           const currentPassword = await db
-            .select({ record: accounts.registrationRecord })
+            .select({ version: accounts.registrationVersion })
             .from(accounts)
             .where(
               and(
@@ -774,7 +802,7 @@ export const opaque = (options: OpaquePluginOptions) => {
           );
           return {
             vault:
-              root && currentPassword?.record
+              root && currentPassword?.version
                 ? {
                     secretId: root.id,
                     userId: verification.value,
@@ -783,13 +811,9 @@ export const opaque = (options: OpaquePluginOptions) => {
                     passwordConnected: Boolean(
                       passwordWrapper &&
                         passwordWrapper.credentialVersion ===
-                          createHash("sha256")
-                            .update(currentPassword.record)
-                            .digest("hex")
+                          currentPassword.version
                     ),
-                    credentialVersion: createHash("sha256")
-                      .update(currentPassword.record)
-                      .digest("hex"),
+                    credentialVersion: currentPassword.version,
                     passkeys: wrappers.flatMap((wrapper) =>
                       wrapper.kekSource === "prf" && wrapper.prfSalt
                         ? [
@@ -939,7 +963,13 @@ export const opaque = (options: OpaquePluginOptions) => {
               const { deleteIncompleteSignup } = await import(
                 "@/lib/db/queries/auth"
               );
-              await deleteIncompleteSignup(existingUser.id);
+              if (
+                !(await deleteIncompleteSignup(existingUser.id, options.write))
+              ) {
+                throw new APIError("BAD_REQUEST", {
+                  message: "Email already registered",
+                });
+              }
             } else {
               // Real user exists - reject
               throw new APIError("BAD_REQUEST", {

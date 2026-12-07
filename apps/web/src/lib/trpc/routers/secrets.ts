@@ -368,7 +368,11 @@ export const secretsRouter = router({
           tx,
           ctx.userId,
           { add: write },
-          (factor) => requireRecoveryFactorChange(ctx, factor, tx),
+          {
+            kind: "browser_session",
+            sessionId: ctx.session.session.id,
+            authorize: (factor) => requireRecoveryFactorChange(ctx, factor, tx),
+          },
           {
             proof: input.proof,
             store: {
@@ -470,7 +474,12 @@ export const secretsRouter = router({
               tx,
               ctx.userId,
               { add: { ...input, userId: ctx.userId, verifierHash } },
-              (factor) => requireRecoveryFactorChange(ctx, factor, tx),
+              {
+                kind: "browser_session",
+                sessionId: ctx.session.session.id,
+                authorize: (factor) =>
+                  requireRecoveryFactorChange(ctx, factor, tx),
+              },
               { proof: input.proof }
             );
           if (!wrapper) {
@@ -528,11 +537,15 @@ export const secretsRouter = router({
           tx,
           ctx.userId,
           { remove: input.credentialId },
-          async (factor, credentialId) => {
-            await requireRecoveryFactorChange(ctx, factor, tx);
-            if (factor === "passkey") {
-              await requirePasskeyRemoval(ctx, credentialId, tx);
-            }
+          {
+            kind: "browser_session",
+            sessionId: ctx.session.session.id,
+            authorize: async (factor, credentialId) => {
+              await requireRecoveryFactorChange(ctx, factor, tx);
+              if (factor === "passkey") {
+                await requirePasskeyRemoval(ctx, credentialId, tx);
+              }
+            },
           },
           {
             proof: input.proof,

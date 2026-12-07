@@ -1,9 +1,10 @@
 import { createOpenIdTokenVerifier } from "@zentity/sdk/rp";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { NextResponse } from "next/server";
 
+import { getAuth } from "@/lib/auth";
 import { getDb } from "@/lib/db/connection";
-import { account, session } from "@/lib/db/schema";
+import { account } from "@/lib/db/schema";
 import { findRouteScenarioByClientId, readDcrClientId } from "@/lib/dcr";
 import { env } from "@/lib/env";
 import {
@@ -146,7 +147,11 @@ export async function POST(request: Request): Promise<Response> {
       .run();
 
     if (userIds.length > 0) {
-      await db.delete(session).where(inArray(session.userId, userIds)).run();
+      const auth = await getAuth();
+      const { internalAdapter } = await auth.$context;
+      await Promise.all(
+        userIds.map((userId) => internalAdapter.deleteUserSessions(userId))
+      );
     }
 
     return new Response(null, { status: 200 });

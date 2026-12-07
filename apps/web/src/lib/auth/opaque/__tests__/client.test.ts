@@ -1,5 +1,3 @@
-import { createHash } from "node:crypto";
-
 import { ready, server } from "@serenity-kit/opaque";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 
@@ -61,7 +59,7 @@ function requireField(body: Body, field: string, expected: string): void {
   }
 }
 
-const RECORD_VERSION = /^[0-9a-f]{64}$/;
+let serverVersion: string;
 
 const routes: Record<string, (body: Body) => unknown> = {
   "/password/opaque/registration/challenge": (body) => ({
@@ -69,7 +67,8 @@ const routes: Record<string, (body: Body) => unknown> = {
   }),
   "/password/opaque/registration/complete": (body) => {
     registrationRecord = body.registrationRecord ?? null;
-    return { success: true };
+    serverVersion = crypto.randomUUID();
+    return { success: true, credentialVersion: serverVersion };
   },
   "/sign-up/opaque/challenge": (body) => ({
     challenge: registrationChallenge(body as { registrationRequest: string }),
@@ -96,9 +95,7 @@ const routes: Record<string, (body: Body) => unknown> = {
   },
   "/password/opaque/verify/challenge": (body) => ({
     ...loginChallenge(body as { loginRequest: string }),
-    credentialVersion: createHash("sha256")
-      .update(registrationRecord ?? "")
-      .digest("hex"),
+    credentialVersion: serverVersion,
   }),
   "/password/opaque/verify/complete": (body) => {
     loginComplete(
@@ -171,7 +168,7 @@ describe("opaque client", () => {
       data: {
         success: true,
         exportKey,
-        credentialVersion: expect.stringMatching(RECORD_VERSION),
+        credentialVersion: serverVersion,
       },
       error: null,
     });

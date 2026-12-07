@@ -40,7 +40,7 @@ export interface WrapperChange extends Partial<SecretColumns>, SecretDetails {
   deleteCredential?: boolean | undefined;
   kekSource?: string | undefined;
   prfSalt?: string | null | undefined;
-  replacementCredentialVersion?: string | undefined;
+  replacementRegistrationDigest?: string | undefined;
   rootId?: string | undefined;
   secretId: string;
   userId: string;
@@ -73,8 +73,7 @@ export function wrapperWriteColumns<T extends WrapperChange>(
     secretId: change.secretId,
     userId: change.userId,
     credentialId: change.credentialId,
-    credentialVersion:
-      change.replacementCredentialVersion ?? state.credentialVersion,
+    credentialVersion: state.credentialVersion,
     kekSource:
       change.kekSource ?? (change.wrappedDek === undefined ? null : "prf"),
     prfSalt: change.prfSalt ?? null,
@@ -139,6 +138,7 @@ async function wrapperMessage(change: WrapperChange, state: WrapperState) {
       change.credentialId,
       state.credentialVersion,
       change.deleteCredential ? "delete" : "",
+      change.replacementRegistrationDigest ?? "",
       digest,
     ])
   );

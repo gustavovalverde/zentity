@@ -1,7 +1,5 @@
 import type { Session } from "@/lib/auth/auth-config";
 
-import { createHash } from "node:crypto";
-
 import { after } from "next/server";
 import { beforeEach, expect, it, vi } from "vitest";
 
@@ -136,6 +134,7 @@ async function createFixture() {
       };
       if (binding.secretType === "fhe_keys") {
         const registrationRecord = "passport-chip-test-record";
+        const registrationVersion = crypto.randomUUID();
         const now = new Date();
         await db
           .insert(accounts)
@@ -145,6 +144,7 @@ async function createFixture() {
             userId,
             providerId: "opaque",
             registrationRecord,
+            registrationVersion,
             createdAt: now,
             updatedAt: now,
           })
@@ -161,9 +161,7 @@ async function createFixture() {
             { ...write, userId },
             {
               expectedVersion: 0,
-              credentialVersion: createHash("sha256")
-                .update(registrationRecord)
-                .digest("hex"),
+              credentialVersion: registrationVersion,
             }
           ),
         });

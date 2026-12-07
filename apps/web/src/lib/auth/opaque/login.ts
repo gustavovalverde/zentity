@@ -1,8 +1,6 @@
 import type { Account } from "better-auth";
 import type { DbExecutor } from "@/lib/db/connection";
 
-import { createHash } from "node:crypto";
-
 import { defineRequestState, hasRequestState } from "@better-auth/core/context";
 import { ready, server } from "@serenity-kit/opaque";
 import { APIError } from "better-auth";
@@ -20,10 +18,6 @@ import {
   validateBase64Length,
 } from "./validation";
 
-export function opaqueCredentialVersion(record: string): string {
-  return createHash("sha256").update(record).digest("hex");
-}
-
 interface OpaqueLoginIdentity {
   credentialVersion: string;
   userId: string;
@@ -38,7 +32,10 @@ export async function requireCurrentOpaqueRegistration(
   expected: OpaqueLoginIdentity
 ): Promise<void> {
   const account = await tx
-    .select({ record: accounts.registrationRecord })
+    .select({
+      record: accounts.registrationRecord,
+      version: accounts.registrationVersion,
+    })
     .from(accounts)
     .where(
       and(
@@ -47,10 +44,7 @@ export async function requireCurrentOpaqueRegistration(
       )
     )
     .get();
-  if (
-    !account?.record ||
-    opaqueCredentialVersion(account.record) !== expected.credentialVersion
-  ) {
+  if (!account?.record || account.version !== expected.credentialVersion) {
     throw new APIError("UNAUTHORIZED", { message: "Login failed" });
   }
 }
@@ -144,9 +138,7 @@ export async function startOpaqueLogin(
   const state = await encryptServerLoginState({
     serverLoginState,
     userId,
-    credentialVersion: opaqueAccount?.registrationRecord
-      ? opaqueCredentialVersion(opaqueAccount.registrationRecord)
-      : null,
+    credentialVersion: opaqueAccount?.registrationVersion ?? null,
     secret: params.secret,
   });
 

@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const routeMocks = vi.hoisted(() => ({
   createOpenIdTokenVerifier: vi.fn(),
+  deleteUserSessions: vi.fn(),
   findRouteScenarioByClientId: vi.fn(),
   getDb: vi.fn(),
   readDcrClientId: vi.fn(),
@@ -10,6 +11,15 @@ const routeMocks = vi.hoisted(() => ({
 
 vi.mock("@zentity/sdk/rp", () => ({
   createOpenIdTokenVerifier: routeMocks.createOpenIdTokenVerifier,
+}));
+
+vi.mock("@/lib/auth", () => ({
+  getAuth: () =>
+    Promise.resolve({
+      $context: Promise.resolve({
+        internalAdapter: { deleteUserSessions: routeMocks.deleteUserSessions },
+      }),
+    }),
 }));
 
 vi.mock("@/lib/db/connection", () => ({
@@ -44,13 +54,7 @@ function createDbMock() {
   const updateSet = vi.fn(() => ({ where: updateWhere }));
   const update = vi.fn(() => ({ set: updateSet }));
 
-  const deleteRun = vi.fn().mockResolvedValue(undefined);
-  const deleteWhere = vi.fn(() => ({ run: deleteRun }));
-  const deleteTable = vi.fn(() => ({ where: deleteWhere }));
-  const deleteFn = vi.fn(deleteTable);
-
   const db = {
-    delete: deleteFn,
     select,
     update,
   };
@@ -58,9 +62,6 @@ function createDbMock() {
   return {
     db,
     mocks: {
-      deleteFn,
-      deleteRun,
-      deleteWhere,
       select,
       selectAll,
       updateRun,
@@ -104,7 +105,7 @@ describe("POST /api/auth/backchannel-logout", () => {
   });
 
   it("deletes RP sessions for a valid backchannel logout token", async () => {
-    const { db, mocks } = createDbMock();
+    const { db } = createDbMock();
     routeMocks.getDb.mockReturnValue(db);
     const POST = await loadRoute();
 
@@ -115,8 +116,9 @@ describe("POST /api/auth/backchannel-logout", () => {
       expect.any(String),
       expect.objectContaining({ typ: "logout+jwt" })
     );
-    expect(mocks.deleteFn).toHaveBeenCalledOnce();
-    expect(mocks.deleteRun).toHaveBeenCalledOnce();
+    expect(routeMocks.deleteUserSessions).toHaveBeenCalledExactlyOnceWith(
+      "user-1"
+    );
   });
 
   it("rejects logout tokens that carry a nonce claim", async () => {
@@ -141,7 +143,7 @@ describe("POST /api/auth/backchannel-logout", () => {
       error: "Logout token must not contain nonce",
     });
     expect(mocks.updateRun).not.toHaveBeenCalled();
-    expect(mocks.deleteRun).not.toHaveBeenCalled();
+    expect(routeMocks.deleteUserSessions).not.toHaveBeenCalled();
   });
 
   it("rejects replayed logout token jti values", async () => {
@@ -169,7 +171,9 @@ describe("POST /api/auth/backchannel-logout", () => {
       error: "Logout token has already been used",
     });
     expect(mocks.updateRun).toHaveBeenCalledOnce();
-    expect(mocks.deleteRun).toHaveBeenCalledOnce();
+    expect(routeMocks.deleteUserSessions).toHaveBeenCalledExactlyOnceWith(
+      "user-1"
+    );
   });
 
   it("returns 503 when no RP client ids are registered", async () => {

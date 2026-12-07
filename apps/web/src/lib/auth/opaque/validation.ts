@@ -137,10 +137,11 @@ export async function decryptServerLoginState(params: {
   };
 }
 
-export function findOpaqueAccount(
-  accounts: Account[]
-): (Account & { registrationRecord?: string | null }) | undefined {
-  return accounts.find((account) => account.providerId === "opaque") as
-    | (Account & { registrationRecord?: string | null })
-    | undefined;
+export function findOpaqueAccount(accounts: Account[]):
+  | (Account & {
+      registrationRecord?: string | null;
+      registrationVersion?: string | null;
+    })
+  | undefined {
+  return accounts.find((account) => account.providerId === "opaque");
 }
