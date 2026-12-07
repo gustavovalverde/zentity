@@ -4,7 +4,6 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import {
   AlertTriangle,
   CheckCircle,
-  ChevronDown,
   Clock,
   Code,
   Copy,
@@ -28,11 +27,6 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
-import {
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
-} from "@/components/ui/collapsible";
 import {
   Dialog,
   DialogContent,
@@ -83,7 +77,7 @@ interface CredentialOfferState {
   expiresIn: number;
   offer: Record<string, unknown>;
   offerUri: string;
-  walletClientId: string | null;
+  walletClientId: string;
 }
 
 function isBadRequest(error: unknown): error is Error {
@@ -99,7 +93,6 @@ export function CredentialsSection() {
     null
   );
   const [countdown, setCountdown] = useState(0);
-  const [walletPickerOpen, setWalletPickerOpen] = useState(false);
   const [walletClientId, setWalletClientId] = useState("");
   const [walletClientIdError, setWalletClientIdError] = useState<string | null>(
     null
@@ -133,30 +126,22 @@ export function CredentialsSection() {
     return () => clearInterval(interval);
   }, [offerDialog]);
 
-  const handleWalletPickerOpenChange = useCallback((open: boolean) => {
-    setWalletPickerOpen(open);
-    if (!open) {
-      setWalletClientId("");
-      setWalletClientIdError(null);
-    }
-  }, []);
-
   const handleGetCredential = useCallback(async () => {
-    const targetClientId = walletPickerOpen ? walletClientId.trim() : "";
+    const targetClientId = walletClientId.trim();
     setWalletClientIdError(null);
     try {
-      const result = await createOfferMutation.mutateAsync(
-        targetClientId ? { walletClientId: targetClientId } : {}
-      );
+      const result = await createOfferMutation.mutateAsync({
+        walletClientId: targetClientId,
+      });
 
       setOfferDialog({
         offerUri: result.offerUri,
         offer: result.offer,
         expiresIn: result.expiresIn,
-        walletClientId: targetClientId || null,
+        walletClientId: targetClientId,
       });
     } catch (error) {
-      if (targetClientId && isBadRequest(error)) {
+      if (isBadRequest(error)) {
         setWalletClientIdError(error.message);
         return;
       }
@@ -165,7 +150,7 @@ export function CredentialsSection() {
           error instanceof Error ? error.message : "Please try again",
       });
     }
-  }, [createOfferMutation, walletClientId, walletPickerOpen]);
+  }, [createOfferMutation, walletClientId]);
 
   const handleCopyUri = useCallback(async () => {
     if (!offerDialog?.offerUri) {
@@ -304,53 +289,35 @@ export function CredentialsSection() {
             </AlertDescription>
           </Alert>
 
-          <Collapsible
-            onOpenChange={handleWalletPickerOpenChange}
-            open={walletPickerOpen}
-          >
-            <CollapsibleTrigger asChild>
-              <Button
-                className="group h-auto p-0 text-muted-foreground"
-                size="sm"
-                type="button"
-                variant="link"
-              >
-                Use a registered wallet
-                <ChevronDown className="ml-1 h-4 w-4 transition-transform group-data-[state=open]:rotate-180" />
-              </Button>
-            </CollapsibleTrigger>
-            <CollapsibleContent className="pt-3">
-              <Field data-invalid={Boolean(walletClientIdError)}>
-                <FieldLabel htmlFor={walletClientIdInputId}>
-                  Wallet client ID
-                </FieldLabel>
-                <Input
-                  aria-invalid={Boolean(walletClientIdError)}
-                  autoCapitalize="none"
-                  autoComplete="off"
-                  id={walletClientIdInputId}
-                  onChange={(event) => {
-                    setWalletClientId(event.target.value);
-                    setWalletClientIdError(null);
-                  }}
-                  spellCheck={false}
-                  value={walletClientId}
-                />
-                <FieldDescription>
-                  A wallet with a different client ID can&apos;t accept the
-                  offer.
-                </FieldDescription>
-                {walletClientIdError ? (
-                  <FieldError>{walletClientIdError}</FieldError>
-                ) : null}
-              </Field>
-            </CollapsibleContent>
-          </Collapsible>
+          <Field data-invalid={Boolean(walletClientIdError)}>
+            <FieldLabel htmlFor={walletClientIdInputId}>
+              Wallet client ID
+            </FieldLabel>
+            <Input
+              aria-invalid={Boolean(walletClientIdError)}
+              autoCapitalize="none"
+              autoComplete="off"
+              id={walletClientIdInputId}
+              maxLength={255}
+              onChange={(event) => {
+                setWalletClientId(event.target.value);
+                setWalletClientIdError(null);
+              }}
+              spellCheck={false}
+              value={walletClientId}
+            />
+            <FieldDescription>
+              Enter the client ID assigned to your registered wallet.
+            </FieldDescription>
+            {walletClientIdError ? (
+              <FieldError>{walletClientIdError}</FieldError>
+            ) : null}
+          </Field>
         </CardContent>
         <CardFooter>
           <Button
             className="w-full"
-            disabled={createOfferMutation.isPending}
+            disabled={createOfferMutation.isPending || !walletClientId.trim()}
             onClick={asyncHandler(handleGetCredential)}
           >
             {createOfferMutation.isPending ? (
@@ -375,19 +342,10 @@ export function CredentialsSection() {
               Scan with Your Wallet
             </DialogTitle>
             <DialogDescription>
-              {offerDialog?.walletClientId ? (
-                <>
-                  Scan this QR code with the wallet registered as{" "}
-                  <code className="break-all">
-                    {offerDialog.walletClientId}
-                  </code>{" "}
-                  to receive your credential.
-                </>
-              ) : (
-                "Scan this QR code with a compatible identity wallet to receive your credential."
-              )}{" "}
-              Keep the code and link private until your wallet accepts the
-              offer.
+              Scan this QR code with the wallet registered as{" "}
+              <code className="break-all">{offerDialog?.walletClientId}</code>{" "}
+              to receive your credential. Keep the code and link private until
+              your wallet accepts the offer.
             </DialogDescription>
           </DialogHeader>
 

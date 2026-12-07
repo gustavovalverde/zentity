@@ -26,7 +26,11 @@ import {
   type OAuthClaimExtensionInput,
   oauthProvider,
 } from "@better-auth/oauth-provider";
-import { credentialIssuanceContext, oidc4vci } from "@better-auth/oidc4vci";
+import {
+  credentialIssuanceContext,
+  isCredentialAuthorizationRequest,
+  oidc4vci,
+} from "@better-auth/oidc4vci";
 import { oidc4vp } from "@better-auth/oidc4vp";
 import { passkey } from "@better-auth/passkey";
 import { setGlobalConfig as setOpenid4vcConfig } from "@openid4vc/utils";
@@ -147,6 +151,7 @@ import {
   getProtectedResourceAudiences,
   normalizeResource,
   normalizeUserTokenResources,
+  oidc4vciCredentialAudience,
   refuseWalletAudience,
 } from "@/lib/auth/oidc/haip/resource-metadata";
 import { loadX5cChain } from "@/lib/auth/oidc/haip/x5c-chain";
@@ -170,7 +175,6 @@ import {
   resolveSubForClientId,
   resolveUserIdFromSub,
 } from "@/lib/auth/oidc/pairwise";
-import { deletePairwiseSubjectsForUser } from "@/lib/auth/oidc/pairwise-subject-index";
 import {
   pinPaymentRequest,
   registersPaymentAuthorization,
@@ -191,7 +195,7 @@ import {
 import { resolveSybilNullifier } from "@/lib/auth/oidc/sybil";
 import { tokenExchangePlugin } from "@/lib/auth/oidc/token-exchange";
 import { recordRevokedAccessToken } from "@/lib/auth/oidc/token-revocation";
-import { BUILT_IN_WALLET_CLIENT_ID } from "@/lib/auth/oidc/wallet-dcr";
+import { canRedeemCredentialOffers } from "@/lib/auth/oidc/wallet-dcr";
 import {
   discoveryMetadataExtension,
   getAuthIssuer,
@@ -243,7 +247,10 @@ import {
   oauthResources,
 } from "@/lib/db/schema/oauth-provider";
 import {
-  oidc4vciDeferredLeases,
+  oidc4vciApprovals,
+  oidc4vciCredentialQuotas,
+  oidc4vciCredentialSpends,
+  oidc4vciGrantSelections,
   oidc4vciIssuedCredentials,
   oidc4vciOffers,
 } from "@/lib/db/schema/oidc-credentials";
@@ -283,7 +290,10 @@ const betterAuthSchema = {
   invitation: invitations,
   jwks,
   oidc4vciOffer: oidc4vciOffers,
-  oidc4vciDeferredLease: oidc4vciDeferredLeases,
+  oidc4vciApproval: oidc4vciApprovals,
+  oidc4vciCredentialQuota: oidc4vciCredentialQuotas,
+  oidc4vciCredentialSpend: oidc4vciCredentialSpends,
+  oidc4vciGrantSelection: oidc4vciGrantSelections,
   oidc4vciIssuedCredential: oidc4vciIssuedCredentials,
   haipVpSession: haipVpSessions,
   cibaRequest: cibaRequests,
@@ -450,7 +460,6 @@ const cimdOptions = {
 const authIssuer = getAuthIssuer();
 const appUrl = env.NEXT_PUBLIC_APP_URL.replace(/\/+$/, "");
 const WHITESPACE_RE = /\s+/;
-const oidc4vciCredentialAudience = `${authIssuer}/oidc4vci/credential`;
 const rpApiAudience = `${authIssuer}/resource/rp-api`;
 const identityClaimKeys = Array.from(
   new Set(Object.values(IDENTITY_SCOPE_CLAIMS).flat())
@@ -461,16 +470,6 @@ const defaultClientScopes = [
   "proof:sybil",
   ...PROOF_SCOPES,
   ...IDENTITY_SCOPES,
-];
-const allowedClientScopes = [
-  ...defaultClientScopes,
-  "compliance:read",
-  "email",
-  "proof:humanity",
-  "proof:humanity:rp_unique",
-  "poh",
-  "offline_access",
-  ...AGENT_BOOTSTRAP_SCOPES,
 ];
 const oidcStandardClaims = [
   "sub",
@@ -506,35 +505,53 @@ const isPlaywrightE2e =
   typeof process.env.E2E_DATABASE_PATH === "string" ||
   typeof process.env.E2E_TURSO_DATABASE_URL === "string";
 const enableEmailAndPassword = isOidcE2e || isPlaywrightE2e;
-// No `scope` here: the plugin would then issue a credential to any token
-// carrying that scope, and `identity_verification` is a hidden scope that
-// consent grants without showing it. Issuance stays bound to the token's
-// credential configuration; the metadata route advertises the scope (HAIP §4.1).
-const oidc4vciCredentialConfigurations: Oidc4vciOptions["credentialConfigurations"] =
-  [
-    {
-      id: "identity_verification",
-      vct: "urn:credential:identity-verification:v1",
-      format: "dc+sd-jwt",
-      sdJwt: {
-        disclosures: [...PROOF_DISCLOSURE_KEYS],
-        decoyCount: 3,
-      },
+const oidc4vciCredentialConfigurations = [
+  {
+    id: "identity_verification",
+    scope: "identity_verification",
+    vct: "urn:credential:identity-verification:v1",
+    format: "dc+sd-jwt",
+    sdJwt: {
+      disclosures: [...PROOF_DISCLOSURE_KEYS],
+      decoyCount: 3,
     },
-    ...(isOidcE2e
-      ? [
-          {
-            id: "identity_verification_deferred",
-            vct: "urn:credential:identity-verification:v1:deferred",
-            format: "dc+sd-jwt" as const,
-            sdJwt: {
-              disclosures: [...PROOF_DISCLOSURE_KEYS],
-              decoyCount: 3,
-            },
+  },
+  ...(isOidcE2e
+    ? [
+        {
+          id: "identity_verification_deferred",
+          scope: "identity_verification_deferred",
+          vct: "urn:credential:identity-verification:v1:deferred",
+          format: "dc+sd-jwt" as const,
+          sdJwt: {
+            disclosures: [...PROOF_DISCLOSURE_KEYS],
+            decoyCount: 3,
           },
-        ]
-      : []),
-  ];
+        },
+      ]
+    : []),
+] satisfies Oidc4vciOptions["credentialConfigurations"];
+
+const credentialScopes = oidc4vciCredentialConfigurations.map(
+  ({ scope }) => scope
+);
+const allowedClientScopes = [
+  ...defaultClientScopes,
+  "compliance:read",
+  ...credentialScopes,
+  "email",
+  "proof:humanity",
+  "proof:humanity:rp_unique",
+  "poh",
+  "offline_access",
+  ...AGENT_BOOTSTRAP_SCOPES,
+];
+const credentialAuthorizationOptions = {
+  credentialAudience: oidc4vciCredentialAudience,
+  credentialIssuer: authIssuer,
+  authorizationServer: authIssuer,
+  credentialConfigurations: oidc4vciCredentialConfigurations,
+};
 
 const oidc4vciDeferredIssuance = isOidcE2e
   ? {
@@ -561,8 +578,8 @@ if (isDev) {
 }
 
 // HAIP §4.4: wallet providers whose client attestations and key attestations
-// Zentity accepts. Without any, wallets authenticate as public clients and
-// prove keys with `jwt` proofs only.
+// Zentity accepts. Wallets can also authenticate with a registered secret
+// and prove holder keys with JWT proofs.
 const trustedWalletIssuers = env.TRUSTED_WALLET_ISSUERS as
   | TrustedIssuer[]
   | undefined;
@@ -2066,6 +2083,7 @@ export const auth = betterAuth({
   database: drizzleAdapter(db, {
     provider: "sqlite",
     schema: betterAuthSchema,
+    transaction: true,
   }),
   secret: env.BETTER_AUTH_SECRET,
   baseURL: authIssuer,
@@ -2205,13 +2223,6 @@ export const auth = betterAuth({
     encryptOAuthTokens: true,
   },
   databaseHooks: {
-    user: {
-      delete: {
-        before: async (user) => {
-          await deletePairwiseSubjectsForUser(user.id);
-        },
-      },
-    },
     session: {
       create: {
         before: async (session) => ({
@@ -2340,17 +2351,29 @@ export const auth = betterAuth({
         return beforeConsentStripIdentityScopes(ctx);
       }
       if (ctx.path === "/oauth2/par") {
-        if (!ctx.body?.resource) {
+        if (
+          !(
+            ctx.body?.resource ||
+            (ctx.body &&
+              (await isCredentialAuthorizationRequest(
+                ctx,
+                credentialAuthorizationOptions,
+                ctx.body
+              )))
+          )
+        ) {
           throw new APIError("BAD_REQUEST", {
             error: "invalid_request",
             error_description:
               "resource parameter is required for PAR requests",
           });
         }
-        await readRepeatedFormResources(ctx);
-        refuseWalletAudience(ctx.body.resource);
-        beforeValidateResourceUri(ctx);
-        normalizeUserTokenResources(ctx.body, { allowWalletAudience: false });
+        if (ctx.body?.resource) {
+          await readRepeatedFormResources(ctx);
+          refuseWalletAudience(ctx.body.resource);
+          beforeValidateResourceUri(ctx);
+          normalizeUserTokenResources(ctx.body, { allowWalletAudience: false });
+        }
         return;
       }
       if (ctx.path === "/oauth2/authorize") {
@@ -2501,7 +2524,7 @@ export const auth = betterAuth({
       // user id encrypted in `ba_sub`, which UserInfo, introspection, and
       // every `validateAccessToken` caller read back.
       accessTokenSubject: "pairwise",
-      scopes: [...OAUTH_SCOPES],
+      scopes: [...new Set([...OAUTH_SCOPES, ...credentialScopes])],
       grantTypes: [
         "authorization_code",
         "client_credentials",
@@ -2536,9 +2559,9 @@ export const auth = betterAuth({
         },
       ],
       // Enable RFC 7591 Dynamic Client Registration for OIDC4VCI wallets
-      // Wallets can self-register via POST /api/auth/oauth/register
+      // Wallets can self-register via POST /api/auth/oauth2/register
       allowDynamicClientRegistration: true,
-      // Allow public clients (no client_secret) - required for mobile/browser wallets
+      // Ordinary OAuth clients can register as public clients.
       allowUnauthenticatedClientRegistration: true,
       // A dynamically registered client with post-logout redirects is asking
       // for RP-initiated logout. Enabling it makes the provider refuse any
@@ -2733,12 +2756,10 @@ export const auth = betterAuth({
     exactDisclosureClaimsPlugin(),
     verifiedClaimsPlugin(),
     oidc4vci({
-      defaultWalletClientId: BUILT_IN_WALLET_CLIENT_ID,
-      credentialIssuer: authIssuer,
+      ...credentialAuthorizationOptions,
       issuerBaseURL: authIssuer,
-      credentialAudience: oidc4vciCredentialAudience,
-      authorizationServer: authIssuer,
-      credentialConfigurations: oidc4vciCredentialConfigurations,
+      authorizeCredentialOffer: ({ session, userId, clientId }) =>
+        session.user.id === userId && canRedeemCredentialOffers(clientId),
       // The credential endpoints require DPoP-bound tokens and ES256 proofs
       // through the haip plugin's defaults.
       ...(trustedWalletIssuers

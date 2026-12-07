@@ -4,7 +4,7 @@ import type { Session } from "@/lib/auth/auth-config";
 import { inflateSync } from "node:zlib";
 
 import { makeSignature } from "better-auth/crypto";
-import { eq, sql } from "drizzle-orm";
+import { eq, isNotNull, sql } from "drizzle-orm";
 import {
   decodeJwt,
   decodeProtectedHeader,
@@ -23,10 +23,6 @@ import {
   resolveCredentialClaimEvidence,
   resolveCredentialExpiry,
 } from "@/lib/auth/oidc/disclosure/claims";
-import {
-  BUILT_IN_WALLET_CLIENT_ID,
-  ensureWalletClientExists,
-} from "@/lib/auth/oidc/wallet-dcr";
 import { db } from "@/lib/db/connection";
 // biome-ignore lint/performance/noNamespaceImport: Advance the clock after the binding write.
 import * as humanityQueries from "@/lib/db/queries/humanity";
@@ -47,7 +43,7 @@ import {
 import { oauthClients } from "@/lib/db/schema/oauth-provider";
 import {
   OIDC4VCI_PROVISIONAL_STATUS,
-  oidc4vciDeferredLeases,
+  oidc4vciApprovals,
   oidc4vciIssuedCredentials,
 } from "@/lib/db/schema/oidc-credentials";
 import { verificationChecks } from "@/lib/db/schema/privacy";
@@ -106,9 +102,11 @@ const MS_PER_DAY = 24 * 60 * 60 * 1000;
 describe("OIDC4VCI wallet subjects", () => {
   let userId: string;
   let sessionCookie: string;
+  const walletSecrets = new Map<string, string>();
 
   beforeEach(async () => {
     await resetDatabase();
+    walletSecrets.clear();
     userId = await createTestUser();
     const { token } = await createTestSession(userId);
     const signature = await makeSignature(token, env.BETTER_AUTH_SECRET);
@@ -134,14 +132,18 @@ describe("OIDC4VCI wallet subjects", () => {
     const response = await sessionRequest("/oauth2/create-client", {
       client_name: "Registered Wallet",
       redirect_uris: ["https://wallet.example/cb"],
-      token_endpoint_auth_method: "none",
+      token_endpoint_auth_method: "client_secret_post",
       grant_types: [PRE_AUTHORIZED_GRANT_TYPE],
       skip_consent: true,
     });
-    const body = (await response.json()) as { client_id?: string };
-    if (!body.client_id) {
+    const body = (await response.json()) as {
+      client_id?: string;
+      client_secret?: string;
+    };
+    if (!(body.client_id && body.client_secret)) {
       throw new Error(`client registration failed: ${JSON.stringify(body)}`);
     }
+    walletSecrets.set(body.client_id, body.client_secret);
     return body.client_id;
   }
 
@@ -176,6 +178,10 @@ describe("OIDC4VCI wallet subjects", () => {
     claims?: string[],
     configurationId = CREDENTIAL_CONFIGURATION_ID
   ) {
+    const clientSecret = walletSecrets.get(clientId);
+    if (!clientSecret) {
+      throw new Error("Missing registered wallet credentials");
+    }
     const { status, json } = await postTokenWithDpop(
       {
         grant_type: PRE_AUTHORIZED_GRANT_TYPE,
@@ -185,6 +191,7 @@ describe("OIDC4VCI wallet subjects", () => {
           configurationId
         ),
         client_id: clientId,
+        client_secret: clientSecret,
       },
       keyPair
     );
@@ -307,10 +314,6 @@ describe("OIDC4VCI wallet subjects", () => {
     };
   }
 
-  async function builtInWallet(): Promise<string> {
-    return await ensureWalletClientExists();
-  }
-
   function seedChipEvidence(expiresAt?: string) {
     return seedTestChipEvidence(userId, expiresAt);
   }
@@ -367,7 +370,7 @@ describe("OIDC4VCI wallet subjects", () => {
 
   async function issueBeforeChipExpiry() {
     const { expiresAt, verificationId } = await seedChipEvidence();
-    const wallet = await builtInWallet();
+    const wallet = await registerWallet();
     const issued = await issueToWallet(wallet);
     return { expiresAt, issued, verificationId, wallet };
   }
@@ -501,7 +504,7 @@ describe("OIDC4VCI wallet subjects", () => {
 
   it("keeps a credential issued before the user's first humanity attachment valid", async () => {
     await seedChipEvidence();
-    const issued = await issueToWallet(await builtInWallet());
+    const issued = await issueToWallet(await registerWallet());
     expect(disclosedClaims(issued.credential).humanity_proven).toBe(false);
 
     await seedHumanity();
@@ -513,7 +516,7 @@ describe("OIDC4VCI wallet subjects", () => {
     await seedChipEvidence();
     await seedHumanity();
     const keyPair = await createTestDpopKeyPair();
-    const accessToken = await walletToken(await builtInWallet(), keyPair);
+    const accessToken = await walletToken(await registerWallet(), keyPair);
     const loadReadModel = verificationReadModel.loadVerificationReadModel;
     vi.spyOn(
       verificationReadModel,
@@ -553,7 +556,7 @@ describe("OIDC4VCI wallet subjects", () => {
         if (evidence === "humanity") {
           await seedHumanity(expiresAt);
         }
-        const wallet = await builtInWallet();
+        const wallet = await registerWallet();
         const first = await issueToWallet(wallet);
         vi.setSystemTime(Date.now() + 60_000);
         databaseClock.mockResolvedValue({ now: new Date().toISOString() });
@@ -579,7 +582,7 @@ describe("OIDC4VCI wallet subjects", () => {
     await seedChipEvidence(
       new Date(Date.now() + 367 * MS_PER_DAY).toISOString()
     );
-    const { credentialClaims } = await issueToWallet(await builtInWallet());
+    const { credentialClaims } = await issueToWallet(await registerWallet());
     expect(credentialClaims.exp).toBe(
       Number(credentialClaims.iat) + (365 * MS_PER_DAY) / 1000
     );
@@ -588,7 +591,7 @@ describe("OIDC4VCI wallet subjects", () => {
   it("keeps iat in the issuer-signed payload when the offer requests its disclosure", async () => {
     await seedChipEvidence();
     const { credentialClaims, credential } = await issueToWallet(
-      await builtInWallet(),
+      await registerWallet(),
       ["iat", "chip_verified"]
     );
 
@@ -605,7 +608,7 @@ describe("OIDC4VCI wallet subjects", () => {
         : CREDENTIAL_CONFIGURATION_ID;
       const keyPair = await createTestDpopKeyPair();
       const accessToken = await walletToken(
-        await builtInWallet(),
+        await registerWallet(),
         keyPair,
         undefined,
         configurationId
@@ -659,7 +662,7 @@ describe("OIDC4VCI wallet subjects", () => {
     await seedChipEvidence(new Date(cap + MS_PER_DAY / 2).toISOString());
     const keyPair = await createTestDpopKeyPair();
     const accessToken = await walletToken(
-      await builtInWallet(),
+      await registerWallet(),
       keyPair,
       undefined,
       DEFERRED_CONFIGURATION_ID
@@ -723,7 +726,7 @@ describe("OIDC4VCI wallet subjects", () => {
         : CREDENTIAL_CONFIGURATION_ID;
     const keyPair = await createTestDpopKeyPair();
     const token = await redeemWalletOffer(
-      await builtInWallet(),
+      await registerWallet(),
       keyPair,
       undefined,
       configurationId
@@ -784,7 +787,13 @@ describe("OIDC4VCI wallet subjects", () => {
     }
     expect(databaseClock).toHaveBeenCalledTimes(3);
     expect(await db.select().from(oidc4vciIssuedCredentials).all()).toEqual([]);
-    expect(await db.select().from(oidc4vciDeferredLeases).all()).toEqual([]);
+    expect(
+      await db
+        .select()
+        .from(oidc4vciApprovals)
+        .where(isNotNull(oidc4vciApprovals.leaseOwner))
+        .all()
+    ).toEqual([]);
     if (flow === "immediate without deferral") {
       expect(response.status).toBe(503);
       expect(response.headers.get("retry-after")).toBe("1");
@@ -826,7 +835,7 @@ describe("OIDC4VCI wallet subjects", () => {
         new Date(startOfFinalDay + MS_PER_DAY / 2).toISOString()
       );
       const keyPair = await createTestDpopKeyPair();
-      const accessToken = await walletToken(await builtInWallet(), keyPair);
+      const accessToken = await walletToken(await registerWallet(), keyPair);
       const bind = humanityQueries.bindCredentialEvidence;
       vi.spyOn(
         humanityQueries,
@@ -858,7 +867,7 @@ describe("OIDC4VCI wallet subjects", () => {
       vi.setSystemTime(Date.now() - 60_000);
       await seedChipEvidence(new Date(Date.now() + 30_000).toISOString());
       const keyPair = await createTestDpopKeyPair();
-      const accessToken = await walletToken(await builtInWallet(), keyPair);
+      const accessToken = await walletToken(await registerWallet(), keyPair);
       const response = await requestCredential(accessToken, keyPair);
       expect(response.status).toBe(400);
       expect(await response.json()).toMatchObject({
@@ -892,7 +901,7 @@ describe("OIDC4VCI wallet subjects", () => {
           : CREDENTIAL_CONFIGURATION_ID;
         const keyPair = await createTestDpopKeyPair();
         const accessToken = await walletToken(
-          await builtInWallet(),
+          await registerWallet(),
           keyPair,
           undefined,
           configurationId
@@ -983,7 +992,7 @@ describe("OIDC4VCI wallet subjects", () => {
       try {
         const { expiresAt } = await seedChipEvidence();
         const keyPair = await createTestDpopKeyPair();
-        const accessToken = await walletToken(await builtInWallet(), keyPair);
+        const accessToken = await walletToken(await registerWallet(), keyPair);
         const loadReadModel = verificationReadModel.loadVerificationReadModel;
         vi.spyOn(
           verificationReadModel,
@@ -1039,7 +1048,7 @@ describe("OIDC4VCI wallet subjects", () => {
     await seedChipEvidence();
     const evidence = await seedHumanity();
     const keyPair = await createTestDpopKeyPair();
-    const accessToken = await walletToken(await builtInWallet(), keyPair);
+    const accessToken = await walletToken(await registerWallet(), keyPair);
     const expiryHook = vi.mocked(resolveCredentialExpiry);
     const resolveExpiry = expiryHook.getMockImplementation();
     if (!resolveExpiry) {
@@ -1068,7 +1077,7 @@ describe("OIDC4VCI wallet subjects", () => {
     await seedChipEvidence();
     await seedHumanity();
     const keyPair = await createTestDpopKeyPair();
-    const accessToken = await walletToken(await builtInWallet(), keyPair);
+    const accessToken = await walletToken(await registerWallet(), keyPair);
     const expiryHook = vi.mocked(resolveCredentialExpiry);
     const resolveExpiry = expiryHook.getMockImplementation();
     if (!resolveExpiry) {
@@ -1094,7 +1103,7 @@ describe("OIDC4VCI wallet subjects", () => {
     await seedChipEvidence();
     const expiresAt = new Date(Date.now() + MS_PER_DAY).toISOString();
     await seedHumanity(expiresAt);
-    const issued = await issueToWallet(await builtInWallet());
+    const issued = await issueToWallet(await registerWallet());
     expect(disclosedClaims(issued.credential).humanity_proven).toBe(true);
     expect(issued.credentialClaims.exp).toBe(
       new Date(expiresAt).setUTCHours(0, 0, 0, 0) / 1000
@@ -1119,7 +1128,7 @@ describe("OIDC4VCI wallet subjects", () => {
     const { expiresAt } = await seedChipEvidence();
     await seedHumanity(new Date(Date.now() + MS_PER_DAY).toISOString());
     const legacy = await seedLegacyStatus();
-    const wallet = await builtInWallet();
+    const wallet = await registerWallet();
     const withHumanity = await issueToWallet(wallet);
     const withoutHumanity = await issueToWallet(wallet, ["chip_verified"]);
     expect(disclosedClaims(withHumanity.credential).humanity_proven).toBe(true);
@@ -1167,7 +1176,7 @@ describe("OIDC4VCI wallet subjects", () => {
       }))
     );
 
-    const wallet = await builtInWallet();
+    const wallet = await registerWallet();
     const strength = await issueToWallet(wallet, ["verification_level"]);
     const verification = await issueToWallet(wallet, ["verified"]);
     expect(disclosedClaims(strength.credential)).toEqual({
@@ -1192,7 +1201,7 @@ describe("OIDC4VCI wallet subjects", () => {
     await seedChipEvidence();
     await seedHumanity();
     const legacy = await seedLegacyStatus();
-    const issued = await issueToWallet(await builtInWallet());
+    const issued = await issueToWallet(await registerWallet());
     expect(await publishedStatus(issued.credentialClaims)).toBe(0);
 
     const result = await revokeIdentity(userId, "admin", "fraud", "admin");
@@ -1276,11 +1285,8 @@ describe("OIDC4VCI wallet subjects", () => {
     }
   });
 
-  it.each([
-    ["a registered wallet", registerWallet],
-    ["the built-in wallet", builtInWallet],
-  ])("issues a credential without a subject to %s", async (_label, wallet) => {
-    const clientId = await wallet();
+  it("issues a credential without a subject to a registered wallet", async () => {
+    const clientId = await registerWallet();
     const client = await db
       .select({ subjectType: oauthClients.subjectType })
       .from(oauthClients)
@@ -1300,55 +1306,5 @@ describe("OIDC4VCI wallet subjects", () => {
     expect(issued.credential).not.toContain(String(issued.tokenClaims.sub));
     // The plugin resolved the real user: the issued record is theirs.
     expect(issued.records).toEqual([{ userId }]);
-  });
-});
-
-describe("built-in OIDC4VCI wallet client", () => {
-  beforeEach(async () => {
-    await resetDatabase();
-  });
-
-  function walletRows() {
-    return db
-      .select({
-        subjectType: oauthClients.subjectType,
-        sectorIdentifier: oauthClients.sectorIdentifier,
-        redirectUris: oauthClients.redirectUris,
-      })
-      .from(oauthClients)
-      .where(eq(oauthClients.clientId, BUILT_IN_WALLET_CLIENT_ID))
-      .all();
-  }
-
-  const PAIRWISE_WALLET = {
-    subjectType: "pairwise",
-    sectorIdentifier: "client/zentity-wallet",
-    redirectUris: "[]",
-  };
-
-  it("creates a pairwise wallet client", async () => {
-    await expect(ensureWalletClientExists()).resolves.toBe(
-      BUILT_IN_WALLET_CLIENT_ID
-    );
-
-    expect(await walletRows()).toEqual([PAIRWISE_WALLET]);
-  });
-
-  it("makes a wallet client an earlier release created public pairwise, once", async () => {
-    await db
-      .insert(oauthClients)
-      .values({
-        clientId: BUILT_IN_WALLET_CLIENT_ID,
-        name: "Zentity Wallet",
-        tokenEndpointAuthMethod: "none",
-        grantTypes: JSON.stringify([PRE_AUTHORIZED_GRANT_TYPE]),
-        redirectUris: JSON.stringify([]),
-      })
-      .run();
-
-    await ensureWalletClientExists();
-    await ensureWalletClientExists();
-
-    expect(await walletRows()).toEqual([PAIRWISE_WALLET]);
   });
 });

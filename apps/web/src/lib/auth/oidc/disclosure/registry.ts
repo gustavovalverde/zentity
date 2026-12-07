@@ -372,6 +372,7 @@ export const HIDDEN_SCOPES = new Set([
   // Operational scopes — machine-facing, never shown on consent screens
   "agent:introspect",
   "identity_verification",
+  "identity_verification_deferred",
   "poh",
 ]);
 

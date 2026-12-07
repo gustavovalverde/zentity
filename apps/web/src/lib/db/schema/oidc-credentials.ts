@@ -38,20 +38,67 @@ export const oidc4vciOffers = sqliteTable(
   ]
 );
 
-export const oidc4vciDeferredLeases = sqliteTable(
-  "oidc4vci_deferred_lease",
+export const oidc4vciApprovals = sqliteTable(
+  "oidc4vci_approval",
   {
     id: text("id").primaryKey().default(defaultId),
-    verificationId: text("verification_id").notNull(),
-    owner: text("owner").notNull(),
-    takeoverAt: integer("takeover_at", { mode: "timestamp_ms" }).notNull(),
+    identifier: text("identifier").notNull(),
+    value: text("value").notNull(),
     expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
+    leaseOwner: text("lease_owner"),
+    leaseTakeoverAt: integer("lease_takeover_at", { mode: "timestamp_ms" }),
   },
   (table) => [
-    uniqueIndex("oidc4vci_deferred_lease_verification_id_unique").on(
-      table.verificationId
+    uniqueIndex("oidc4vci_approval_identifier_unique").on(table.identifier),
+    index("oidc4vci_approval_expires_at_idx").on(table.expiresAt),
+  ]
+);
+
+export const oidc4vciGrantSelections = sqliteTable(
+  "oidc4vci_grant_selection",
+  {
+    id: text("id").primaryKey().default(defaultId),
+    grantKey: text("grant_key").notNull(),
+    ownerHash: text("owner_hash").notNull(),
+    configurations: text("configurations").notNull(),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => [
+    uniqueIndex("oidc4vci_grant_selection_grant_key_unique").on(table.grantKey),
+    index("oidc4vci_grant_selection_created_at_idx").on(table.createdAt),
+  ]
+);
+
+export const oidc4vciCredentialSpends = sqliteTable(
+  "oidc4vci_credential_spend",
+  {
+    id: text("id").primaryKey().default(defaultId),
+    grantReference: text("grant_reference").notNull(),
+    credentialConfigurationId: text("credential_configuration_id").notNull(),
+  },
+  (table) => [
+    uniqueIndex("oidc4vci_credential_spend_grant_configuration_unique").on(
+      table.grantReference,
+      table.credentialConfigurationId
     ),
-    index("oidc4vci_deferred_lease_expires_at_idx").on(table.expiresAt),
+  ]
+);
+
+export const oidc4vciCredentialQuotas = sqliteTable(
+  "oidc4vci_credential_quota",
+  {
+    id: text("id").primaryKey().default(defaultId),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    credentialConfigurationId: text("credential_configuration_id").notNull(),
+    revision: text("revision").notNull(),
+  },
+  (table) => [
+    uniqueIndex("oidc4vci_credential_quota_user_configuration_unique").on(
+      table.userId,
+      table.credentialConfigurationId
+    ),
   ]
 );
 
@@ -70,6 +117,11 @@ export const oidc4vciIssuedCredentials = sqliteTable(
     statusListId: text("status_list_id").notNull(),
     statusListIndex: integer("status_list_index").notNull(),
     status: integer("status").notNull().default(0),
+    quotaReservationExpiresAt: integer("quota_reservation_expires_at", {
+      mode: "timestamp_ms",
+    }),
+    signedNotBefore: integer("signed_not_before", { mode: "timestamp_ms" }),
+    signedExpiresAt: integer("signed_expires_at", { mode: "timestamp_ms" }),
     humanityEvidenceId: text("humanity_evidence_id"),
     humanityIndependent: integer("humanity_independent", { mode: "boolean" }),
     revokedAt: integer("revoked_at", { mode: "timestamp_ms" }),
@@ -79,6 +131,12 @@ export const oidc4vciIssuedCredentials = sqliteTable(
   },
   (table) => [
     index("oidc4vci_issued_credential_user_id_idx").on(table.userId),
+    index("oidc4vci_issued_credential_quota_reservation_expires_at_idx").on(
+      table.quotaReservationExpiresAt
+    ),
+    index("oidc4vci_issued_credential_signed_expires_at_idx").on(
+      table.signedExpiresAt
+    ),
     index("oidc4vci_issued_credential_created_at_idx").on(table.createdAt),
     index("oidc4vci_issued_credential_humanity_evidence_idx")
       .on(table.humanityEvidenceId)

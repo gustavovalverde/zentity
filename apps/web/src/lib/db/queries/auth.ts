@@ -2,7 +2,6 @@ import { and, desc, eq, isNotNull, lt, ne, or } from "drizzle-orm";
 import { cache } from "react";
 import { getAddress, isAddress } from "viem";
 
-import { deletePairwiseSubjectsForUser } from "@/lib/auth/oidc/pairwise-subject-index";
 import { WALLET_EMAIL_DOMAIN } from "@/lib/auth/synthetic-email";
 
 import { db } from "../connection";
@@ -235,7 +234,6 @@ export async function deleteIncompleteSignup(userId: string): Promise<void> {
   //    - proofArtifacts, encryptedAttributes, signedClaims, encryptedSecrets, secretWrappers (crypto)
   //    - identityBundles, identityVerifications, identityVerificationJobs (identity)
   //    - attestationEvidence, attestationState (attestation)
-  await deletePairwiseSubjectsForUser(userId);
   await db.delete(users).where(eq(users.id, userId)).run();
 }
 

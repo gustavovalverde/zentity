@@ -240,7 +240,7 @@ function currentCredentialEvidence(model: VerificationReadModel) {
 
 export async function resolveCredentialClaimEvidence(
   userId: string,
-  requestedClaims?: ResolveClaimsInput["requestedClaims"]
+  requestedClaims?: ResolveClaimsInput["requestedClaims"] | null
 ) {
   const { claims, model, humanityEvidence } =
     await loadCredentialClaimsAndHumanity(userId, requestedClaims);
@@ -257,7 +257,7 @@ export async function resolveCredentialClaimEvidence(
 
 export async function loadCredentialClaimsAndHumanity(
   userId: string,
-  requestedClaims: ResolveClaimsInput["requestedClaims"]
+  requestedClaims?: ResolveClaimsInput["requestedClaims"] | null
 ) {
   const activeHumanity = listActiveHumanityCredentials(userId, db);
   const model = await loadVerificationReadModel(userId, activeHumanity);
@@ -296,7 +296,7 @@ export async function loadCredentialClaimsAndHumanity(
 function requestedClaimsRelyOnHumanity(
   model: VerificationReadModel,
   claims: VerificationClaims,
-  requestedClaims: ResolveClaimsInput["requestedClaims"]
+  requestedClaims?: ResolveClaimsInput["requestedClaims"] | null
 ): boolean {
   const documentCompliance = deriveComplianceFromChecks(
     model.checks.filter(

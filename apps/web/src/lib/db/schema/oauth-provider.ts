@@ -317,7 +317,9 @@ export const pairwiseSubjects = sqliteTable(
     sector: text("sector").notNull(),
     sub: text("sub").notNull(),
     subjectType: text("subject_type", { enum: ["user"] }).notNull(),
-    subjectId: text("subject_id").notNull(),
+    subjectId: text("subject_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
     createdAt: integer("created_at", { mode: "timestamp_ms" })
       .notNull()
       .default(sql`(unixepoch() * 1000)`),

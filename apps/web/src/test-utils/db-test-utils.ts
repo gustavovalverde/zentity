@@ -50,7 +50,10 @@ import {
   pairwiseSubjects,
 } from "@/lib/db/schema/oauth-provider";
 import {
-  oidc4vciDeferredLeases,
+  oidc4vciApprovals,
+  oidc4vciCredentialQuotas,
+  oidc4vciCredentialSpends,
+  oidc4vciGrantSelections,
   oidc4vciIssuedCredentials,
   oidc4vciOffers,
 } from "@/lib/db/schema/oidc-credentials";
@@ -135,7 +138,10 @@ export async function resetDatabase(): Promise<void> {
     await tx.delete(identityValiditySourceCursors).run();
     await tx.delete(identityVerifications).run();
     await tx.delete(identityBundles).run();
-    await tx.delete(oidc4vciDeferredLeases).run();
+    await tx.delete(oidc4vciApprovals).run();
+    await tx.delete(oidc4vciCredentialQuotas).run();
+    await tx.delete(oidc4vciCredentialSpends).run();
+    await tx.delete(oidc4vciGrantSelections).run();
     await tx.delete(oidc4vciIssuedCredentials).run();
     await tx.delete(oidc4vciOffers).run();
     await tx.delete(zkChallenges).run();

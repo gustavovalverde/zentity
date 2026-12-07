@@ -20,7 +20,10 @@ describe("protected resource registry", () => {
       { identifier: "http://localhost:3000", accessTokenFormat: "opaque" },
       "http://localhost:3000/api/auth",
       "http://localhost:3200",
-      "http://localhost:3000/api/auth/oidc4vci/credential",
+      {
+        identifier: RESOURCE_CONFIG.oidc4vciCredentialAudience,
+        accessTokenFormat: "jwt",
+      },
       "http://localhost:3000/api/auth/resource/rp-api",
     ]);
   });

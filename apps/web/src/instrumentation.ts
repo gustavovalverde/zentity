@@ -52,11 +52,6 @@ export async function register() {
     );
     await checkNoirVersions();
 
-    const { ensureWalletClientExists } = await import(
-      "@/lib/auth/oidc/wallet-dcr"
-    );
-    await ensureWalletClientExists();
-
     const { startScheduler } = await import(
       "@/lib/identity/validity/scheduler"
     );

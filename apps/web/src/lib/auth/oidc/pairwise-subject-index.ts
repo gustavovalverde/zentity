@@ -44,18 +44,3 @@ export async function resolvePairwiseSubjectId(
 
   return indexed?.subjectId ?? null;
 }
-
-/** Removes the user's pairwise rows. */
-export async function deletePairwiseSubjectsForUser(
-  userId: string
-): Promise<void> {
-  await db
-    .delete(pairwiseSubjects)
-    .where(
-      and(
-        eq(pairwiseSubjects.subjectType, "user"),
-        eq(pairwiseSubjects.subjectId, userId)
-      )
-    )
-    .run();
-}

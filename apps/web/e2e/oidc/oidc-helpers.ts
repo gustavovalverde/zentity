@@ -288,12 +288,6 @@ export async function createIssuerSession(_request: APIRequestContext) {
 
 // --- OAuth/OIDC4VCI Helpers ---
 
-/**
- * The wallet client the server creates for itself, which the dashboard's
- * credential offer targets by default. It is pairwise like every client.
- */
-export const BUILT_IN_WALLET_CLIENT_ID = "zentity-wallet";
-
 /** A wallet registered through `/oauth2/create-client`, which is pairwise. */
 export async function createWalletClient(
   request: APIRequestContext,
@@ -302,7 +296,7 @@ export async function createWalletClient(
   const res = await request.post(`${AUTH_BASE_URL}/oauth2/create-client`, {
     data: {
       redirect_uris: ["https://wallet.example/cb"],
-      token_endpoint_auth_method: "none",
+      token_endpoint_auth_method: "client_secret_post",
       skip_consent: true,
       grant_types: ["urn:ietf:params:oauth:grant-type:pre-authorized_code"],
     },
@@ -312,11 +306,14 @@ export async function createWalletClient(
     },
   });
   expect(res.ok()).toBeTruthy();
-  const body = (await res.json()) as { client_id?: string };
-  if (!body.client_id) {
-    throw new Error("Missing client_id from OAuth client creation");
+  const body = (await res.json()) as {
+    client_id?: string;
+    client_secret?: string;
+  };
+  if (!(body.client_id && body.client_secret)) {
+    throw new Error("Missing credentials from wallet client creation");
   }
-  return body.client_id;
+  return { clientId: body.client_id, clientSecret: body.client_secret };
 }
 
 const CIBA_GRANT_TYPE = "urn:openid:params:grant-type:ciba";
@@ -398,6 +395,7 @@ export async function exchangePreAuthorizedCode(
   input: {
     preAuthorizedCode: string;
     clientId?: string;
+    clientSecret?: string;
     dpopBinding?: DpopBinding;
   }
 ) {
@@ -409,6 +407,9 @@ export async function exchangePreAuthorizedCode(
   form.set("pre-authorized_code", input.preAuthorizedCode);
   if (input.clientId) {
     form.set("client_id", input.clientId);
+  }
+  if (input.clientSecret) {
+    form.set("client_secret", input.clientSecret);
   }
 
   return sendDpopRequest(
@@ -603,7 +604,7 @@ function openE2eDatabase() {
   });
 }
 
-async function seedIssuerEvidence(userId: string) {
+export async function seedIssuerEvidence(userId: string) {
   const client = openE2eDatabase();
   const db = drizzle(client);
   try {

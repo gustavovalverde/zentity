@@ -69,6 +69,7 @@ const EXCHANGE_CLIENT_ID = "nonce-exchange-client";
 const FPA_CLIENT_ID = "nonce-fpa-client";
 const FPA_CLIENT_SECRET = "nonce-fpa-client-secret";
 const WALLET_CLIENT_ID = "nonce-wallet-client";
+const WALLET_CLIENT_SECRET = "nonce-wallet-client-secret";
 const PRE_AUTHORIZED_GRANT_TYPE =
   "urn:ietf:params:oauth:grant-type:pre-authorized_code";
 const CREDENTIAL_CONFIGURATION_ID = "identity_verification";
@@ -271,6 +272,8 @@ describe("server-provided DPoP nonces", () => {
       tokenEndpointAuthMethod: "client_secret_post",
     });
     await insertClient(WALLET_CLIENT_ID, [PRE_AUTHORIZED_GRANT_TYPE], {
+      clientSecret: sha256(WALLET_CLIENT_SECRET),
+      tokenEndpointAuthMethod: "client_secret_post",
       skipConsent: true,
     });
   });
@@ -740,6 +743,7 @@ describe("server-provided DPoP nonces", () => {
         grant_type: PRE_AUTHORIZED_GRANT_TYPE,
         "pre-authorized_code": code,
         client_id: WALLET_CLIENT_ID,
+        client_secret: WALLET_CLIENT_SECRET,
       };
     }
 
@@ -781,25 +785,25 @@ describe("server-provided DPoP nonces", () => {
     it("asks for a nonce at the credential endpoint", async () => {
       await seedTestChipEvidence(userId);
       const keyPair = await createTestDpopKeyPair();
-      const tokenResponse = await tokenSender(
-        keyPair,
-        preAuthorizedTokenBody(await createPreAuthorizedCode())
-      )(await currentNonceFromServer(keyPair));
-      await readAcceptedDpopNonce(tokenResponse, hasStatus(200));
-      const { access_token } = (await tokenResponse.json()) as {
-        access_token: string;
-      };
-
       await runDpopNonceRoundTrip({
         kind: "resource_server",
         accepts: hasStatus(200),
-        prepare: async () =>
-          resourceSender(keyPair, access_token, {
+        prepare: async () => {
+          const tokenResponse = await tokenSender(
+            keyPair,
+            preAuthorizedTokenBody(await createPreAuthorizedCode())
+          )(await currentNonceFromServer(keyPair));
+          await readAcceptedDpopNonce(tokenResponse, hasStatus(200));
+          const { access_token } = (await tokenResponse.json()) as {
+            access_token: string;
+          };
+          return resourceSender(keyPair, access_token, {
             body: await credentialRequestBody(),
             handler: auth.handler,
             method: "POST",
             url: CREDENTIAL_URL,
-          }),
+          });
+        },
       });
     });
   });

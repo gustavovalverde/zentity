@@ -4,6 +4,7 @@ import { eq } from "drizzle-orm";
 import { headers } from "next/headers";
 
 import { env } from "@/env";
+import { verifySignedOAuthQuery } from "@/lib/auth/oidc/oauth-request";
 import {
   type AuthMode,
   detectAuthMode,
@@ -16,8 +17,11 @@ import { oauthClients } from "@/lib/db/schema/oauth-provider";
 import { OAuthConsentClient } from "./consent-client";
 import {
   areAllRedirectUrisLocal,
+  describeCredentialConsent,
   extractMetadataHostname,
 } from "./consent-view-model";
+
+const CREDENTIAL_DETAILS = "oidc4vci_authorization_details";
 
 const CONSENT_ERROR_MESSAGES: Record<string, string> = {
   consent_failed: "Unable to process consent request.",
@@ -26,15 +30,27 @@ const CONSENT_ERROR_MESSAGES: Record<string, string> = {
 export default async function OAuthConsentPage({
   searchParams,
 }: Readonly<{
-  searchParams: Promise<{
-    client_id?: string;
-    consent_error?: string;
-    consent_error_description?: string;
-    scope?: string;
-  }>;
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
 }>) {
-  const params = await searchParams;
-  const clientId = params.client_id ?? null;
+  const params = new URLSearchParams();
+  for (const [key, values] of Object.entries(await searchParams)) {
+    for (const value of Array.isArray(values) ? values : [values]) {
+      if (value !== undefined) {
+        params.append(key, value);
+      }
+    }
+  }
+  const clientId = params.get("client_id");
+  const signedQuery = params.has(CREDENTIAL_DETAILS)
+    ? await verifySignedOAuthQuery(params.toString()).catch(() => null)
+    : null;
+  const credentialDetails = signedQuery?.get(CREDENTIAL_DETAILS);
+  const credentials = credentialDetails
+    ? describeCredentialConsent(credentialDetails)
+    : null;
+  const credentialConsentInvalid =
+    params.has(CREDENTIAL_DETAILS) && !credentials;
+  const consentError = params.get("consent_error");
 
   let clientMeta: {
     name: string;
@@ -114,16 +130,18 @@ export default async function OAuthConsentPage({
       clientHostname={clientHostname}
       clientId={clientId}
       clientMeta={clientMeta}
+      credentialConsentInvalid={credentialConsentInvalid}
+      credentials={credentials ?? []}
       initialErrorMessage={
-        params.consent_error
-          ? params.consent_error_description?.trim() ||
-            CONSENT_ERROR_MESSAGES[params.consent_error] ||
+        consentError
+          ? params.get("consent_error_description")?.trim() ||
+            CONSENT_ERROR_MESSAGES[consentError] ||
             "Unable to process consent request."
           : null
       }
       isLocalApp={isLocalApp}
       optionalScopes={optionalScopes}
-      scopeParam={params.scope ?? ""}
+      scopeParam={params.get("scope") ?? ""}
       securityBadgeInput={securityBadgeInput}
       wallet={wallet}
     />
