@@ -1230,7 +1230,7 @@ packages:
       better-call: 1.4.6
 
   '@better-auth/haip@file:apps/web/vendor/better-auth-haip-1.8.0-beta.12.tgz':
-    resolution: {integrity: sha512-D0iMshdXsje3XM9iKBukKC2vkyk6UOzlMFgNBdkxP1CqP4YfuvC1m8s6XyI+U6UUVWra0nFejIEYpOjcjrO1+Q==, tarball: file:apps/web/vendor/better-auth-haip-1.8.0-beta.12.tgz}
+    resolution: {integrity: sha512-i+4l3XmdDUplBqxM0J4+21PGLrKr5bnx/mOKebWZFKuNxaj1BoRKsiEs4DuNvKW1Oxtw+ubgtDZ1tIaYXSy9xQ==, tarball: file:apps/web/vendor/better-auth-haip-1.8.0-beta.12.tgz}
     version: 1.8.0-beta.12
     peerDependencies:
       '@better-auth/core': ^1.8.0-beta.12
@@ -1283,7 +1283,7 @@ packages:
       better-call: 1.4.6
 
   '@better-auth/oidc4vci@file:apps/web/vendor/better-auth-oidc4vci-1.8.0-beta.12.tgz':
-    resolution: {integrity: sha512-KtW9145Yxfrg65Sp81Bm5km6GLymO07bQMMR9Tf4BKEjTUA2xAxeIl6Yn0YBCf2YvHR1ZVj1IgXYTyKbkF9y0w==, tarball: file:apps/web/vendor/better-auth-oidc4vci-1.8.0-beta.12.tgz}
+    resolution: {integrity: sha512-swirpkG6TrSfGglAlmn0wZkqgu14qoEqO5o5n8lPF8hgZ8Shzn1nS6lnDO3OJ1TxYOzrrlJsE3sDtUC/wYLxUA==, tarball: file:apps/web/vendor/better-auth-oidc4vci-1.8.0-beta.12.tgz}
     version: 1.8.0-beta.12
     peerDependencies:
       '@better-auth/core': ^1.8.0-beta.12
@@ -1293,7 +1293,7 @@ packages:
       better-call: 1.4.6
 
   '@better-auth/oidc4vp@file:apps/web/vendor/better-auth-oidc4vp-1.8.0-beta.12.tgz':
-    resolution: {integrity: sha512-r0vtLrxxquAAJ3lahSbPtmm1lCerxvruinF2VCkFcs0a0HJsA0DbFanbXY7V7lc5cjgTGbTKISeylvHVcyotIw==, tarball: file:apps/web/vendor/better-auth-oidc4vp-1.8.0-beta.12.tgz}
+    resolution: {integrity: sha512-/8ifRL3a/crNFrJGG+9nvquO0duJvFU5W4MXsHGO3WQQ4M0zhsxPAWpd1C+ztgfMPZaKh8lYZtV/6fhqKhO92A==, tarball: file:apps/web/vendor/better-auth-oidc4vp-1.8.0-beta.12.tgz}
     version: 1.8.0-beta.12
     peerDependencies:
       '@better-auth/core': ^1.8.0-beta.12
