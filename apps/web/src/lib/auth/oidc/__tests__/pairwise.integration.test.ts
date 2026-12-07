@@ -10,10 +10,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { POST as registerClient } from "@/app/api/auth/oauth2/register/route";
 import { env } from "@/env";
-import { auth } from "@/lib/auth/auth-config";
+import { auth, runAuthWriteTransaction } from "@/lib/auth/auth-config";
 import { db } from "@/lib/db/connection";
 import { deleteIncompleteSignup } from "@/lib/db/queries/auth";
-import { sessions } from "@/lib/db/schema/auth";
+import { sessions, users } from "@/lib/db/schema/auth";
 import { cibaRequests } from "@/lib/db/schema/ciba";
 import { oauthClients, pairwiseSubjects } from "@/lib/db/schema/oauth-provider";
 import {
@@ -243,7 +243,12 @@ describe("pairwise subject resolution (integration)", () => {
         .all();
       expect(indexedBefore).toHaveLength(1);
 
-      await deleteIncompleteSignup(userId);
+      await db
+        .update(users)
+        .set({ isAnonymous: true, emailVerified: false })
+        .where(eq(users.id, userId))
+        .run();
+      await deleteIncompleteSignup(userId, runAuthWriteTransaction);
 
       const indexedAfter = await db
         .select({ sub: pairwiseSubjects.sub })

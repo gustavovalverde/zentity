@@ -25,7 +25,7 @@ export const oauthClients = sqliteTable(
     scopes: text("scopes"),
     clientCredentialsScopes: text("client_credentials_scopes").default("[]"),
     userId: text("user_id").references(() => users.id, {
-      onDelete: "set null",
+      onDelete: "cascade",
     }),
     createdAt: integer("created_at", { mode: "timestamp_ms" })
       .notNull()
@@ -146,7 +146,7 @@ export const oauthAccessTokens = sqliteTable(
       { onDelete: "set null" }
     ),
     userId: text("user_id").references(() => users.id, {
-      onDelete: "set null",
+      onDelete: "cascade",
     }),
     referenceId: text("reference_id"),
     grantId: text("grant_id"),

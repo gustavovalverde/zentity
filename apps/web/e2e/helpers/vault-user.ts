@@ -1,9 +1,26 @@
 import { createHash, randomUUID } from "node:crypto";
 
+import { BackendType, Barretenberg } from "@aztec-foundation/bb.js";
 import { createClient } from "@libsql/client";
 import { encode } from "@msgpack/msgpack";
 import { type APIRequestContext, type Page, request } from "@playwright/test";
+import { bytesToHex, numberToBytes } from "viem";
 
+import { computeFheBundleFingerprint } from "../../src/lib/privacy/fhe/bundle-fingerprint";
+import {
+  deriveVaultSigningSeed,
+  signWrapperChange,
+  vaultSigningPublicKey,
+} from "../../src/lib/privacy/secrets/wrapper-proof";
+import {
+  deriveBindingSecret,
+  prepareBindingProofInputs,
+} from "../../src/lib/privacy/zk/binding-secret";
+import {
+  HASH_TO_FIELD_INFO,
+  hashToFieldHexFromHex,
+} from "../../src/lib/privacy/zk/hash-to-field";
+import { AuthMode } from "../../src/lib/privacy/zk/proof-types";
 import { createE2EVaultSecret } from "../vault-secret-seed";
 import {
   deriveOpaqueExportKey,
@@ -25,7 +42,7 @@ async function markEmailVerified(email: string) {
   if (!url) {
     throw new Error("E2E database URL is not configured.");
   }
-  const client = createClient({ url });
+  const client = createClient({ url, timeout: 5000 });
   try {
     await client.execute({
       sql: 'UPDATE "user" SET emailVerified = 1 WHERE email = ?',
@@ -36,13 +53,86 @@ async function markEmailVerified(email: string) {
   }
 }
 
-async function storeVaultSecret(
+async function vaultBindingCommitment(vaultKey: Uint8Array, userId: string) {
+  const inputs = prepareBindingProofInputs(
+    await deriveBindingSecret({
+      authMode: AuthMode.VAULT,
+      vaultKey,
+      userId,
+      documentHash: "0x00",
+    })
+  );
+  const [secret, subject] = await Promise.all([
+    hashToFieldHexFromHex(
+      inputs.bindingSecretField,
+      HASH_TO_FIELD_INFO.IDENTITY_BINDING_SECRET
+    ),
+    hashToFieldHexFromHex(
+      inputs.userIdHashField,
+      HASH_TO_FIELD_INFO.IDENTITY_USER_ID_HASH
+    ),
+  ]);
+  const bb = await Barretenberg.new({
+    backend: BackendType.Wasm,
+    crsPath: process.env.BB_CRS_PATH ?? "/tmp/.bb-crs",
+  });
+  try {
+    const { hash } = await bb.poseidon2Hash({
+      inputs: [secret, subject].map((value) =>
+        numberToBytes(BigInt(value), { size: 32 })
+      ),
+    });
+    return bytesToHex(hash);
+  } finally {
+    await bb.destroy();
+  }
+}
+
+export async function storeVaultSecret(
   api: APIRequestContext,
   params: Parameters<typeof createE2EVaultSecret>[0] & {
-    metadata?: Record<string, unknown>;
+    bundleFingerprint?: string;
+    credentialVersion?: string;
+    vaultRootId?: string;
   }
 ): Promise<Uint8Array> {
   const { dek, envelope, wrapper } = await createE2EVaultSecret(params);
+
+  const rootId = params.vaultRootId ?? params.secretId;
+  const seed = await deriveVaultSigningSeed(
+    params.wrapWith.type === "vault" ? params.wrapWith.vaultKey : dek,
+    rootId
+  );
+  const blobHash = createHash("sha256")
+    .update(envelope.encryptedBlob)
+    .digest("hex");
+  const write = {
+    ...wrapper,
+    secretId: params.secretId,
+    secretType: params.secretType,
+    bundleFingerprint: params.bundleFingerprint,
+    vaultSigningPublicKey:
+      params.secretType === "fhe_keys"
+        ? await vaultSigningPublicKey(seed)
+        : undefined,
+    credentialBindingCommitment:
+      params.secretType === "fhe_keys"
+        ? await vaultBindingCommitment(dek, params.userId)
+        : undefined,
+    vaultRootId: params.vaultRootId,
+    blobRef: createHash("sha256").update(params.secretId).digest("hex"),
+    blobHash,
+    blobSize: envelope.encryptedBlob.byteLength,
+    metadata: { envelopeFormat: envelope.envelopeFormat },
+  };
+  const proof = await signWrapperChange(
+    seed,
+    { ...write, rootId, userId: params.userId },
+    {
+      expectedVersion: 0,
+      credentialVersion: params.credentialVersion ?? rootId,
+    }
+  );
 
   await expectOk(
     await api.post("/api/secrets/blob", {
@@ -58,22 +148,7 @@ async function storeVaultSecret(
 
   await expectOk(
     await api.post("/api/trpc/secrets.storeSecret", {
-      data: {
-        secretId: params.secretId,
-        secretType: params.secretType,
-        blobRef: createHash("sha256").update(params.secretId).digest("hex"),
-        blobHash: createHash("sha256")
-          .update(envelope.encryptedBlob)
-          .digest("hex"),
-        blobSize: envelope.encryptedBlob.byteLength,
-        wrappedDek: wrapper.wrappedDek,
-        credentialId: wrapper.credentialId,
-        kekSource: wrapper.kekSource,
-        metadata: {
-          envelopeFormat: envelope.envelopeFormat,
-          ...params.metadata,
-        },
-      },
+      data: { ...write, proof },
     }),
     `${params.secretType} store`
   );
@@ -114,7 +189,10 @@ export async function createPasswordVaultUser(
     "Sign-in"
   );
   await ensureOpaquePasswordRegistration(api, password);
-  const exportKey = await deriveOpaqueExportKey(api, password);
+  const { exportKey, credentialVersion } = await deriveOpaqueExportKey(
+    api,
+    password
+  );
 
   const session = (await (await api.get("/api/auth/get-session")).json()) as {
     user?: { id?: string };
@@ -124,23 +202,32 @@ export async function createPasswordVaultUser(
     throw new Error("Seeded user has no session.");
   }
 
+  const vaultRootId = randomUUID();
+  const publicKey = new Uint8Array(32);
+  const serverKey = new Uint8Array(32);
   const vaultKey = await storeVaultSecret(api, {
-    secretId: randomUUID(),
+    secretId: vaultRootId,
+    bundleFingerprint: await computeFheBundleFingerprint({
+      publicKey,
+      serverKey,
+    }),
     secretType: "fhe_keys",
     userId,
     envelopeFormat: "msgpack",
     plaintext: encode({
       clientKey: new Uint8Array(32),
-      publicKey: new Uint8Array(32),
-      serverKey: new Uint8Array(32),
+      publicKey,
+      serverKey,
       createdAt: new Date().toISOString(),
     }),
     wrapWith: { type: "opaque", exportKey },
+    credentialVersion,
   });
 
   await storeVaultSecret(api, {
     secretId: randomUUID(),
     secretType: "profile",
+    vaultRootId,
     userId,
     envelopeFormat: "json",
     plaintext: new TextEncoder().encode(

@@ -13,14 +13,10 @@ import { type RouterOutputs, useTRPC } from "@/lib/trpc/client";
 
 // Mounts a side effect that kicks off FHE key generation in the background
 // on dashboard load when the user has not yet enrolled. Renders nothing.
-export function FheBackgroundKeygen({
-  hasEnrollment,
-}: Readonly<{ hasEnrollment: boolean }>) {
+export function FheBackgroundKeygen() {
   useEffect(() => {
-    if (!hasEnrollment) {
-      startBackgroundKeygen();
-    }
-  }, [hasEnrollment]);
+    startBackgroundKeygen();
+  }, []);
 
   return null;
 }

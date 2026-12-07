@@ -30,11 +30,13 @@ import { Input } from "@/components/ui/input";
 import { Redacted } from "@/components/ui/redacted";
 import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
+import { VaultUnlockOptions } from "@/components/vault-unlock";
 import { asyncHandler } from "@/lib/async-handler";
 import { authClient, useSession } from "@/lib/auth/auth-client";
 import { registerPasskeyWithPrf } from "@/lib/auth/passkey/client";
 import { checkPrfSupport } from "@/lib/auth/passkey/prf";
 import { generatePrfSalt } from "@/lib/privacy/credentials/derivation";
+import { prepareVaultCredential } from "@/lib/privacy/secrets/vault";
 import { trpc } from "@/lib/trpc/client";
 
 import { RecoveryProofs } from "../_components/recovery-proofs";
@@ -176,6 +178,9 @@ export default function RecoverPasskeyPage() {
     }
   };
 
+  const restoringWithKey = Boolean(
+    options?.proofs.includes("recovery_key") && !options?.passkeyReverified
+  );
   const handleRegisterPasskey = async () => {
     if (!prfSupported) {
       setError("Your device does not support the required passkey features.");
@@ -186,15 +191,39 @@ export default function RecoverPasskeyPage() {
     setRegistering(true);
     try {
       const prfSalt = generatePrfSalt();
+      const vault = restoringWithKey ? openedVault : null;
+      if (restoringWithKey && !vault) {
+        throw new Error(
+          "Open your encrypted data with your recovery key first."
+        );
+      }
       const registration = await registerPasskeyWithPrf({
         name: "Recovery Passkey",
         prfSalt,
+        ...(vault
+          ? {
+              prepareVaultWrapper: (
+                credentialId: string,
+                prfOutput: Uint8Array
+              ) =>
+                prepareVaultCredential(vault, {
+                  type: "passkey",
+                  credentialId,
+                  prfOutput,
+                  prfSalt,
+                }),
+            }
+          : {}),
       });
 
       if (!registration.ok) {
         throw new Error(registration.message);
       }
 
+      if (vault) {
+        vault.wrapperVersion = (vault.wrapperVersion ?? 0) + 1;
+        setUsedRecoveryKey(true);
+      }
       setNewPasskey({
         type: "passkey",
         credentialId: registration.credentialId,
@@ -373,7 +402,7 @@ export default function RecoverPasskeyPage() {
             <p className="text-muted-foreground text-sm">
               {openedVault
                 ? "Your encrypted data is open and moves to the new passkey."
-                : "Next, you'll open your encrypted data with another way you still have, such as your password, wallet, or recovery key, so it moves to the new passkey."}
+                : "Next, you'll open your encrypted data with another way you still have, such as your password or recovery key, so it moves to the new passkey."}
             </p>
 
             {prfSupported === false && (
@@ -386,9 +415,27 @@ export default function RecoverPasskeyPage() {
               </Alert>
             )}
 
+            {restoringWithKey && !openedVault && (
+              <VaultUnlockOptions
+                methods={{
+                  passkeyCredentialIds: [],
+                  password: false,
+                  recoveryKey: true,
+                }}
+                onUnlocked={(key) => {
+                  setOpenedVault(key);
+                  return Promise.resolve();
+                }}
+              />
+            )}
+
             <Button
               className="w-full"
-              disabled={prfSupported === false || registering}
+              disabled={
+                prfSupported === false ||
+                registering ||
+                (restoringWithKey && !openedVault)
+              }
               onClick={asyncHandler(handleRegisterPasskey)}
               size="lg"
             >

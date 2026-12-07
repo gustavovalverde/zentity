@@ -51,7 +51,7 @@ flowchart TD
 
 ### Holder (User)
 
-- Controls cryptographic keys via passkey, OPAQUE password, or Web3 wallet
+- Controls vault keys through a passkey, OPAQUE password, or recovery key
 - Stores credentials in wallet (internal or external)
 - Chooses which claims to reveal during presentation
 - Authorizes all disclosures explicitly

@@ -32,7 +32,7 @@ describe("wrap binding pitfall tests", () => {
     const bob = {
       userId: crypto.randomUUID(),
       secretId: crypto.randomUUID(),
-      credentialId: "wallet",
+      credentialId: "recovery_key",
       dek: dekB,
     };
 

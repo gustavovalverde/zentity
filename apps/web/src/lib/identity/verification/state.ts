@@ -128,14 +128,14 @@ export function useVerificationStepper(
 }
 
 // ---------------------------------------------------------------------------
-// OPAQUE / wallet re-auth dialog state
+// Password / recovery key re-auth dialog state
 // ---------------------------------------------------------------------------
 
-type VerificationBindingAuthMode = "opaque" | "wallet";
+export type VerificationBindingAuthMode = "opaque" | "recovery_key";
 
 /**
- * Shared dialog state for verification flows that need OPAQUE or wallet
- * re-authentication before continuing.
+ * Shared dialog state for verification flows that need the password or the
+ * recovery key again before continuing.
  */
 export function useVerificationBindingAuth() {
   const [bindingAuthOpen, setBindingAuthOpen] = useState(false);

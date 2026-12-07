@@ -1,8 +1,10 @@
 "use client";
 
+import type { PasswordResetVault } from "@/lib/auth/opaque/client";
+
 import { useForm } from "@tanstack/react-form";
 import { useRouter } from "next/navigation";
-import { useId, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { toast } from "sonner";
 
 import { PasswordRequirements } from "@/components/password-requirements";
@@ -10,18 +12,32 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import {
   Field,
+  FieldDescription,
   FieldError,
   FieldGroup,
   FieldLabel,
 } from "@/components/ui/field";
 import { InputGroup, InputGroupInput } from "@/components/ui/input-group";
 import { Spinner } from "@/components/ui/spinner";
+import { Textarea } from "@/components/ui/textarea";
 import { reportRejection } from "@/lib/async-handler";
 import { authClient } from "@/lib/auth/auth-client";
+import {
+  signInWithPasskey,
+  withPasskeyConfirmation,
+} from "@/lib/auth/passkey/client";
 import {
   getPasswordLengthError,
   PASSWORD_MIN_LENGTH,
 } from "@/lib/auth/password";
+import { parseRecoveryKey } from "@/lib/privacy/credentials/recovery-key";
+import { base64ToBytes } from "@/lib/privacy/primitives/symmetric";
+import {
+  preparePasswordVaultWrapper,
+  rewrapVaultForPasswordReset,
+  unlockVaultKey,
+  type VaultKey,
+} from "@/lib/privacy/secrets/vault";
 
 interface ResetPasswordFormProps {
   token: string;
@@ -31,12 +47,84 @@ export function ResetPasswordForm({ token }: Readonly<ResetPasswordFormProps>) {
   const router = useRouter();
   const passwordId = useId();
   const confirmPasswordId = useId();
+  const recoveryKeyId = useId();
+  const [vault, setVault] = useState<PasswordResetVault | null>(null);
+  const [vaultKey, setVaultKey] = useState<VaultKey | null>(null);
+  const [inspecting, setInspecting] = useState(true);
+  const [recoveryWords, setRecoveryWords] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [breachCheckKey, setBreachCheckKey] = useState(0);
   const [breachStatus, setBreachStatus] = useState<
     "idle" | "checking" | "safe" | "compromised" | "error"
   >("idle");
+
+  useEffect(() => {
+    let active = true;
+    authClient.opaque
+      .inspectResetVault(token)
+      .then((result) => {
+        if (active) {
+          setVault(result.data?.vault ?? null);
+          setError(result.error?.message ?? null);
+          setInspecting(false);
+        }
+      })
+      .catch(reportRejection);
+    return () => {
+      active = false;
+    };
+  }, [token]);
+
+  const openWithPasskey = async () => {
+    if (!vault) {
+      return;
+    }
+    setIsLoading(true);
+    setError(null);
+    try {
+      const byCredential = Object.fromEntries(
+        vault.passkeys.map(({ credentialId, prfSalt }) => [
+          credentialId,
+          base64ToBytes(prfSalt),
+        ])
+      );
+      const confirmation = await signInWithPasskey({
+        credentialIdToSalt: byCredential,
+      });
+      if (!confirmation.ok) {
+        throw new Error(confirmation.message);
+      }
+      const user = (confirmation.data as { user?: { id: string } } | undefined)
+        ?.user;
+      const credentialId = confirmation.credentialId;
+      if (
+        user?.id !== vault.userId ||
+        !credentialId ||
+        !confirmation.prfOutput ||
+        !byCredential[credentialId]
+      ) {
+        throw new Error("That passkey could not open this vault.");
+      }
+      const key = await unlockVaultKey(
+        {
+          type: "passkey",
+          credentialId,
+          prfOutput: confirmation.prfOutput,
+          prfSalt: byCredential[credentialId],
+        },
+        { userId: vault.userId }
+      );
+      if (!key || key.secretId !== vault.secretId) {
+        throw new Error("That passkey could not open this vault.");
+      }
+      setVaultKey(key);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Passkey sign-in failed.");
+    } finally {
+      setIsLoading(false);
+    }
+  };
 
   const form = useForm({
     defaultValues: {
@@ -53,10 +141,34 @@ export function ResetPasswordForm({ token }: Readonly<ResetPasswordFormProps>) {
       setError(null);
 
       try {
-        const result = await authClient.opaque.resetPassword({
-          newPassword: value.password,
-          token,
-        });
+        const words =
+          vault?.recoveryWrappedDek && !vaultKey ? recoveryWords.trim() : "";
+        const key = words ? parseRecoveryKey(words) : null;
+        if (words && !key) {
+          throw new Error("Enter all 24 words of your recovery key.");
+        }
+        let prepareWrapper: Parameters<
+          typeof authClient.opaque.resetPassword
+        >[0]["prepareWrapper"];
+        if (vault && vaultKey) {
+          prepareWrapper = (exportKey, version) =>
+            preparePasswordVaultWrapper(
+              vaultKey,
+              vault.credentialVersion,
+              exportKey,
+              version
+            );
+        } else if (vault?.recoveryWrappedDek && key) {
+          prepareWrapper = (exportKey, version) =>
+            rewrapVaultForPasswordReset(vault, key, exportKey, version);
+        }
+        const result = await withPasskeyConfirmation(() =>
+          authClient.opaque.resetPassword({
+            newPassword: value.password,
+            token,
+            prepareWrapper,
+          })
+        ).finally(() => key?.fill(0));
 
         if (!result.data || result.error) {
           const message = result.error?.message || "Failed to reset password.";
@@ -70,9 +182,17 @@ export function ResetPasswordForm({ token }: Readonly<ResetPasswordFormProps>) {
         toast.success("Password reset", {
           description: "Sign in with your new password.",
         });
-        router.push("/sign-in?callbackURL=/recovery/vault");
-      } catch {
-        setError("An unexpected error occurred. Please try again.");
+        router.push(
+          vaultKey
+            ? "/dashboard/settings"
+            : "/sign-in?callbackURL=/recovery/vault"
+        );
+      } catch (err) {
+        setError(
+          err instanceof Error
+            ? err.message
+            : "An unexpected error occurred. Please try again."
+        );
         toast.error("Reset failed");
       } finally {
         setIsLoading(false);
@@ -125,6 +245,46 @@ export function ResetPasswordForm({ token }: Readonly<ResetPasswordFormProps>) {
           <AlertDescription>{error}</AlertDescription>
         </Alert>
       ) : null}
+
+      {vault?.passwordConnected && !vaultKey && (
+        <Alert>
+          <AlertDescription>
+            An email-only reset changes your sign-in password. Your encrypted
+            data stays locked until you open it or reset the vault.
+          </AlertDescription>
+        </Alert>
+      )}
+      {vault && vault.passkeys.length > 0 && !vaultKey && (
+        <Button
+          disabled={isLoading}
+          onClick={() => openWithPasskey().catch(reportRejection)}
+          type="button"
+          variant="outline"
+        >
+          Sign in with a connected passkey
+        </Button>
+      )}
+      {vaultKey && (
+        <p className="text-sm">Your passkey opened your encrypted data.</p>
+      )}
+      {vault?.recoveryWrappedDek && !vaultKey && (
+        <Field>
+          <FieldLabel htmlFor={recoveryKeyId}>Recovery key</FieldLabel>
+          <Textarea
+            aria-describedby={`${recoveryKeyId}-description`}
+            autoComplete="off"
+            disabled={isLoading}
+            id={recoveryKeyId}
+            onChange={(event) => setRecoveryWords(event.target.value)}
+            spellCheck={false}
+            value={recoveryWords}
+          />
+          <FieldDescription id={`${recoveryKeyId}-description`}>
+            Enter the 24 words to connect your new password to your encrypted
+            data.
+          </FieldDescription>
+        </Field>
+      )}
 
       <FieldGroup>
         <form.Field
@@ -219,6 +379,7 @@ export function ResetPasswordForm({ token }: Readonly<ResetPasswordFormProps>) {
         className="w-full"
         disabled={
           isLoading ||
+          inspecting ||
           breachStatus === "checking" ||
           breachStatus === "compromised"
         }

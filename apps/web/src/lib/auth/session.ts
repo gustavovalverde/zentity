@@ -7,9 +7,11 @@ import { cache } from "react";
 
 import { auth } from "@/lib/auth/auth-config";
 import { db } from "@/lib/db/connection";
-import { getPrimaryWalletAddress } from "@/lib/db/queries/auth";
 import { encryptedSecrets, secretWrappers } from "@/lib/db/schema/privacy";
-import { OPAQUE_CREDENTIAL_ID } from "@/lib/privacy/secrets/catalog";
+import {
+  OPAQUE_CREDENTIAL_ID,
+  RECOVERY_KEY_CREDENTIAL_ID,
+} from "@/lib/privacy/secrets/catalog";
 
 type HeadersObject = Awaited<ReturnType<typeof headers>>;
 
@@ -30,19 +32,11 @@ export const getFreshSession = cache(async (headersObj: HeadersObject) => {
   });
 });
 
-export type AuthMode = "passkey" | "opaque" | "wallet" | null;
+export type AuthMode = "passkey" | "opaque" | "recovery_key" | null;
 
-interface DetectedAuth {
-  authMode: AuthMode;
-  wallet: { address: string; chainId: number } | null;
-}
-
-const WALLET_CREDENTIAL_PREFIX = "wallet";
-
-// Figures out which credential the user enrolled FHE keys under — passkey
-// PRF, OPAQUE password, or wallet signature. Used by consent and CIBA
-// approval pages to pick the vault-unlock UI. Priority: passkey > OPAQUE > wallet.
-export async function detectAuthMode(userId: string): Promise<DetectedAuth> {
+// Which credential opens the user's vault, so consent and CIBA approval pages
+// pick the vault-unlock UI. Priority: passkey > OPAQUE > recovery key.
+export async function detectAuthMode(userId: string): Promise<AuthMode> {
   const secret = await db
     .select({ id: encryptedSecrets.id })
     .from(encryptedSecrets)
@@ -56,7 +50,7 @@ export async function detectAuthMode(userId: string): Promise<DetectedAuth> {
     .get();
 
   if (!secret) {
-    return { authMode: null, wallet: null };
+    return null;
   }
 
   const wrappers = await db
@@ -68,24 +62,14 @@ export async function detectAuthMode(userId: string): Promise<DetectedAuth> {
     .where(eq(secretWrappers.secretId, secret.id))
     .all();
 
-  if (wrappers.length === 0) {
-    return { authMode: null, wallet: null };
-  }
-
   if (wrappers.some((w) => w.prfSalt)) {
-    return { authMode: "passkey", wallet: null };
+    return "passkey";
   }
-
   if (wrappers.some((w) => w.credentialId === OPAQUE_CREDENTIAL_ID)) {
-    return { authMode: "opaque", wallet: null };
+    return "opaque";
   }
-
-  if (
-    wrappers.some((w) => w.credentialId.startsWith(WALLET_CREDENTIAL_PREFIX))
-  ) {
-    const wallet = await getPrimaryWalletAddress(userId);
-    return { authMode: "wallet", wallet };
+  if (wrappers.some((w) => w.credentialId === RECOVERY_KEY_CREDENTIAL_ID)) {
+    return "recovery_key";
   }
-
-  return { authMode: null, wallet: null };
+  return null;
 }

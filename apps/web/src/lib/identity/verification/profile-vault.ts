@@ -4,11 +4,6 @@ import type { CachedBindingMaterial } from "@/lib/privacy/credentials/cache";
 
 import { buildEnrollmentCredential } from "@/lib/privacy/credentials/build-enrollment-credential";
 
-interface VerificationWalletContext {
-  address: string;
-  chainId: number;
-}
-
 interface VerificationProfileSecretData {
   documentHash?: string | null;
   extractedDOB?: string | null;
@@ -80,22 +75,15 @@ export async function storeProfileSecretWithMaterial(params: {
   cachedBindingMaterial: CachedBindingMaterial;
   profileData: VerificationProfileSecretData;
   userId: string;
-  wallet: VerificationWalletContext | null;
-}): Promise<"stored" | "credential_unavailable"> {
+}): Promise<void> {
   const credential = buildEnrollmentCredential(
     params.cachedBindingMaterial,
-    params.userId,
-    params.wallet
+    params.userId
   );
-
-  if (!credential) {
-    return "credential_unavailable";
-  }
 
   const { storeProfileSecret } = await import("@/lib/privacy/secrets/profile");
   await storeProfileSecret({
     extractedData: params.profileData,
     credential,
   });
-  return "stored";
 }

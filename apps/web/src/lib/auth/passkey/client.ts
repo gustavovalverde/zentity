@@ -1,9 +1,16 @@
 "use client";
 
-import type { PublicKeyCredentialRequestOptionsJSON } from "@simplewebauthn/browser";
+import type {
+  PublicKeyCredentialCreationOptionsJSON,
+  PublicKeyCredentialRequestOptionsJSON,
+} from "@simplewebauthn/browser";
 import type { RecoveryProof } from "@/lib/auth/recovery-factors";
 
-import { startAuthentication } from "@simplewebauthn/browser";
+import {
+  startAuthentication,
+  startRegistration,
+  WebAuthnError,
+} from "@simplewebauthn/browser";
 
 import { authClient } from "@/lib/auth/auth-client";
 import { isSyntheticEmail } from "@/lib/auth/synthetic-email";
@@ -116,7 +123,87 @@ export async function registerPasskeyWithPrf(params: {
   name: string;
   prfSalt: Uint8Array;
   context?: string;
+  prepareVaultWrapper?: (
+    credentialId: string,
+    prfOutput: Uint8Array
+  ) => Promise<unknown>;
 }): Promise<PasskeyPrfResult> {
+  if (params.prepareVaultWrapper) {
+    const options =
+      await authClient.$fetch<PublicKeyCredentialCreationOptionsJSON>(
+        "/passkey/generate-register-options",
+        { method: "GET", query: { name: params.name, context: params.context } }
+      );
+    if (!options.data || options.error) {
+      return {
+        ok: false,
+        error: options.error,
+        message: resolveErrorMessage(
+          options.error,
+          "Failed to get passkey options."
+        ),
+      };
+    }
+    let assertion: Awaited<ReturnType<typeof startRegistration>>;
+    try {
+      assertion = await startRegistration({
+        optionsJSON: {
+          ...options.data,
+          extensions: {
+            ...options.data.extensions,
+            ...buildPrfExtension(params.prfSalt),
+          },
+        },
+      });
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof WebAuthnError ? error : null,
+        message: "Passkey registration was cancelled or failed.",
+      };
+    }
+    const { clientExtensionResults, ...response } = assertion;
+    const prfOutput =
+      extractPrfOutputFromClientResults({ clientExtensionResults }) ??
+      (await evaluatePrf({
+        credentialIdToSalt: { [assertion.id]: params.prfSalt },
+      })
+        .then(({ prfOutputs }) => prfOutputs.get(assertion.id))
+        .catch(() => undefined));
+    if (!prfOutput) {
+      return {
+        ok: false,
+        error: null,
+        message:
+          "This passkey couldn't open your encrypted data. Try another passkey.",
+      };
+    }
+    const vaultWrapper = await params.prepareVaultWrapper(
+      assertion.id,
+      prfOutput
+    );
+    const result = await authClient.$fetch("/passkey/verify-registration", {
+      method: "POST",
+      body: { name: params.name, response: { ...response, vaultWrapper } },
+    });
+    if (!result.data || result.error) {
+      return {
+        ok: false,
+        error: result.error,
+        message: resolveErrorMessage(
+          result.error,
+          "Failed to register passkey."
+        ),
+      };
+    }
+    return {
+      ok: true,
+      credentialId: assertion.id,
+      prfOutput,
+      data: result.data,
+    };
+  }
+
   const registration = await authClient.passkey.addPasskey({
     name: params.name,
     returnWebAuthnResponse: true,
@@ -255,30 +342,70 @@ export async function signInWithPasskey(params?: {
   allowPrfFallback?: boolean;
 }): Promise<PasskeySignInResult> {
   const byCredential = params?.credentialIdToSalt;
-  if (byCredential && Object.keys(byCredential).length > 0) {
-    const result = await authClient.signIn.passkey({
-      returnWebAuthnResponse: true,
-      extensions: prfExtensionByCredential(byCredential),
-    });
-    if (!result || result.error || !result.data) {
+  if (byCredential) {
+    const options =
+      await authClient.$fetch<PublicKeyCredentialRequestOptionsJSON>(
+        "/passkey/generate-authenticate-options",
+        { method: "GET" }
+      );
+    const connected = Object.keys(byCredential);
+    const allowCredentials =
+      options.data?.allowCredentials?.filter((credential) =>
+        Object.hasOwn(byCredential, credential.id)
+      ) ?? connected.map((id) => ({ id, type: "public-key" as const }));
+    if (!(options.data && allowCredentials.length)) {
       return {
         ok: false,
-        error: result?.error ?? null,
+        error: options.error,
+        message: "No connected passkeys are available.",
+      };
+    }
+    let assertion: Awaited<ReturnType<typeof startAuthentication>>;
+    try {
+      assertion = await startAuthentication({
+        optionsJSON: {
+          ...options.data,
+          allowCredentials,
+          extensions: {
+            ...options.data.extensions,
+            ...prfExtensionByCredential(byCredential),
+          },
+        },
+      });
+    } catch {
+      return {
+        ok: false,
+        error: null,
+        message: "Passkey sign-in was cancelled or failed.",
+      };
+    }
+    const { clientExtensionResults, ...response } = assertion;
+    const result = await authClient.$fetch("/passkey/verify-authentication", {
+      method: "POST",
+      body: { response },
+    });
+    if (result.error || !result.data) {
+      return {
+        ok: false,
+        error: result.error,
         message: resolveErrorMessage(
-          result?.error ?? null,
+          result.error,
           "Authentication failed. Please try again."
         ),
       };
     }
-    const webauthn = "webauthn" in result ? result.webauthn : null;
-    return {
-      ok: true,
-      data: result.data,
-      credentialId: webauthn?.response.id ?? null,
-      prfOutput: extractPrfOutputFromClientResults({
-        clientExtensionResults: webauthn?.clientExtensionResults,
-      }),
-    };
+    authClient.$store.notify("$sessionSignal");
+    const credentialId = assertion.id;
+    const prfSalt = credentialId ? byCredential[credentialId] : undefined;
+    const prfOutput = prfSalt
+      ? await resolvePrfOutput({
+          prfSalt,
+          credentialId,
+          clientExtensionResults,
+          allowFallback: params?.allowPrfFallback ?? true,
+        })
+      : null;
+    return { ok: true, data: result.data, credentialId, prfOutput };
   }
 
   const prfSalt = params?.prfSalt;
@@ -583,7 +710,10 @@ export async function withPasskeyConfirmation<T>(
     if (choice === "passkey" || choice === "email_link") {
       const confirmation = await signInWithPasskey(
         options.credentialIdToSalt
-          ? { credentialIdToSalt: options.credentialIdToSalt }
+          ? {
+              credentialIdToSalt: options.credentialIdToSalt,
+              allowPrfFallback: false,
+            }
           : undefined
       );
       if (!confirmation.ok) {

@@ -53,6 +53,7 @@ const STATEMENTS: Record<SiwePurpose, string> = {
 const CHALLENGE_TTL_MS = 5 * 60 * 1000;
 
 interface IssuedChallenge {
+  address: Address;
   message: string;
   purpose: SiwePurpose;
   sessionId?: string;
@@ -82,7 +83,9 @@ function appOrigin(): { domain: string; scheme: string; uri: string } {
   };
 }
 
-function parseIssuedChallenge(value: string): IssuedChallenge | null {
+function parseIssuedChallenge(
+  value: string
+): Omit<IssuedChallenge, "address"> | null {
   try {
     const parsed = JSON.parse(value) as Partial<IssuedChallenge>;
     if (typeof parsed.message === "string" && parsed.purpose) {
@@ -134,8 +137,9 @@ export async function issueSiweChallenge(
   const nonce = generateRandomString(32, "a-z", "A-Z", "0-9");
   const issuedAt = new Date();
   const expirationTime = new Date(issuedAt.getTime() + CHALLENGE_TTL_MS);
+  const address = getAddress(params.address);
   const message = createSiweMessage({
-    address: getAddress(params.address),
+    address,
     chainId: params.chainId,
     domain,
     expirationTime,
@@ -151,6 +155,7 @@ export async function issueSiweChallenge(
   await internalAdapter.createVerificationValue({
     identifier: nonceIdentifier(nonce),
     value: JSON.stringify({
+      address,
       message,
       purpose: params.purpose,
       ...(params.sessionId ? { sessionId: params.sessionId } : {}),
@@ -316,32 +321,16 @@ export const siweAuth = (options: { emailDomainName: string }) => {
           body: z.object({
             message: z.string().min(1),
             signature: z.string().min(1),
-            signature2: z.string().min(1),
             email: z.email().optional(),
           }),
         },
         async (ctx) => {
-          const { message, signature, signature2, email } = ctx.body;
+          const { message, signature, email } = ctx.body;
 
           const { address, chainId } = await redeemOrThrow(
             ctx.context.internalAdapter,
             { message, purpose: "sign-up", signature }
           );
-          if (!(await isWalletSignature(address, message, signature2))) {
-            throw new APIError("UNAUTHORIZED", {
-              message: REDEMPTION_ERRORS.invalid_signature,
-            });
-          }
-
-          // Enforce deterministic signatures server-side
-          if (signature !== signature2) {
-            throw new APIError("BAD_REQUEST", {
-              message:
-                "Wallet signatures are not stable for this message. " +
-                "Use passkey/password sign-up, or switch wallets and set up backup recovery.",
-            });
-          }
-
           // Check wallet not already registered
           const existingWallets = await ctx.context.adapter.findMany({
             model: "walletAddress",

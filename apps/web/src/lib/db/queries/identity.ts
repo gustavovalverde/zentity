@@ -26,6 +26,10 @@ import {
   computeSecretBlobRef,
   secretBlobExists,
 } from "@/lib/privacy/secrets/storage.server";
+import {
+  deleteRetiredSecretBlob,
+  runSecretBlobTransaction,
+} from "@/lib/privacy/secrets/uploads.server";
 import { ProofType } from "@/lib/privacy/zk/proof-types";
 
 import { type DbExecutor, db } from "../connection";
@@ -54,6 +58,7 @@ import {
 import { detachAttestationsForRevocation } from "./attestation";
 import { retireHumanityCredentials } from "./humanity";
 import { identityVerificationExpiry } from "./identity-validity";
+import { deleteVaultSecrets } from "./privacy";
 
 export function isChipVerified(v: IdentityVerification | null): boolean {
   return v?.method === "nfc_chip" && v.status === "verified";
@@ -67,9 +72,10 @@ interface AccountIdentity {
 }
 
 export async function createIdentityVerificationSession(
-  data: NewIdentityVerificationSession
+  data: NewIdentityVerificationSession,
+  executor: DbExecutor = db
 ): Promise<IdentityVerificationSession> {
-  const [row] = await db
+  const [row] = await executor
     .insert(identityVerificationSessions)
     .values(data)
     .returning();
@@ -142,7 +148,7 @@ function deriveBundleValidityStatusFromVerifications(
   return "pending";
 }
 
-async function loadIdentityBundleByUserId(
+export async function loadIdentityBundleByUserId(
   userId: string,
   executor: DbExecutor = db
 ): Promise<IdentityBundle | null> {
@@ -165,7 +171,7 @@ export async function hasProfileSecret(
   executor: DbExecutor = db
 ): Promise<boolean> {
   const row = await executor
-    .select({ blobRef: encryptedSecrets.blobRef, id: encryptedSecrets.id })
+    .select({ id: encryptedSecrets.id })
     .from(encryptedSecrets)
     .innerJoin(secretWrappers, eq(secretWrappers.secretId, encryptedSecrets.id))
     .where(
@@ -177,7 +183,7 @@ export async function hasProfileSecret(
     .limit(1)
     .get();
 
-  if (!row?.blobRef) {
+  if (!row) {
     return false;
   }
 
@@ -238,8 +244,11 @@ export async function resolveDedupKeyForUser(args: {
   return { dedupKey, duplicateForOther };
 }
 
-export async function deleteIdentityData(userId: string): Promise<void> {
-  await db.transaction(async (tx) => {
+export async function deleteIdentityData(
+  userId: string,
+  executor?: DbExecutor & Pick<typeof db, "transaction">
+): Promise<string[]> {
+  const erase = async (tx: DbExecutor & Pick<typeof db, "transaction">) => {
     await detachAttestationsForRevocation(userId, tx);
     await tx
       .delete(pushSubscriptions)
@@ -262,14 +271,7 @@ export async function deleteIdentityData(userId: string): Promise<void> {
       .delete(encryptedAttributes)
       .where(eq(encryptedAttributes.userId, userId))
       .run();
-    await tx
-      .delete(secretWrappers)
-      .where(eq(secretWrappers.userId, userId))
-      .run();
-    await tx
-      .delete(encryptedSecrets)
-      .where(eq(encryptedSecrets.userId, userId))
-      .run();
+    const retiredVault = await deleteVaultSecrets([userId], tx);
     await tx
       .delete(proofArtifacts)
       .where(eq(proofArtifacts.userId, userId))
@@ -299,7 +301,16 @@ export async function deleteIdentityData(userId: string): Promise<void> {
       .delete(identityBundles)
       .where(eq(identityBundles.userId, userId))
       .run();
-  });
+    return retiredVault;
+  };
+  if (executor) {
+    return (await erase(executor)).blobIds;
+  }
+  const { blobIds } = await runSecretBlobTransaction(erase);
+  for (const id of blobIds) {
+    await deleteRetiredSecretBlob(id);
+  }
+  return blobIds;
 }
 
 export const getIdentityBundleByUserId = cache(
@@ -671,8 +682,11 @@ export async function updateIdentityVerificationJobStatus(args: {
     .run();
 }
 
-export async function clearIdentityBundleFheKey(userId: string): Promise<void> {
-  await db
+export async function clearVaultFheRegistration(
+  userId: string,
+  tx: Pick<typeof db, "delete" | "update">
+): Promise<void> {
+  await tx
     .update(identityBundles)
     .set({
       fheKeyId: null,
@@ -680,6 +694,15 @@ export async function clearIdentityBundleFheKey(userId: string): Promise<void> {
       fheError: null,
     })
     .where(eq(identityBundles.userId, userId))
+    .run();
+  await tx
+    .delete(encryptedAttributes)
+    .where(
+      and(
+        eq(encryptedAttributes.userId, userId),
+        eq(encryptedAttributes.source, "web2_tfhe")
+      )
+    )
     .run();
 }
 
@@ -722,21 +745,32 @@ export async function upsertIdentityBundle(
     .run();
 }
 
-export async function updateIdentityBundleFheStatus(args: {
-  userId: string;
-  fheStatus: FheStatus | null;
-  fheError?: string | null;
-  fheKeyId?: string | null;
-}): Promise<void> {
-  await db
+export async function updateIdentityBundleFheStatus(
+  args: {
+    userId: string;
+    fheStatus: FheStatus | null;
+    fheError?: string | null;
+    fheKeyId: string | null;
+  },
+  executor: DbExecutor = db
+): Promise<boolean> {
+  const updated = await executor
     .update(identityBundles)
     .set({
       fheStatus: args.fheStatus ?? null,
       fheError: args.fheError ?? null,
-      fheKeyId: args.fheKeyId,
     })
-    .where(eq(identityBundles.userId, args.userId))
-    .run();
+    .where(
+      and(
+        eq(identityBundles.userId, args.userId),
+        args.fheKeyId === null
+          ? isNull(identityBundles.fheKeyId)
+          : eq(identityBundles.fheKeyId, args.fheKeyId)
+      )
+    )
+    .returning({ userId: identityBundles.userId })
+    .get();
+  return Boolean(updated);
 }
 
 export async function updateIdentityBundleAttestationState(args: {

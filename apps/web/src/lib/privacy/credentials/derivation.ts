@@ -2,10 +2,9 @@
  * KEK Derivation Module
  *
  * Derives Key Encryption Keys (KEKs) from credential materials using HKDF.
- * Each credential type (passkey PRF, OPAQUE export key, wallet signature,
- * recovery key) and the vault key itself use domain-separated HKDF info
- * strings to prevent cross-protocol attacks. Every KEK is bound to the user
- * through the HKDF salt.
+ * Each credential type (passkey PRF, OPAQUE export key, recovery key) and the
+ * vault key itself use domain-separated HKDF info strings to prevent
+ * cross-protocol attacks. Each derivation checks its source material's length.
  */
 
 import { hkdfBits, toArrayBuffer } from "@/lib/privacy/primitives/symmetric";
@@ -13,7 +12,6 @@ import { hkdfBits, toArrayBuffer } from "@/lib/privacy/primitives/symmetric";
 const HKDF_INFO = {
   PASSKEY_KEK: "zentity:kek:passkey",
   OPAQUE_KEK: "zentity:kek:opaque",
-  WALLET_KEK: "zentity:kek:wallet",
   RECOVERY_KEY_KEK: "zentity:kek:recovery-key",
   RECOVERY_KEY_VERIFIER: "zentity:verifier:recovery-key",
   VAULT_KEK: "zentity:kek:vault",
@@ -69,7 +67,7 @@ async function deriveAesKek(params: {
 }
 
 /**
- * Derive a non-extractable AES-256-GCM key from PRF output.
+ * Derive a non-extractable AES-256-GCM key from the 32-byte PRF output.
  * The passkey's PRF salt is the HKDF salt when provided; the userId otherwise.
  */
 export function deriveKekFromPrf(
@@ -78,7 +76,13 @@ export function deriveKekFromPrf(
   info: string = HKDF_INFO.PASSKEY_KEK,
   hkdfSalt?: Uint8Array
 ): Promise<CryptoKey> {
-  return deriveAesKek({ ikm: prfOutput, userId, info, salt: hkdfSalt });
+  return deriveAesKek({
+    ikm: prfOutput,
+    userId,
+    info,
+    salt: hkdfSalt,
+    expected: { length: 32, label: "Passkey PRF output" },
+  });
 }
 
 /**
@@ -94,22 +98,6 @@ export function deriveKekFromOpaqueExport(
     userId,
     info,
     expected: { length: 64, label: "OPAQUE export key" },
-  });
-}
-
-/**
- * Derive a KEK from a deterministic 65-byte EIP-712 wallet signature.
- */
-export function deriveKekFromWalletSignature(
-  signatureBytes: Uint8Array,
-  userId: string,
-  info: string = HKDF_INFO.WALLET_KEK
-): Promise<CryptoKey> {
-  return deriveAesKek({
-    ikm: signatureBytes,
-    userId,
-    info,
-    expected: { length: 65, label: "Wallet signature" },
   });
 }
 

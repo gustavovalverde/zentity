@@ -34,13 +34,17 @@ Passkey PRF output anchors encryption/decryption of user secrets and aligns auth
 
 * Password-first auth with optional passkeys (weaker privacy guarantees).
 * Passkeys only without PRF custody (breaks secret unlocking model).
-* Wallet-only auth via EIP-712 signatures (now implemented as an alternative for Web3-native users—see ADR: OPAQUE and [Cryptographic Pillars](../../(concepts)/cryptographic-pillars.md)).
+* Wallet-only auth (now implemented for sign-in only, through Sign-In with Ethereum; see [Cryptographic Pillars](../../(concepts)/cryptographic-pillars.md)). A wallet signature never derives a key.
 
 ## Related Decisions
 
 * **[ADR-0010: OPAQUE password auth](0010-opaque-password-auth.md)** — password fallback for non-passkey users
-* **Wallet auth (EIP-712)** — Web3-native alternative using HKDF-derived KEK from wallet signatures
+* **Wallet sign-in (Sign-In with Ethereum)**: Web3-native sign-in. A wallet-only account opens the vault with a passkey or a recovery key, added at the verification preflight.
 
 ## More Information
 
 * Commit: `229a65b` (passkey-first auth + PRF custody)
+
+## Revision History
+
+* 2026-12-06: Wallets sign in only. The HKDF-derived KEK from wallet signatures is removed, and the recovery key is the vault credential for wallet-only users without a passkey.

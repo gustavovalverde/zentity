@@ -249,7 +249,7 @@ function buildEmptyModel(args: {
     proofs: [],
     bundle: buildBundle(args.bundle, args.verificationExpiresAt),
     fhe: {
-      complete: isFheComplete(args.fheTypes),
+      complete: isFheComplete(args.fheTypes, null),
       attributeTypes: args.fheTypes,
     },
     vault: { hasProfileSecret: args.profileExists },
@@ -287,10 +287,9 @@ export async function loadVerificationReadModel(
   activeHumanity = listActiveHumanityCredentials(userId, db)
 ): Promise<VerificationReadModel> {
   // Batch 1: independent queries
-  const [accountIdentity, fheTypes, profileExists, attestations, humanityRows] =
+  const [accountIdentity, profileExists, attestations, humanityRows] =
     await Promise.all([
       loadAccountIdentity(userId),
-      getEncryptedAttributeTypesByUserId(userId),
       hasProfileSecret(userId),
       getCurrentBlockchainAttestations(userId),
       activeHumanity,
@@ -298,6 +297,11 @@ export async function loadVerificationReadModel(
 
   const verification = accountIdentity.effectiveVerification;
   const bundle = accountIdentity.bundle;
+  const fheTypes = bundle?.fheKeyId
+    ? await getEncryptedAttributeTypesByUserId(userId, {
+        keyId: bundle.fheKeyId,
+      })
+    : [];
   const groupedIdentity = buildGroupedIdentity(accountIdentity);
   const humanityCredentials: HumanityCredentialSummary[] = humanityRows.map(
     (row) => ({
@@ -372,7 +376,10 @@ export async function loadVerificationReadModel(
     checks,
     proofs,
     bundle: currentBundle,
-    fhe: { complete: isFheComplete(fheTypes), attributeTypes: fheTypes },
+    fhe: {
+      complete: isFheComplete(fheTypes, method),
+      attributeTypes: fheTypes,
+    },
     vault: { hasProfileSecret: profileExists },
     onChainAttested:
       isCurrent &&

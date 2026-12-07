@@ -19,6 +19,7 @@ import { passkeys } from "@/lib/db/schema/auth";
 import { getVerificationReadModel } from "@/lib/identity/verification/read-model";
 
 import {
+  browserSessionProcedure,
   protectedProcedure,
   requireRecoveryFactorChange,
   router,
@@ -95,7 +96,7 @@ export const accountRouter = router({
    * - Age proofs (ZK proofs, FHE ciphertexts)
    * - User account (cascades to sessions, linked accounts)
    */
-  deleteAccount: protectedProcedure
+  deleteAccount: browserSessionProcedure
     .input(
       z.object({
         confirmEmail: z.email(),

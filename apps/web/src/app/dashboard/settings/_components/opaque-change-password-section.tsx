@@ -25,39 +25,10 @@ import {
 import { InputGroup, InputGroupInput } from "@/components/ui/input-group";
 import { Spinner } from "@/components/ui/spinner";
 import { reportRejection } from "@/lib/async-handler";
-import { authClient, useSession } from "@/lib/auth/auth-client";
+import { authClient } from "@/lib/auth/auth-client";
 import { withPasskeyConfirmation } from "@/lib/auth/passkey/client";
 import { getPasswordLengthError } from "@/lib/auth/password";
-import {
-  addVaultCredential,
-  unlockVaultKey,
-} from "@/lib/privacy/secrets/vault";
-import { registerCredentialBinding } from "@/lib/privacy/zk/binding-context";
-
-async function reconnectPassword(params: {
-  userId: string;
-  oldExportKey: Uint8Array;
-  exportKey: Uint8Array;
-}): Promise<void> {
-  const vaultKey = await unlockVaultKey(
-    { type: "opaque", exportKey: params.oldExportKey },
-    { userId: params.userId }
-  );
-  if (!vaultKey) {
-    return;
-  }
-  await addVaultCredential(vaultKey, {
-    type: "opaque",
-    exportKey: params.exportKey,
-  });
-  await registerCredentialBinding({
-    secretId: vaultKey.secretId,
-    credential: {
-      type: "opaque",
-      context: { userId: params.userId, exportKey: params.exportKey },
-    },
-  });
-}
+import { openVaultForPasswordChange } from "@/lib/privacy/secrets/vault";
 
 interface OpaqueChangePasswordSectionProps {
   onPasswordChanged?: () => void;
@@ -75,7 +46,6 @@ export function OpaqueChangePasswordSection({
   const [breachStatus, setBreachStatus] = useState<
     "idle" | "checking" | "safe" | "compromised" | "error"
   >("idle");
-  const { data: sessionData } = useSession();
   const router = useRouter();
 
   const form = useForm({
@@ -98,6 +68,7 @@ export function OpaqueChangePasswordSection({
           authClient.opaque.changePassword({
             currentPassword: value.currentPassword,
             newPassword: value.newPassword,
+            openVault: openVaultForPasswordChange,
           })
         );
 
@@ -108,22 +79,6 @@ export function OpaqueChangePasswordSection({
           setError(message);
           toast.error("Password update failed", { description: message });
           return;
-        }
-
-        const userId = sessionData?.user?.id;
-        if (userId) {
-          try {
-            await reconnectPassword({
-              userId,
-              oldExportKey: result.data.oldExportKey,
-              exportKey: result.data.exportKey,
-            });
-          } catch {
-            toast.message("Password changed", {
-              description:
-                "Your new password can't open your encrypted data yet. Connect it from your dashboard.",
-            });
-          }
         }
 
         toast.success("Password updated", {

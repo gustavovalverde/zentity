@@ -596,7 +596,7 @@ Consent page:
 
 ### Identity PII delivery pipeline
 
-Identity scopes require a special pipeline because the server stores no plaintext PII. During verification, the user's PII is encrypted with their credential (passkey PRF, OPAQUE export key, or wallet signature) and stored as a profile secret, an opaque blob the server cannot decrypt.
+Identity scopes require a special pipeline because the server stores no plaintext PII. During verification, the user's PII is encrypted under their vault key, which a passkey PRF, OPAQUE export key, or recovery key unlocks, and stored as a profile secret, an opaque blob the server cannot decrypt.
 
 ```mermaid
 sequenceDiagram
@@ -607,8 +607,8 @@ sequenceDiagram
   participant RP as Relying Party
 
   User->>Consent: Approve identity.* scopes
-  Consent->>User: Credential prompt (passkey / password / wallet)
-  User->>Consent: Authenticate
+  Consent->>User: Vault unlock prompt (passkey / password / recovery key)
+  User->>Consent: Confirm vault credential
   Consent->>Secret: Decrypt with credential material
   Secret-->>Consent: Plaintext PII
   Consent->>AS: Stage claims (ephemeral, 5min TTL)

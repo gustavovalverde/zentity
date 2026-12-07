@@ -2,12 +2,18 @@ import type { CibaNotification } from "@better-auth/ciba";
 import type { AuthContext, GenericEndpointContext } from "@better-auth/core";
 import type { Oidc4vciOptions } from "@better-auth/oidc4vci";
 import type { LoginMethod } from "@zentity/sdk/protocol";
+import type { AuthWriteOperation } from "@/lib/db/queries/auth";
 
 import { CIBA_GRANT_TYPE, ciba } from "@better-auth/ciba";
 import { cimd } from "@better-auth/cimd";
 import { fetchClientMetadataResource } from "@better-auth/cimd/node";
 import {
   defineRequestState,
+  getCurrentAdapter,
+  queueAfterTransactionHook,
+  runWithEndpointContext,
+  runWithRequestState,
+  runWithTransaction,
   tryGetCurrentAuthEndpointContext,
 } from "@better-auth/core/context";
 import { drizzleAdapter } from "@better-auth/drizzle-adapter";
@@ -44,7 +50,12 @@ import {
   PAYMENT_AUTHORIZATION_TYPE,
   X402_PURCHASE_TYPE,
 } from "@zentity/sdk/protocol";
-import { APIError, type BetterAuthPlugin, betterAuth } from "better-auth";
+import {
+  APIError,
+  type BetterAuthOptions,
+  type BetterAuthPlugin,
+  betterAuth,
+} from "better-auth";
 import {
   createAuthMiddleware,
   getSessionFromCtx,
@@ -201,12 +212,15 @@ import {
   getAuthIssuer,
   joinAuthIssuerPath,
 } from "@/lib/auth/oidc/well-known";
+import { persistOpaqueLoginSession } from "@/lib/auth/opaque/login";
 import { opaque } from "@/lib/auth/opaque/server";
 import { getTrustedOrigins, PASSKEY_RP_ID } from "@/lib/auth/origin";
 import {
   authorizePasskeyEnrollment,
   authorizePasswordChange,
   notifyRecoveryFactorChange,
+  persistPasskeyRegistration,
+  persistPasskeyRemoval,
   readMagicLinkEmail,
   recoveryFactorsPlugin,
 } from "@/lib/auth/recovery-factors";
@@ -223,7 +237,6 @@ import {
   findCibaApproval,
 } from "@/lib/db/queries/ciba";
 import { getActiveHumanityCredentials } from "@/lib/db/queries/humanity";
-import { detachVaultCredential } from "@/lib/db/queries/privacy";
 import {
   accounts,
   passkeys,
@@ -269,7 +282,7 @@ import {
   getConsentHmacKey,
   getConsentReferenceKey,
 } from "@/lib/privacy/primitives/derived-keys";
-import { OPAQUE_CREDENTIAL_ID } from "@/lib/privacy/secrets/catalog";
+import { runSecretBlobTransaction } from "@/lib/privacy/secrets/uploads.server";
 
 const betterAuthSchema = {
   user: users,
@@ -350,7 +363,8 @@ const resolveLastLoginMethod = (ctx: { path?: string }): LoginMethod | null => {
   }
   if (
     path.startsWith("/sign-in/magic-link") ||
-    path.startsWith("/magic-link/verify")
+    path.startsWith("/magic-link/verify") ||
+    path.startsWith("/verify-email")
   ) {
     return "magic-link";
   }
@@ -2079,12 +2093,77 @@ const cibaAuthorizationDetailsTypes = Object.fromEntries(
   ])
 );
 
+const authDatabaseOptions = {
+  provider: "sqlite",
+  schema: betterAuthSchema,
+} as const;
+
+type AuthWriteTransaction = Parameters<
+  Parameters<typeof runSecretBlobTransaction>[0]
+>[0];
+
+const authWriteExecutors = new WeakMap<
+  Awaited<ReturnType<typeof getCurrentAdapter>>,
+  AuthWriteTransaction
+>();
+
+function createAuthAdapter(
+  options: BetterAuthOptions,
+  tx?: AuthWriteTransaction
+) {
+  const adapter = drizzleAdapter(tx ?? db, {
+    ...authDatabaseOptions,
+    transaction: !tx,
+  })(options);
+
+  if (tx) {
+    authWriteExecutors.set(adapter, tx);
+  } else {
+    adapter.transaction = (callback) =>
+      runSecretBlobTransaction((executor) =>
+        callback(createAuthAdapter(options, executor))
+      );
+  }
+
+  const create = adapter.create;
+  adapter.create = <T extends Record<string, unknown>, R = T>(
+    input: Parameters<typeof create<T, R>>[0]
+  ): Promise<R> => {
+    const data = input.data as { credentialID?: unknown; userId?: unknown };
+    if (input.model === "passkey" || input.model === "session") {
+      const save = (executor?: AuthWriteTransaction) =>
+        executor && executor !== tx
+          ? drizzleAdapter(
+              executor,
+              authDatabaseOptions
+            )(options).create<T, R>(input)
+          : create<T, R>(input);
+      return input.model === "passkey"
+        ? persistPasskeyRegistration(data, save, tx)
+        : persistOpaqueLoginSession(data.userId, save, tx);
+    }
+    return create<T, R>(input);
+  };
+
+  const remove = adapter.delete;
+  adapter.delete = (input) => {
+    const [id] = input.where;
+    if (
+      input.model === "passkey" &&
+      input.where.length === 1 &&
+      id?.field === "id" &&
+      typeof id.value === "string" &&
+      (id.operator === undefined || id.operator === "eq")
+    ) {
+      return persistPasskeyRemoval(id.value, tx);
+    }
+    return remove(input);
+  };
+  return adapter;
+}
+
 export const auth = betterAuth({
-  database: drizzleAdapter(db, {
-    provider: "sqlite",
-    schema: betterAuthSchema,
-    transaction: true,
-  }),
+  database: createAuthAdapter,
   secret: env.BETTER_AUTH_SECRET,
   baseURL: authIssuer,
   trustedOrigins: getTrustedOrigins(),
@@ -2194,14 +2273,6 @@ export const auth = betterAuth({
   user: {
     deleteUser: {
       enabled: true,
-      // Runs only once the endpoint's checks pass, so a refused deletion
-      // leaves the vault and identity data in place.
-      beforeDelete: async (user) => {
-        const { deleteIdentityData } = await import(
-          "@/lib/db/queries/identity"
-        );
-        await deleteIdentityData(user.id);
-      },
     },
     changeEmail: {
       enabled: true,
@@ -2218,6 +2289,14 @@ export const auth = betterAuth({
     encryptOAuthTokens: true,
   },
   databaseHooks: {
+    user: {
+      delete: {
+        before: async (user) => {
+          const { eraseUser } = await import("@/lib/db/queries/auth");
+          await eraseUser(user.id, runAuthWriteTransaction);
+        },
+      },
+    },
     session: {
       create: {
         before: async (session) => ({
@@ -2271,17 +2350,39 @@ export const auth = betterAuth({
         fieldName: "authContextId",
       },
     },
-    // Cookie caching with JWE encryption for better performance.
-    // Reduces database queries by caching session in encrypted cookies.
-    // NOTE: Our passkey session creation now signs cookies correctly (HMAC-SHA256),
-    // so this cache works properly with manually created sessions.
-    cookieCache: {
-      enabled: true,
-      maxAge: 5 * 60, // 5 minute cache
-    },
   },
   hooks: {
     before: createAuthMiddleware(async (ctx) => {
+      if (
+        ctx.path === "/admin/update-user" &&
+        ctx.body?.data &&
+        (Object.hasOwn(ctx.body.data, "email") ||
+          Object.hasOwn(ctx.body.data, "emailVerified"))
+      ) {
+        throw new APIError("FORBIDDEN", {
+          message:
+            "Only the account owner can change or verify the email address.",
+        });
+      }
+
+      if (ctx.path === "/admin/remove-user") {
+        const { eraseUser } = await import("@/lib/db/queries/auth");
+        // The plugin validates the caller before invoking these adapter methods.
+        // Leave session deletion to the same transaction as the user erase.
+        return {
+          context: {
+            context: {
+              internalAdapter: {
+                ...ctx.context.internalAdapter,
+                deleteUserSessions: () => Promise.resolve(),
+                deleteUser: (userId: string) =>
+                  eraseUser(userId, runAuthWriteTransaction),
+              },
+            },
+          },
+        };
+      }
+
       if (ctx.path === "/oauth2/register") {
         return beforeDcrRegister(ctx);
       }
@@ -2419,6 +2520,7 @@ export const auth = betterAuth({
       adminRoles: ["admin"],
     }),
     opaque({
+      write: runAuthWriteTransaction,
       serverSetup: () => env.OPAQUE_SERVER_SETUP,
       // Records how each password was set, and keeps a reset by email from
       // adding a password to a passkey account (`recovery-factors.ts`).
@@ -2428,16 +2530,37 @@ export const auth = betterAuth({
         await sendResetPasswordEmail({ user, url });
       },
       onPasswordReset: async ({ user }) => {
-        await detachVaultCredential(user.id, OPAQUE_CREDENTIAL_ID);
         await notifyRecoveryFactorChange({
           notice: "password_reset",
           userId: user.id,
         });
       },
-      revokeSessionsOnPasswordReset: true,
     }),
     anonymous({
       emailDomainName: ANONYMOUS_EMAIL_DOMAIN,
+      disableDeleteAnonymousUser: true,
+      onLinkAccount: async ({ anonymousUser, newUser }) => {
+        if (
+          anonymousUser.user.id === newUser.user.id ||
+          newUser.user.isAnonymous
+        ) {
+          return;
+        }
+        await queueAfterTransactionHook(
+          async () => {
+            const { eraseUser } = await import("@/lib/db/queries/auth");
+            await eraseUser(anonymousUser.user.id, runAuthWriteTransaction);
+          },
+          {
+            onError: (error) => {
+              logError(error, {
+                userId: anonymousUser.user.id,
+                operation: "anonymous-post-link-erasure",
+              });
+            },
+          }
+        );
+      },
     }),
     magicLink({
       sendMagicLink: async ({ email, url }) => {
@@ -2458,10 +2581,14 @@ export const auth = betterAuth({
       // A passkey on an account that holds one needs a recent user-verified
       // passkey sign-in or an account recovery (`recovery-factors.ts`).
       registration: {
-        afterVerification: async ({ ctx, verification }) => {
+        afterVerification: async ({ ctx, verification, clientData }) => {
           const credentialId = verification.registrationInfo?.credential.id;
           if (credentialId) {
-            await authorizePasskeyEnrollment(ctx, credentialId);
+            await authorizePasskeyEnrollment(
+              ctx,
+              credentialId,
+              clientData as { vaultWrapper?: unknown }
+            );
           }
         },
       },
@@ -2853,3 +2980,34 @@ export const auth = betterAuth({
 });
 
 export type Session = typeof auth.$Infer.Session;
+
+export async function runAuthWriteTransaction<T>(
+  operation: AuthWriteOperation<T>
+): Promise<T> {
+  const request = tryGetCurrentAuthEndpointContext();
+  const baseContext = (await auth.$context) as unknown as AuthContext;
+  const context = request?.context ?? baseContext;
+  const write = () =>
+    runWithTransaction(
+      context.adapter,
+      async () => {
+        const adapter = await getCurrentAdapter(context.adapter);
+        const executor = authWriteExecutors.get(adapter);
+        if (!executor) {
+          throw new Error("An auth write requires a transaction executor.");
+        }
+        return operation(executor, baseContext.internalAdapter);
+      },
+      {
+        onAfterCommitHookError: (error) => {
+          logError(error, { operation: "auth-write-after-commit" });
+        },
+      }
+    );
+
+  return request
+    ? write()
+    : runWithRequestState(new WeakMap(), () =>
+        runWithEndpointContext({ context }, write)
+      );
+}

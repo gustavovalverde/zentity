@@ -30,9 +30,9 @@ import {
 } from "@/lib/db/queries/identity";
 import {
   createProofSession,
-  insertEncryptedAttribute,
   insertProofArtifact,
   insertSignedClaim,
+  upsertEncryptedAttribute,
 } from "@/lib/db/queries/privacy";
 import { oauthClients } from "@/lib/db/schema/oauth-provider";
 import { verificationChecks } from "@/lib/db/schema/privacy";
@@ -428,10 +428,11 @@ describe("verification read model", () => {
     });
     await upsertIdentityBundle({ userId, fheKeyId: "test-key" });
     for (const attributeType of ["dob_days", "liveness_score"]) {
-      await insertEncryptedAttribute({
+      await upsertEncryptedAttribute({
         userId,
         attributeType,
         source: "web2_tfhe",
+        keyId: "test-key",
         ciphertext: Buffer.from("test-ciphertext"),
       });
     }

@@ -3,7 +3,7 @@ import "server-only";
 import { queueAfterTransactionHook } from "@better-auth/core/context";
 import { and, eq } from "drizzle-orm";
 
-import { db } from "@/lib/db/connection";
+import { type DbExecutor, db } from "@/lib/db/connection";
 import { pairwiseSubjects } from "@/lib/db/schema/oauth-provider";
 
 type PairwiseSubjectType = "user";
@@ -46,4 +46,20 @@ export async function resolvePairwiseSubjectId(
     .get();
 
   return indexed?.subjectId ?? null;
+}
+
+/** Removes the user's pairwise rows. */
+export async function deletePairwiseSubjectsForUser(
+  userId: string,
+  executor: DbExecutor = db
+): Promise<void> {
+  await executor
+    .delete(pairwiseSubjects)
+    .where(
+      and(
+        eq(pairwiseSubjects.subjectType, "user"),
+        eq(pairwiseSubjects.subjectId, userId)
+      )
+    )
+    .run();
 }

@@ -47,6 +47,7 @@ async function main(): Promise<void> {
 
   const betterAuthSecret = randomBase64(32);
   const internalServiceToken = randomBase64(32);
+  const fheReservationSecret = randomBase64(32);
   const cronSecret = randomBase64(32);
   const bbsIssuerSecret = randomHex(32);
   const pairwiseSecret = randomHex(32);
@@ -85,6 +86,7 @@ async function main(): Promise<void> {
     OPAQUE_SERVER_SETUP: serverSetup,
     NEXT_PUBLIC_OPAQUE_SERVER_PUBLIC_KEY: publicKey,
     INTERNAL_SERVICE_TOKEN: internalServiceToken,
+    FHE_RESERVATION_SECRET: fheReservationSecret,
     CRON_SECRET: cronSecret,
     BBS_ISSUER_SECRET: bbsIssuerSecret,
     DEDUP_HMAC_SECRET: dedupHmacSecret,

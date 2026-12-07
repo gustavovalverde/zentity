@@ -14,7 +14,7 @@ import { and, desc, eq, notExists } from "drizzle-orm";
 
 import { loginMethodToAmr } from "@/lib/assurance/oidc-claims";
 import { deriveAuthStrength, isValidLoginMethod } from "@/lib/assurance/tier";
-import { db } from "@/lib/db/connection";
+import { type DbExecutor, db } from "@/lib/db/connection";
 import { agentSessions } from "@/lib/db/schema/agent";
 import { authenticationContexts, sessions } from "@/lib/db/schema/auth";
 import { cibaApprovals, cibaRequests } from "@/lib/db/schema/ciba";
@@ -22,7 +22,6 @@ import {
   oauthAccessTokens,
   oauthRefreshTokens,
 } from "@/lib/db/schema/oauth-provider";
-import { credentialBindingCommitments } from "@/lib/db/schema/privacy";
 
 type AuthenticationReferenceType =
   | "session"
@@ -202,10 +201,11 @@ export function createSessionAuthenticationContext(
 }
 
 export function replaceSessionAuthenticationContext(
-  input: CreateSessionAuthenticationContextInput
+  input: CreateSessionAuthenticationContextInput,
+  executor?: DbExecutor
 ): Promise<AuthenticationState> {
   const loginMethod = assertSessionLoginMethod(input.loginMethod);
-  return db.transaction(async (tx) => {
+  const replace = async (tx: DbExecutor) => {
     const session = await tx
       .select({
         id: sessions.id,
@@ -257,17 +257,19 @@ export function replaceSessionAuthenticationContext(
       .run();
 
     return toAuthenticationState(row);
-  });
+  };
+  return executor ? replace(executor) : db.transaction(replace);
 }
 
 async function getAuthenticationStateById(
-  authContextId: string | null | undefined
+  authContextId: string | null | undefined,
+  executor: DbExecutor = db
 ): Promise<AuthenticationState | null> {
   if (!authContextId) {
     return null;
   }
 
-  const row = await db
+  const row = await executor
     .select()
     .from(authenticationContexts)
     .where(eq(authenticationContexts.id, authContextId))
@@ -305,20 +307,21 @@ export async function getSessionWalletAddress(
 }
 
 export async function getAuthenticationStateBySessionId(
-  sessionId: string | null | undefined
+  sessionId: string | null | undefined,
+  executor: DbExecutor = db
 ): Promise<AuthenticationState | null> {
   if (!sessionId) {
     return null;
   }
 
-  const session = await db
+  const session = await executor
     .select({ authContextId: sessions.authContextId })
     .from(sessions)
     .where(eq(sessions.id, sessionId))
     .limit(1)
     .get();
 
-  return getAuthenticationStateById(session?.authContextId ?? null);
+  return getAuthenticationStateById(session?.authContextId ?? null, executor);
 }
 
 async function getAuthenticationStateByCibaAuthReqId(
@@ -384,7 +387,7 @@ export function resolveAuthenticationContext(input: {
 
 /**
  * Deletes an authentication context that no session, token, agent session,
- * CIBA request or approval record, or credential binding refers to. A context that something
+ * CIBA request or approval record refers to. A context that something
  * still refers to stays, since those references outlive the session that
  * created it.
  */
@@ -399,7 +402,6 @@ export async function deleteUnreferencedAuthenticationContext(
       | typeof agentSessions
       | typeof cibaRequests
       | typeof cibaApprovals
-      | typeof credentialBindingCommitments
   ) =>
     notExists(
       db
@@ -417,8 +419,7 @@ export async function deleteUnreferencedAuthenticationContext(
         unreferenced(oauthRefreshTokens),
         unreferenced(agentSessions),
         unreferenced(cibaRequests),
-        unreferenced(cibaApprovals),
-        unreferenced(credentialBindingCommitments)
+        unreferenced(cibaApprovals)
       )
     )
     .run();

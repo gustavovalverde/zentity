@@ -1,4 +1,6 @@
 import type { User as BetterAuthUser } from "better-auth";
+import type { DbExecutor } from "@/lib/db/connection";
+import type { AuthWrite } from "@/lib/db/queries/auth";
 
 interface OpaquePasswordResetOptions {
   /**
@@ -17,7 +19,6 @@ interface OpaquePasswordResetOptions {
    * Revoke all sessions after a password reset.
    * @default false
    */
-  revokeSessionsOnPasswordReset?: boolean;
   /**
    * Send password reset instructions to the user.
    */
@@ -37,12 +38,16 @@ export interface OpaquePluginOptions
    * and returns how the password was set, which the account stores as
    * `passwordSetMethod`.
    */
-  authorizePasswordChange?: (change: {
-    hasPassword: boolean;
-    sessionId: string | null;
-    userId: string;
-    via: PasswordChangeVia;
-  }) => Promise<string>;
+  authorizePasswordChange?: (
+    change: {
+      hasPassword: boolean;
+      previousMethod?: string | null | undefined;
+      sessionId: string | null;
+      userId: string;
+      via: PasswordChangeVia;
+    },
+    executor?: DbExecutor
+  ) => Promise<string>;
   /**
    * OPAQUE server setup string or a getter function that returns it.
    * Using a getter function allows lazy evaluation (deferred until runtime),
@@ -50,6 +55,7 @@ export interface OpaquePluginOptions
    * Generate with: npx @serenity-kit/opaque@latest create-server-setup
    */
   serverSetup: string | (() => string);
+  write: AuthWrite;
 }
 
 export interface OpaqueClientOptions {

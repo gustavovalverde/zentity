@@ -10,38 +10,32 @@ import type { CachedBindingMaterial } from "./cache";
  */
 export function buildEnrollmentCredential(
   cached: CachedBindingMaterial,
-  userId: string,
-  wallet: { address: string; chainId: number } | null
-): EnrollmentCredential | null {
-  if (cached.mode === "passkey") {
-    return {
-      type: "passkey",
-      context: {
-        credentialId: cached.credentialId,
-        userId,
-        prfOutput: cached.prfOutput,
-        prfSalt: cached.prfSalt,
-      },
-    };
+  userId: string
+): EnrollmentCredential {
+  switch (cached.mode) {
+    case "passkey":
+      return {
+        type: "passkey",
+        context: {
+          credentialId: cached.credentialId,
+          userId,
+          prfOutput: cached.prfOutput,
+          prfSalt: cached.prfSalt,
+        },
+      };
+    case "opaque":
+      return {
+        type: "opaque",
+        context: { userId, exportKey: cached.exportKey },
+      };
+    case "recovery_key":
+      return {
+        type: "recovery_key",
+        context: { userId, recoveryKey: cached.recoveryKey },
+      };
+    default: {
+      const _exhaustive: never = cached;
+      throw new Error("Unknown credential type");
+    }
   }
-  if (cached.mode === "opaque") {
-    return {
-      type: "opaque",
-      context: { userId, exportKey: cached.exportKey },
-    };
-  }
-  if (cached.mode === "wallet" && wallet) {
-    return {
-      type: "wallet",
-      context: {
-        userId,
-        address: wallet.address,
-        chainId: wallet.chainId,
-        signatureBytes: cached.signatureBytes,
-        signedAt: Math.floor(Date.now() / 1000),
-        expiresAt: Math.floor(Date.now() / 1000) + 365 * 24 * 60 * 60,
-      },
-    };
-  }
-  return null;
 }

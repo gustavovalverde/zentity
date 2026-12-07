@@ -37,6 +37,7 @@ async function caller(userId: string) {
   const { sessionId } = await createTestSession(userId, passwordSignIn.id);
   return signUpRouter.createCaller({
     authContext: null,
+    authenticatedWith: "session_cookie",
     flowId: null,
     flowIdSource: "none",
     req: new Request("http://localhost/api/trpc"),

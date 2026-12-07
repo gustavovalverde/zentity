@@ -16,8 +16,8 @@ import {
   upsertIdentityBundle,
 } from "@/lib/db/queries/identity";
 import {
-  insertEncryptedAttribute,
   insertSignedClaim,
+  upsertEncryptedAttribute,
 } from "@/lib/db/queries/privacy";
 import { sessions } from "@/lib/db/schema/auth";
 import { cibaRequests } from "@/lib/db/schema/ciba";
@@ -223,11 +223,16 @@ async function seedChipAssurance(
     fheKeyId: "test-key",
     fheStatus: "complete",
   });
-  for (const attributeType of ["dob_days", "liveness_score"]) {
-    await insertEncryptedAttribute({
+  for (const attributeType of [
+    "dob_days",
+    "liveness_score",
+    "compliance_level",
+  ]) {
+    await upsertEncryptedAttribute({
       userId,
       attributeType,
       source: "web2_tfhe",
+      keyId: "test-key",
       ciphertext: Buffer.from("test"),
     });
   }

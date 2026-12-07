@@ -454,6 +454,7 @@ async function benchmarkFhe(runs: number): Promise<FheBenchmarkRow[]> {
   for (let i = 0; i < runs; i++) {
     const start = performance.now();
     const result = await fetchFhe<FheRegisterKeyResponse>("/keys/register", {
+      keyId: crypto.randomUUID(),
       publicKey: publicKeyBytes,
       serverKey: serverKeyBytes,
     });

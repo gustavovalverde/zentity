@@ -87,10 +87,12 @@ export function SetPasswordSection({
         }
 
         if (request.status === "unlocked") {
-          await addVaultCredential(request.vaultKey, {
+          const material = {
             type: "opaque",
             exportKey: result.data.exportKey,
-          });
+            credentialVersion: result.data.credentialVersion,
+          } as const;
+          await addVaultCredential(request.vaultKey, material);
         }
 
         toast.success("Password set successfully", {

@@ -37,11 +37,11 @@ import {
 import {
   closeProofSession,
   createProofSession,
-  getActiveCredentialBindingCommitments,
   getLatestSignedClaimByUserTypeAndVerification,
   getProofHashesByUserVerificationAndSession,
   getProofSessionById,
   getProofTypesByUserVerificationAndSession,
+  getVaultBindingCommitment,
   insertProofArtifact,
 } from "@/lib/db/queries/privacy";
 import { resolveAudience } from "@/lib/http/url-safety";
@@ -582,14 +582,14 @@ async function verifyProofInternal(args: {
       args.publicInputs[audienceIndex]
     );
 
-    const [expectedMsgSenderHash, expectedAudienceHash, storedCommitmentHexes] =
+    const [expectedMsgSenderHash, expectedAudienceHash, storedCommitment] =
       await Promise.all([
         hashContextToField(
           args.msgSender,
           HASH_TO_FIELD_INFO.IDENTITY_MSG_SENDER
         ),
         hashContextToField(args.audience, HASH_TO_FIELD_INFO.IDENTITY_AUDIENCE),
-        getActiveCredentialBindingCommitments(args.userId),
+        getVaultBindingCommitment(args.userId),
       ]);
 
     if (providedMsgSenderHash !== expectedMsgSenderHash) {
@@ -605,20 +605,18 @@ async function verifyProofInternal(args: {
       });
     }
 
-    const storedCommitments = storedCommitmentHexes.map((hex) => BigInt(hex));
-
-    if (storedCommitments.length === 0) {
+    if (!storedCommitment) {
       throw new TRPCError({
         code: "BAD_REQUEST",
-        message: "No registered credentials found for identity binding",
+        message: "No vault binding found",
       });
     }
 
-    if (!storedCommitments.includes(providedBaseCommitment)) {
+    if (BigInt(storedCommitment) !== providedBaseCommitment) {
       throw new TRPCError({
         code: "BAD_REQUEST",
         message:
-          "Identity binding failed: Base commitment does not match any registered credential.",
+          "Identity binding failed: Base commitment does not match the saved vault.",
       });
     }
   }

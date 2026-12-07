@@ -3,7 +3,7 @@ title: Password Security
 description: OPAQUE protocol implementation and server-side password handling
 ---
 
-Password authentication in Zentity uses OPAQUE, an augmented PAKE protocol that ensures the server never receives or stores the plaintext password. This document explains the protocol's security properties, the breach impact model, and the layered password policy. The axis of variation is where each defense operates: the protocol layer (OPAQUE), the policy layer (HIBP blocking), or the UX layer (client-side pre-checks). For users without passkey support, OPAQUE provides password-based authentication. For Web3-native users, wallet-based authentication (Sign-In with Ethereum) is available as an alternative that requires no password at all; see [Cryptographic Pillars](<../(concepts)/cryptographic-pillars.md>) for the wallet KEK derivation model.
+Password authentication in Zentity uses OPAQUE, an augmented PAKE protocol that ensures the server never receives or stores the plaintext password. This document explains the protocol's security properties, the breach impact model, and the layered password policy. The axis of variation is where each defense operates: the protocol layer (OPAQUE), the policy layer (HIBP blocking), or the UX layer (client-side pre-checks). For users without passkey support, OPAQUE provides password-based authentication. For Web3-native users, wallet-based authentication (Sign-In with Ethereum) is available as an alternative that requires no password at all; see [Cryptographic Pillars](<../(concepts)/cryptographic-pillars.md>) for the vault credentials available after wallet sign-in.
 
 ## OPAQUE Protocol
 
@@ -48,7 +48,7 @@ The security value of OPAQUE is most visible under breach scenarios. The three l
 - **DB + server setup compromise**: Attackers can attempt offline guesses; Argon2 key stretching increases the cost of each guess.
 - **Server logs**: Never contain plaintext passwords, because the server never receives them.
 
-All three auth methods (passkey, OPAQUE, wallet) provide equivalent key custody guarantees. Current OPAQUE ciphersuites are not post-quantum; if PQ requirements arise, alternative PAKEs or future OPAQUE suites will be evaluated.
+All three vault credentials (passkey, OPAQUE password, and recovery key) provide equivalent key custody guarantees. A wallet signs in but holds no keys. Current OPAQUE ciphersuites are not post-quantum; if PQ requirements arise, alternative PAKEs or future OPAQUE suites will be evaluated.
 
 ---
 

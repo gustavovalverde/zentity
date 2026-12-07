@@ -598,6 +598,7 @@ function openE2eDatabase() {
 
   return createClient({
     url,
+    timeout: 5000,
     ...(process.env.TURSO_AUTH_TOKEN === undefined
       ? {}
       : { authToken: process.env.TURSO_AUTH_TOKEN }),

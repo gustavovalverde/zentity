@@ -84,6 +84,8 @@ vi.mock("sonner", () => ({
   },
 }));
 
+import { checkPrfSupport } from "@/lib/auth/passkey/prf";
+
 import { PasskeyManagementSection } from "../passkey-management-section";
 
 const vaultKey = {
@@ -106,6 +108,45 @@ describe("PasskeyManagementSection integration", () => {
       credentialId: "cred-1",
       prfOutput: new Uint8Array(32).fill(1),
     });
+  });
+
+  it("waits for the authenticator support check before enabling Add Passkey", async () => {
+    const ready = Promise.withResolvers<void>();
+    const supportCheck = checkPrfSupport();
+    vi.mocked(checkPrfSupport).mockImplementationOnce(async () => {
+      await ready.promise;
+      return supportCheck;
+    });
+
+    render(<PasskeyManagementSection access={null} />);
+    const addPasskey = screen.getByRole<HTMLButtonElement>("button", {
+      name: ADD_PASSKEY_LABEL,
+    });
+    try {
+      expect(addPasskey.disabled).toBe(true);
+    } finally {
+      ready.resolve();
+    }
+    await waitFor(() => expect(addPasskey.disabled).toBe(false));
+  });
+
+  it("waits for the passkey list before enabling Add Passkey", async () => {
+    const list = Promise.withResolvers<{ data: [] }>();
+    passkeyMocks.listUserPasskeys.mockReturnValueOnce(list.promise);
+
+    render(<PasskeyManagementSection access={null} />);
+    const addPasskey = screen.getByRole<HTMLButtonElement>("button", {
+      name: ADD_PASSKEY_LABEL,
+    });
+    try {
+      await waitFor(() => expect(checkPrfSupport).toHaveBeenCalled());
+      const confirmation = vi.mocked(checkPrfSupport).mock.results[0]?.value;
+      await confirmation;
+      expect(addPasskey.disabled).toBe(true);
+    } finally {
+      list.resolve({ data: [] });
+    }
+    await waitFor(() => expect(addPasskey.disabled).toBe(false));
   });
 
   it("connects a new passkey to an unlocked vault", async () => {

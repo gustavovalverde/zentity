@@ -133,7 +133,6 @@ function renderView({
         }}
         requestId="req-1"
         {...(userTier === undefined ? {} : { userTier })}
-        wallet={null}
       />
     </TrpcProvider>
   );

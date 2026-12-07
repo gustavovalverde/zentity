@@ -26,7 +26,8 @@ All POST endpoints accept **MessagePack** payloads (`application/msgpack`), opti
 
 - `GET /health` - service health
 - `GET /build-info` - build metadata
-- `POST /keys/register` - register public + server keys
+- `POST /keys/register` registers public and server keys under the supplied UUID `keyId`. The reservation authenticates the ID, bundle fingerprint, and expiration. Valid retries with that ID return the first registration.
+- `POST /keys/retire` removes both keys for a `keyId` and blocks delayed registration under that ID for 24 hours. Key writes prune expired retirement records.
 - `POST /encrypt-batch` - encrypt any non-empty subset of `dobDays`, `countryCode`, `complianceLevel`, and `livenessScore`
 - `POST /verify-age-from-dob` - check an encrypted `dobDays` against a minimum age
 - `POST /verify-liveness-threshold` - check an encrypted liveness score against a threshold
@@ -41,16 +42,12 @@ Keys and ciphertexts cross the wire in tfhe's versioned `safe_serialization` for
 
 ## Run locally
 
-```bash
-cargo run
-```
-
-The service listens on `http://localhost:5001` by default.
+Use the `INTERNAL_SERVICE_TOKEN` and `FHE_RESERVATION_SECRET` that `pnpm setup` writes to `apps/web/.env` when starting the service with `cargo run`. The default port is 5001.
 
 ## Configuration
 
 - `PORT` - service port (default: `5001`)
 - `FHE_KEYS_DIR` - ReDB directory for persisted keys
 - `FHE_BODY_LIMIT_MB` - max request body size after decompression (default: `96`; must exceed the largest registered server key, about 60 MB with tfhe 1.8)
-- `INTERNAL_SERVICE_TOKEN` - enable internal auth for non-public routes
-- `INTERNAL_SERVICE_TOKEN_REQUIRED` - force auth even outside production
+- `INTERNAL_SERVICE_TOKEN` - shared token required for protected routes
+- `FHE_RESERVATION_SECRET` - key reservation signing secret shared only with the web service. Use at least 32 characters and a different value from the transport token.

@@ -35,6 +35,7 @@ import {
   upsertIdentityBundle,
   upsertIdentityDraft,
 } from "@/lib/db/queries/identity";
+import { getVaultEnrollment } from "@/lib/db/queries/privacy";
 import { oidc4vciIssuedCredentials } from "@/lib/db/schema/oidc-credentials";
 import { fheLimiter } from "@/lib/http/rate-limit";
 import { OcrServiceUnavailableError } from "@/lib/identity/document/ocr-client";
@@ -302,7 +303,9 @@ const livenessStatusProcedure = protectedProcedure
     };
   });
 
-const fheStatusProcedure = rateLimitedProcedure(fheLimiter);
+const fheStatusProcedure = rateLimitedProcedure(fheLimiter, {
+  browserSession: true,
+});
 
 /**
  * Dashboard identity finalization procedure.
@@ -386,17 +389,36 @@ const finalizeProcedure = protectedProcedure
 const setFheStatusProcedure = fheStatusProcedure
   .input(
     z.object({
+      secretId: z.string().min(1),
       fheKeyId: z.string().min(1),
       fheStatus: z.enum(["pending", "complete", "error"]),
       fheError: z.string().nullable().optional(),
     })
   )
   .mutation(async ({ ctx, input }) => {
-    await upsertIdentityBundle({
-      userId: ctx.userId,
-      fheKeyId: input.fheKeyId,
-      fheStatus: input.fheStatus,
-      fheError: input.fheError ?? null,
+    await db.transaction(async (tx) => {
+      const enrollment = await getVaultEnrollment(ctx.userId, tx);
+      if (
+        !enrollment?.hasUnlockingWrapper ||
+        enrollment.secretId !== input.secretId ||
+        enrollment.keyId !== input.fheKeyId ||
+        !enrollment.commitment
+      ) {
+        throw new TRPCError({
+          code: "CONFLICT",
+          message:
+            "Save the current vault, identity binding, and encryption keys before completing setup.",
+        });
+      }
+      await upsertIdentityBundle(
+        {
+          userId: ctx.userId,
+          fheKeyId: enrollment.keyId,
+          fheStatus: input.fheStatus,
+          fheError: input.fheError ?? null,
+        },
+        tx
+      );
     });
     return { success: true };
   });

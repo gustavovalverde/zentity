@@ -97,6 +97,7 @@ async function createUserWithOpaque(email: string): Promise<string> {
       providerId: "opaque",
       userId,
       registrationRecord,
+      registrationVersion: crypto.randomUUID(),
       createdAt: new Date(),
       updatedAt: new Date(),
     })

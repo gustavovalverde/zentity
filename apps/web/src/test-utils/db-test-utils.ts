@@ -61,9 +61,10 @@ import {
   oidc4vciOffers,
 } from "@/lib/db/schema/oidc-credentials";
 import {
-  credentialBindingCommitments,
   encryptedAttributes,
   encryptedSecrets,
+  fheKeyRetirements,
+  pendingSecretUploads,
   proofArtifacts,
   secretWrappers,
   signedClaims,
@@ -132,9 +133,10 @@ export async function resetDatabase(): Promise<void> {
     await tx.delete(humanityCredentials).run();
     await tx.delete(signedClaims).run();
     await tx.delete(encryptedAttributes).run();
-    await tx.delete(credentialBindingCommitments).run();
     await tx.delete(secretWrappers).run();
     await tx.delete(encryptedSecrets).run();
+    await tx.delete(fheKeyRetirements).run();
+    await tx.delete(pendingSecretUploads).run();
     await tx.delete(verificationChecks).run();
     await tx.delete(proofArtifacts).run();
     await tx.delete(identityVerificationJobs).run();

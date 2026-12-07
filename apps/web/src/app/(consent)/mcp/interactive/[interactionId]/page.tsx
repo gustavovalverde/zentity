@@ -123,7 +123,7 @@ export default async function McpInteractivePage({
   }
 
   const requestId = await findCibaRequestIdByAuthReqId(authReqId);
-  const [detected, assurance, approval] = await Promise.all([
+  const [authMode, assurance, approval] = await Promise.all([
     detectAuthMode(session.user.id),
     getAccountAssurance(session.user.id),
     requestId ? resolveCibaApprovalData(requestId, session.user.id) : null,
@@ -143,13 +143,12 @@ export default async function McpInteractivePage({
     <div className="w-full max-w-md">
       <AgentApprovalView
         agentIdentity={approval.agentIdentity}
-        authMode={detected.authMode}
+        authMode={authMode}
         initialRequest={approval.request}
         interactionCopy={buildInteractionCopy({ tool, fields })}
         registeredAgent={approval.registeredAgent}
         requestId={requestId}
         userTier={assurance.tier}
-        wallet={detected.wallet}
       />
     </div>
   );

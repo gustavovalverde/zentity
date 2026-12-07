@@ -102,17 +102,7 @@ export const siweAuthClient = () => ({
             params
           );
 
-          // Wallet key wrapping needs a signer that repeats its signatures,
-          // so a wallet that signs the same message differently is refused
-          // before an account exists.
-          const signature1 = await params.signMessage(message);
-          const signature2 = await params.signMessage(message);
-          if (signature1 !== signature2) {
-            throw new Error(
-              "wallet_nondeterministic: Wallet signatures are not stable for this message. " +
-                "Use passkey/password sign-up, or switch wallets and set up backup recovery."
-            );
-          }
+          const signature = await params.signMessage(message);
 
           const registerRes = await $fetch<WalletAuthResult>(
             "/sign-up/siwe/complete",
@@ -120,8 +110,7 @@ export const siweAuthClient = () => ({
               method: "POST",
               body: {
                 message,
-                signature: signature1,
-                signature2,
+                signature,
                 ...(params.email ? { email: params.email } : {}),
               },
             }

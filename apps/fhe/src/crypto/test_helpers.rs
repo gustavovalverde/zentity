@@ -22,7 +22,7 @@ pub fn get_test_keys() -> (ClientKey, CompressedPublicKey, String) {
         let public_key = CompressedPublicKey::new(&client_key);
         let server_key = CompressedServerKey::new(&client_key);
         let key_id = get_key_store()
-            .register_key(public_key.clone(), server_key)
+            .register_key(uuid::Uuid::new_v4(), public_key.clone(), server_key)
             .expect("Failed to register FHE keys for tests");
 
         let public_key_bytes = super::encode_tfhe_binary(&public_key).unwrap();

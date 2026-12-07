@@ -1,5 +1,6 @@
 import "server-only";
 
+import { createHmac } from "node:crypto";
 import { gzipSync } from "node:zlib";
 
 import { decode, encode } from "@msgpack/msgpack";
@@ -247,13 +248,27 @@ export function encryptBatchFhe(args: {
 }
 
 export function registerFheKey(args: {
+  keyId: string;
+  bundleFingerprint: string;
+  reservationExpiresAt: number;
   serverKey: Uint8Array;
   publicKey: Uint8Array;
   requestId?: string | undefined;
   flowId?: string | undefined;
 }): Promise<FheRegisterKeyResult> {
   const url = `${env.FHE_SERVICE_URL}/keys/register`;
+  const { reservationExpiresAt } = args;
+  const reservation = createHmac("sha256", env.FHE_RESERVATION_SECRET)
+    .update(`zentity-fhe-registration-v1
+${args.keyId}
+${reservationExpiresAt}
+${args.bundleFingerprint}`)
+    .digest("hex");
   const payload = {
+    keyId: args.keyId,
+    bundleFingerprint: args.bundleFingerprint,
+    reservationExpiresAt,
+    reservation,
     serverKey: args.serverKey,
     publicKey: args.publicKey,
   };
@@ -279,5 +294,17 @@ export function registerFheKey(args: {
           ),
         })
     )
+  );
+}
+
+export async function retireFheKey(keyId: string): Promise<void> {
+  await fetchMsgpack(
+    `${env.FHE_SERVICE_URL}/keys/retire`,
+    { keyId },
+    {
+      method: "POST",
+      timeoutMs: 5000,
+      headers: buildMsgpackHeaders(getInternalServiceAuthHeaders()),
+    }
   );
 }

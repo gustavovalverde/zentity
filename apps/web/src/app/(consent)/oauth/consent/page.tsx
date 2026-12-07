@@ -119,14 +119,9 @@ export default async function OAuthConsentPage({
 
   // Detect auth mode for vault unlock UI
   const session = await getCachedSession(await headers());
-  let authMode: AuthMode = null;
-  let wallet: { address: string; chainId: number } | null = null;
-
-  if (session?.user?.id) {
-    const detected = await detectAuthMode(session.user.id);
-    authMode = detected.authMode;
-    wallet = detected.wallet;
-  }
+  const authMode: AuthMode = session?.user?.id
+    ? await detectAuthMode(session.user.id)
+    : null;
 
   return (
     <OAuthConsentClient
@@ -147,7 +142,6 @@ export default async function OAuthConsentPage({
       optionalScopes={optionalScopes}
       scopeParam={params.get("scope") ?? ""}
       securityBadgeInput={securityBadgeInput}
-      wallet={wallet}
     />
   );
 }

@@ -4,7 +4,6 @@ import crypto from "node:crypto";
 
 import { makeSignature } from "better-auth/crypto";
 import { and, eq } from "drizzle-orm";
-import { parseSignature, serializeSignature } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { createSiweMessage, parseSiweMessage } from "viem/siwe";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -32,13 +31,10 @@ import { createTestUser, resetDatabase } from "@/test-utils/db-test-utils";
 const AUTH_BASE = "http://localhost:3000/api/auth";
 const CHAIN_ID = 1;
 const CHALLENGE_TTL_MS = 5 * 60 * 1000;
-const SECP256K1_ORDER =
-  0xff_ff_ff_ff_ff_ff_ff_ff_ff_ff_ff_ff_ff_ff_ff_fe_ba_ae_dc_e6_af_48_a0_3b_bf_d2_5e_8c_d0_36_41_41n;
 const WALLET = privateKeyToAccount(generatePrivateKey());
 const OTHER_WALLET = privateKeyToAccount(generatePrivateKey());
 const APP_URL = new URL(env.NEXT_PUBLIC_APP_URL);
 const NONCE_PATTERN = /^[a-zA-Z0-9]{32}$/;
-const UNSTABLE_SIGNATURE_ERROR = /not stable/;
 
 async function post(
   path: string,
@@ -310,12 +306,8 @@ describe("Sign-In with Ethereum sign-up", () => {
     await resetDatabase();
   });
 
-  function completeSignUp(
-    message: string,
-    signature: string,
-    signature2 = signature
-  ) {
-    return post("/sign-up/siwe/complete", { message, signature, signature2 });
+  function completeSignUp(message: string, signature: string) {
+    return post("/sign-up/siwe/complete", { message, signature });
   }
 
   it("creates a wallet account for the signed address", async () => {
@@ -340,22 +332,6 @@ describe("Sign-In with Ethereum sign-up", () => {
       .get();
     expect(account).toBeDefined();
     expect(wallet?.address).toBe(WALLET.address);
-  });
-
-  it("refuses two valid signatures that differ", async () => {
-    const message = await requestChallenge("sign-up");
-    const signature = await WALLET.signMessage({ message });
-    // The same signature with the other s value still recovers the wallet.
-    const { r, s, yParity } = parseSignature(signature);
-    const flipped = serializeSignature({
-      r,
-      s: `0x${(SECP256K1_ORDER - BigInt(s)).toString(16).padStart(64, "0")}`,
-      yParity: yParity === 0 ? 1 : 0,
-    });
-
-    const { status, json } = await completeSignUp(message, signature, flipped);
-    expect(status).toBe(400);
-    expect(json.message).toMatch(UNSTABLE_SIGNATURE_ERROR);
   });
 
   it("does not accept a sign-in signature", async () => {

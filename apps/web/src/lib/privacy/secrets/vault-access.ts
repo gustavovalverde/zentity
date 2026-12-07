@@ -1,14 +1,14 @@
 import "server-only";
 
-import { and, eq } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 
-import { db } from "@/lib/db/connection";
-import { getPrimaryWalletAddress } from "@/lib/db/queries/auth";
+import { type DbExecutor, db } from "@/lib/db/connection";
 import {
   getEncryptedSecretByUserAndType,
+  getPasswordCredentialVersion,
   getSecretWrappersBySecretId,
 } from "@/lib/db/queries/privacy";
-import { accounts, passkeys } from "@/lib/db/schema/auth";
+import { passkeys } from "@/lib/db/schema/auth";
 
 import {
   OPAQUE_CREDENTIAL_ID,
@@ -26,26 +26,13 @@ export interface VaultAccess {
   }>;
   password: { connected: boolean } | null;
   /**
-   * `confirmsRecovery` is false for a key that already confirmed a recovery,
-   * or one created before keys could; either still opens the vault.
+   * A recovery key that already confirmed a recovery still opens the vault.
    */
   recoveryKey: { confirmsRecovery: boolean; createdAt: string } | null;
   secretId: string;
   /** Sign-in credentials plus the recovery key that can open the vault. */
   unlockingCount: number;
-  wallet: { address: string; chainId: number; connected: boolean } | null;
-}
-
-function walletCredentialId(wallet: { address: string; chainId: number }) {
-  return `wallet:${wallet.chainId}:${wallet.address}`.toLowerCase();
-}
-
-function hasWalletWrapper(
-  wrapperIds: Set<string>,
-  wallet: { address: string; chainId: number }
-): boolean {
-  const expected = walletCredentialId(wallet);
-  return [...wrapperIds].some((id) => id.toLowerCase() === expected);
+  wrapperVersion: number;
 }
 
 /**
@@ -53,19 +40,21 @@ function hasWalletWrapper(
  * the user has no vault yet.
  */
 export async function getVaultAccess(
-  userId: string
+  userId: string,
+  executor: DbExecutor = db
 ): Promise<VaultAccess | null> {
   const root = await getEncryptedSecretByUserAndType(
     userId,
-    VAULT_ROOT_SECRET_TYPE
+    VAULT_ROOT_SECRET_TYPE,
+    executor
   );
   if (!root) {
     return null;
   }
 
-  const [wrappers, passkeyRows, opaqueAccount, wallet] = await Promise.all([
-    getSecretWrappersBySecretId(root.id),
-    db
+  const [wrappers, passkeyRows, passwordVersion] = await Promise.all([
+    getSecretWrappersBySecretId(root.id, executor),
+    executor
       .select({
         id: passkeys.id,
         credentialId: passkeys.credentialID,
@@ -75,15 +64,7 @@ export async function getVaultAccess(
       .from(passkeys)
       .where(eq(passkeys.userId, userId))
       .all(),
-    db
-      .select({ id: accounts.id })
-      .from(accounts)
-      .where(
-        and(eq(accounts.userId, userId), eq(accounts.providerId, "opaque"))
-      )
-      .limit(1)
-      .get(),
-    getPrimaryWalletAddress(userId),
+    getPasswordCredentialVersion(userId, executor),
   ]);
 
   const wrapperIds = new Set(wrappers.map((w) => w.credentialId));
@@ -93,16 +74,20 @@ export async function getVaultAccess(
 
   const access: VaultAccess = {
     secretId: root.id,
+    wrapperVersion: root.wrapperVersion,
     passkeys: passkeyRows.map((row) => ({
       ...row,
       createdAt: row.createdAt.toISOString(),
       connected: wrapperIds.has(row.credentialId),
     })),
-    password: opaqueAccount
-      ? { connected: wrapperIds.has(OPAQUE_CREDENTIAL_ID) }
-      : null,
-    wallet: wallet
-      ? { ...wallet, connected: hasWalletWrapper(wrapperIds, wallet) }
+    password: passwordVersion
+      ? {
+          connected: wrappers.some(
+            (wrapper) =>
+              wrapper.credentialId === OPAQUE_CREDENTIAL_ID &&
+              wrapper.credentialVersion === passwordVersion
+          ),
+        }
       : null,
     recoveryKey: recoveryWrapper
       ? {
@@ -116,7 +101,6 @@ export async function getVaultAccess(
   access.unlockingCount =
     access.passkeys.filter((p) => p.connected).length +
     (access.password?.connected ? 1 : 0) +
-    (access.wallet?.connected ? 1 : 0) +
     (access.recoveryKey ? 1 : 0);
 
   return access;

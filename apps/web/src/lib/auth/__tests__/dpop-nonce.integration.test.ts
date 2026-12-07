@@ -133,6 +133,7 @@ async function registerOpaquePassword(userId: string) {
       providerId: "opaque",
       userId,
       registrationRecord,
+      registrationVersion: crypto.randomUUID(),
       createdAt: new Date(),
       updatedAt: new Date(),
     })

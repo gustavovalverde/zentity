@@ -12,7 +12,7 @@ import { Button } from "@/components/ui/button";
 type Notice =
   | { kind: "locked" }
   | { kind: "disconnected" }
-  | { kind: "single"; onlyWallet: boolean };
+  | { kind: "single" };
 
 function resolveNotice(access: VaultAccess): Notice | null {
   if (access.unlockingCount === 0) {
@@ -25,7 +25,7 @@ function resolveNotice(access: VaultAccess): Notice | null {
     return { kind: "disconnected" };
   }
   if (access.unlockingCount === 1) {
-    return { kind: "single", onlyWallet: Boolean(access.wallet?.connected) };
+    return { kind: "single" };
   }
   return null;
 }
@@ -82,9 +82,9 @@ export function VaultAccessNotice({
         <AlertTitle>Add a backup way to open your encrypted data</AlertTitle>
         <AlertDescription className="space-y-3">
           <p>
-            {notice.onlyWallet
-              ? "Your wallet is the only way to open your encryption keys and verified profile, and wallet signatures can change after a wallet update. Save a recovery key, or add a passkey or password."
-              : "You have one way to open your encryption keys and verified profile. If you lose it, they can't be recovered. Add a passkey on another device, a password, or save a recovery key."}
+            You have one way to open your encryption keys and verified profile.
+            If you lose it, they can't be recovered. Add a passkey on another
+            device, a password, or save a recovery key.
           </p>
           <div className="flex gap-2">
             {place === "dashboard" ? (

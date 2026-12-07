@@ -2,8 +2,9 @@
  * MetaMask wallet E2E test against the local Hardhat node
  *
  * Drives the real MetaMask extension through dappwright: connecting through
- * AppKit, signing a message, confirming a transaction, and submitting an
- * attestation (a consent signature, then a transaction). It covers the
+ * AppKit, signing a message, confirming a transaction, submitting an
+ * attestation (a consent signature, then a transaction), and signing up with
+ * a wallet, whose account then opens its vault with a recovery key. It covers the
  * fixture and helpers that the Sepolia workflow relies on, without needing
  * testnet funds. MetaMask is downloaded into the system temp directory on the
  * first run.
@@ -13,16 +14,19 @@
  */
 import type { RouterOutputs } from "../../src/lib/trpc/client";
 
-import { expect, request } from "@playwright/test";
+import { createClient } from "@libsql/client";
+import { expect, type Page, request } from "@playwright/test";
 import { mnemonicToAccount } from "viem/accounts";
 
 import { appUrl, test } from "../fixtures/metamask";
 import {
   connectWalletIfNeeded,
   revokeWalletConnection,
+  waitForWalletConnectionModalToClose,
 } from "../helpers/connect-wallet";
 import { confirmTransactionIfPrompted } from "../helpers/wallet-popup";
 
+const BINDING_COMMITMENT_PATTERN = /^0x[0-9a-f]+$/;
 const WELCOME_HEADING_PATTERN = /welcome/i;
 const SIGNATURE_PATTERN = /^0x[0-9a-f]{130}$/;
 const TRANSACTION_HASH_PATTERN = /^0x[0-9a-f]{64}$/;
@@ -36,6 +40,19 @@ const ATTESTATION_NETWORKS_REQUEST = /\/api\/trpc\/[^?]*attestation\.networks/;
 interface NetworkResponse {
   result?: { data?: RouterOutputs["attestation"]["networks"] };
 }
+const WALLET_OPTION_PATTERN = /Wallet Use your crypto wallet/i;
+const PASSKEY_SUPPORT_PATTERN = /Checking passkey support/i;
+const WALLET_MODAL_OPTION = /MetaMask|Browser Wallet|Injected/i;
+const SIGN_AND_CREATE_BUTTON = /Sign & Create Account/i;
+const DASHBOARD_URL_PATTERN = /\/dashboard(?:$|[/?#])/;
+const SET_UP_KEYS_HEADING = /Set up encryption keys/i;
+const CREATE_RECOVERY_KEY_BUTTON = /Create a recovery key/i;
+const SAVED_RECOVERY_KEY_CHECKBOX = /I saved my recovery key somewhere safe/i;
+const SAVE_RECOVERY_KEY_BUTTON = /Save recovery key/i;
+const KEYS_SECURED_TEXT = /Encryption keys secured/i;
+const WALLET_BUTTON = /wallet/i;
+const CONNECT_WALLET_BUTTON = /^Use your wallet$/i;
+const CONFIRM_WALLET_BUTTON = /^Confirm with wallet /i;
 
 const HARDHAT_NETWORK = {
   chainId: 31_337,
@@ -44,12 +61,106 @@ const HARDHAT_NETWORK = {
   symbol: "ETH",
 };
 const HARDHAT_SECOND_ACCOUNT_NAME = "Account 2";
+const HARDHAT_SIGNUP_ACCOUNT_NAME = "Account 3";
 // Account 1 of Hardhat's public mnemonic.
 const HARDHAT_ACCOUNT = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266";
 
 interface EthereumRequest {
   method: string;
   params?: unknown[];
+}
+
+function ethereumRequest(page: Page, payload: EthereumRequest) {
+  return page.evaluate(
+    (args) =>
+      (
+        globalThis as unknown as {
+          ethereum: { request: (req: EthereumRequest) => Promise<unknown> };
+        }
+      ).ethereum.request(args),
+    payload
+  );
+}
+
+interface VaultRecord {
+  bindingCommitment: string | null;
+  fheKeyId: string | null;
+  secretId: string | null;
+  wrappers: { kekSource: string; hasVerifier: boolean }[];
+}
+
+function openE2eDatabase() {
+  const url =
+    process.env.E2E_TURSO_DATABASE_URL ?? process.env.TURSO_DATABASE_URL;
+  if (!url) {
+    throw new Error("E2E database URL is not configured.");
+  }
+  return createClient({ url });
+}
+
+async function ageWalletSession(address: string) {
+  const client = openE2eDatabase();
+  try {
+    const { rowsAffected } = await client.execute({
+      sql: `UPDATE authentication_context SET authenticated_at = ?
+            WHERE login_method = 'eip712' AND user_id IN (
+              SELECT user_id FROM wallet_address WHERE lower(address) = lower(?)
+            )`,
+      args: [Date.now() - 6 * 60 * 1000, address],
+    });
+    expect(rowsAffected).toBe(1);
+  } finally {
+    client.close();
+  }
+}
+
+/** What the database holds for the account a wallet address signed up. */
+async function readVaultRecord(address: string): Promise<VaultRecord> {
+  const client = openE2eDatabase();
+  try {
+    const user = await client.execute({
+      sql: "SELECT user_id FROM wallet_address WHERE lower(address) = lower(?)",
+      args: [address],
+    });
+    const userId = user.rows[0]?.user_id;
+    if (typeof userId !== "string") {
+      throw new Error(`No account for wallet ${address}`);
+    }
+    const [wrappers, bundle, root] = await Promise.all([
+      client.execute({
+        sql: `SELECT kek_source, verifier_hash FROM secret_wrappers
+              WHERE user_id = ? AND secret_id IN (
+                SELECT id FROM encrypted_secrets
+                WHERE user_id = ? AND secret_type = 'fhe_keys'
+              )`,
+        args: [userId, userId],
+      }),
+      client.execute({
+        sql: "SELECT fhe_key_id FROM identity_bundles WHERE user_id = ?",
+        args: [userId],
+      }),
+      client.execute({
+        sql: "SELECT id, binding_commitment FROM encrypted_secrets WHERE user_id = ? AND secret_type = 'fhe_keys'",
+        args: [userId],
+      }),
+    ]);
+    const fheKeyId = bundle.rows[0]?.fhe_key_id;
+    const secretId = root.rows[0]?.id;
+    return {
+      bindingCommitment:
+        typeof root.rows[0]?.binding_commitment === "string"
+          ? root.rows[0].binding_commitment
+          : null,
+      fheKeyId: typeof fheKeyId === "string" ? fheKeyId : null,
+      secretId: typeof secretId === "string" ? secretId : null,
+      wrappers: wrappers.rows.map((row) => ({
+        kekSource: String(row.kek_source),
+        hasVerifier: typeof row.verifier_hash === "string",
+      })),
+    };
+  } finally {
+    client.close();
+  }
 }
 
 test.describe("MetaMask wallet (Hardhat)", () => {
@@ -79,15 +190,7 @@ test.describe("MetaMask wallet (Hardhat)", () => {
     await connectWalletIfNeeded({ page, wallet });
 
     const request = (payload: EthereumRequest) =>
-      page.evaluate(
-        (args) =>
-          (
-            globalThis as unknown as {
-              ethereum: { request: (req: EthereumRequest) => Promise<unknown> };
-            }
-          ).ethereum.request(args),
-        payload
-      );
+      ethereumRequest(page, payload);
 
     const accounts = (await request({ method: "eth_accounts" })) as string[];
     expect(accounts.map((account) => account.toLowerCase())).toEqual([
@@ -285,5 +388,206 @@ test.describe("MetaMask wallet (Hardhat)", () => {
       .toMatchObject({
         result: { data: { status: "not_attested" } },
       });
+  });
+
+  test("confirms a stale wallet session before recovery-key enrollment", async ({
+    context,
+    page,
+    wallet,
+  }) => {
+    // Key generation runs TFHE in the browser, which takes up to a minute.
+    test.setTimeout(420_000);
+
+    // The first two tests use accounts 1 and 2. Account 3 signs up in the
+    // fresh application database that the Hardhat runner creates.
+    await test.step(
+      "Select the MetaMask sign-up account",
+      () => wallet.switchAccount(HARDHAT_SIGNUP_ACCOUNT_NAME),
+      {
+        timeout: 30_000,
+      }
+    );
+
+    // Sign-up needs a signed-out browser. The worker's other tests use the
+    // seeded session, so it comes back afterwards.
+    const seededCookies = await context.cookies();
+    await context.clearCookies();
+    let stalePage: Page | undefined;
+    try {
+      await page.bringToFront();
+      await page.goto(appUrl("/sign-up"));
+      // Earlier tests connected other accounts. Revoking them makes AppKit
+      // ask MetaMask again, which offers the new account.
+      await revokeWalletConnection(page);
+      await expect(page.getByText(PASSKEY_SUPPORT_PATTERN)).toHaveCount(0, {
+        timeout: 30_000,
+      });
+
+      await page.getByRole("button", { name: WALLET_OPTION_PATTERN }).click();
+      await page
+        .getByRole("button", { name: WALLET_MODAL_OPTION })
+        .first()
+        .click({ timeout: 15_000 });
+      await test.step("Approve the wallet connection", () => wallet.approve(), {
+        timeout: 30_000,
+      });
+
+      const signButton = page.getByRole("button", {
+        name: SIGN_AND_CREATE_BUTTON,
+      });
+      await expect(signButton).toBeVisible({ timeout: 30_000 });
+      await waitForWalletConnectionModalToClose(page);
+      const [address] = (await ethereumRequest(page, {
+        method: "eth_accounts",
+      })) as string[];
+      expect(address).toBeDefined();
+      expect(address?.toLowerCase()).not.toBe(HARDHAT_ACCOUNT);
+
+      await signButton.click({ timeout: 15_000 });
+      await test.step("Sign the sign-up message", () => wallet.sign(), {
+        timeout: 30_000,
+      });
+      await expect(page).toHaveURL(DASHBOARD_URL_PATTERN, { timeout: 60_000 });
+      await ageWalletSession(address ?? "");
+
+      await page.goto(appUrl("/dashboard/verify"));
+      const enrollment = page
+        .locator('[data-slot="card"]')
+        .filter({ hasText: SET_UP_KEYS_HEADING });
+      await expect(enrollment).toBeVisible({ timeout: 60_000 });
+      await expect(
+        enrollment.getByRole("button", { name: WALLET_BUTTON })
+      ).toHaveCount(0);
+      await enrollment
+        .getByRole("button", { name: CREATE_RECOVERY_KEY_BUTTON })
+        .click();
+
+      const connectWallet = page.getByRole("button", {
+        name: CONNECT_WALLET_BUTTON,
+      });
+      const confirmWallet = page.getByRole("button", {
+        name: CONFIRM_WALLET_BUTTON,
+      });
+      await expect(connectWallet.or(confirmWallet)).toBeVisible();
+      await expect(page.getByTestId("recovery-key-words")).toHaveCount(0);
+      expect(await readVaultRecord(address ?? "")).toEqual({
+        bindingCommitment: null,
+        fheKeyId: null,
+        secretId: null,
+        wrappers: [],
+      });
+      if (await connectWallet.isVisible()) {
+        await connectWallet.click();
+        await page
+          .getByRole("button", { name: WALLET_MODAL_OPTION })
+          .first()
+          .click({ timeout: 15_000 });
+        await test.step("Connect the linked wallet", () => wallet.approve(), {
+          timeout: 30_000,
+        });
+        await waitForWalletConnectionModalToClose(page);
+      }
+      const confirmation = page.waitForResponse(
+        (response) =>
+          new URL(response.url()).pathname ===
+          "/api/auth/wallet/siwe/verify/complete"
+      );
+      await confirmWallet.click();
+      await test.step(
+        "Confirm the wallet in the same session",
+        () => wallet.sign(),
+        {
+          timeout: 30_000,
+        }
+      );
+      expect((await confirmation).ok()).toBe(true);
+      await expect(
+        page.getByTestId("recovery-key-words").getByRole("listitem")
+      ).toHaveCount(24);
+      await page
+        .getByRole("checkbox", { name: SAVED_RECOVERY_KEY_CHECKBOX })
+        .click();
+      stalePage = await context.newPage();
+      await stalePage.goto(appUrl("/dashboard/verify"));
+      await stalePage
+        .getByRole("button", { name: CREATE_RECOVERY_KEY_BUTTON })
+        .click({ timeout: 60_000 });
+      await expect(
+        stalePage.getByTestId("recovery-key-words").getByRole("listitem")
+      ).toHaveCount(24);
+      await stalePage
+        .getByRole("checkbox", { name: SAVED_RECOVERY_KEY_CHECKBOX })
+        .click();
+      await page.bringToFront();
+
+      const words = await page
+        .getByTestId("recovery-key-words")
+        .locator("li span:last-child")
+        .allTextContents();
+      const saveRecoveryKey = page.getByRole("button", {
+        name: SAVE_RECOVERY_KEY_BUTTON,
+      });
+      const secured = page.getByText(KEYS_SECURED_TEXT);
+      const enrollmentError = page.locator(
+        '[data-slot="card"] [data-slot="alert-description"]'
+      );
+      await page.route("**/api/fhe/keys/register", (route) => route.abort(), {
+        times: 1,
+      });
+      await saveRecoveryKey.click();
+      await expect(enrollmentError).toBeVisible({ timeout: 240_000 });
+      const pending = await readVaultRecord(address ?? "");
+      expect(pending.fheKeyId).toBeNull();
+      expect(pending.wrappers).toEqual([
+        { kekSource: "recovery_key", hasVerifier: true },
+      ]);
+      expect(pending.bindingCommitment).toMatch(BINDING_COMMITMENT_PATTERN);
+
+      await expect(
+        page.getByRole("link", { name: "Reset encrypted data" })
+      ).toBeVisible();
+      await page.getByRole("button", { name: "Use your recovery key" }).click();
+      await page.getByLabel("Recovery key").fill(words.join(" "));
+      await page
+        .getByRole("button", { name: "Unlock with recovery key" })
+        .click();
+      await expect(enrollmentError).toHaveCount(0);
+      await expect(secured.or(enrollmentError)).toBeVisible({
+        timeout: 240_000,
+      });
+      if (await enrollmentError.isVisible()) {
+        throw new Error(
+          (await enrollmentError.textContent()) ?? "FHE enrollment failed."
+        );
+      }
+      await expect(page.getByTestId("recovery-key-words")).toHaveCount(0);
+
+      const record = await readVaultRecord(address ?? "");
+      expect(record.fheKeyId).not.toBeNull();
+      expect(record.wrappers).toEqual([
+        { kekSource: "recovery_key", hasVerifier: true },
+      ]);
+      expect(record.bindingCommitment).toBe(pending.bindingCommitment);
+
+      await stalePage.bringToFront();
+      await stalePage
+        .getByRole("button", { name: SAVE_RECOVERY_KEY_BUTTON })
+        .click();
+      await expect(
+        stalePage
+          .getByText("These recovery words aren't active.", { exact: false })
+          .first()
+      ).toBeVisible();
+      await expect(stalePage.getByTestId("recovery-key-words")).toHaveCount(0);
+      await expect(
+        stalePage.getByRole("button", { name: CREATE_RECOVERY_KEY_BUTTON })
+      ).toHaveCount(0);
+      await expect(stalePage.getByText(KEYS_SECURED_TEXT)).toHaveCount(0);
+      expect(await readVaultRecord(address ?? "")).toEqual(record);
+    } finally {
+      await stalePage?.close();
+      await context.clearCookies();
+      await context.addCookies(seededCookies);
+    }
   });
 });

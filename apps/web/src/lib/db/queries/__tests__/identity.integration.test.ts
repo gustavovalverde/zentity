@@ -42,6 +42,7 @@ import { encryptedSecrets, secretWrappers } from "@/lib/db/schema/privacy";
 import { recordValidityTransition } from "@/lib/identity/validity/transition";
 import {
   computeSecretBlobRef,
+  openSecretBlobForWrite,
   writeSecretBlob,
 } from "@/lib/privacy/secrets/storage.server";
 import { recordProofVerification } from "@/lib/privacy/zk/verification-evidence";
@@ -168,7 +169,6 @@ describe("identity queries", () => {
       id: secretId,
       userId,
       secretType: "profile",
-      encryptedBlob: "",
       blobRef: computeSecretBlobRef(secretId),
       blobHash: "0".repeat(64),
       blobSize: 7,
@@ -193,15 +193,14 @@ describe("identity queries", () => {
     const blobRef = computeSecretBlobRef(secretId);
 
     try {
-      await writeSecretBlob({
-        secretId,
-        body: new Response("profile").body as ReadableStream<Uint8Array>,
-      });
+      await writeSecretBlob(
+        await openSecretBlobForWrite(blobRef),
+        new Blob(["profile"]).stream()
+      );
       await db.insert(encryptedSecrets).values({
         id: secretId,
         userId,
         secretType: "profile",
-        encryptedBlob: "",
         blobRef,
         blobHash: "0".repeat(64),
         blobSize: 7,

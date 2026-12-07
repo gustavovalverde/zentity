@@ -44,7 +44,7 @@ fn keystore_file_created_on_registration() {
     let key_store = keystore::create_test_keystore(keys_dir.clone());
     let (public_key, server_key) = get_test_keypair();
     let _key_id = key_store
-        .register_key(public_key, server_key)
+        .register_key(uuid::Uuid::new_v4(), public_key, server_key)
         .expect("Failed to register test keys");
 
     let keystore_path = keystore::get_keystore_path(&keys_dir);
@@ -67,7 +67,7 @@ fn keystore_file_can_be_reloaded() {
     let key_store = keystore::create_test_keystore(keys_dir.clone());
     let (public_key, server_key) = get_test_keypair();
     let key_id = key_store
-        .register_key(public_key, server_key)
+        .register_key(uuid::Uuid::new_v4(), public_key, server_key)
         .expect("Failed to register test keys");
 
     assert!(
@@ -98,7 +98,7 @@ fn multiple_keys_persisted() {
     for _ in 0..3 {
         let (public_key, server_key) = get_test_keypair();
         let key_id = key_store
-            .register_key(public_key, server_key)
+            .register_key(uuid::Uuid::new_v4(), public_key, server_key)
             .expect("Failed to register test keys");
         key_ids.push(key_id);
     }
@@ -145,7 +145,7 @@ fn key_ids_are_unique() {
     for _ in 0..5 {
         let (public_key, server_key) = get_test_keypair();
         let key_id = key_store
-            .register_key(public_key, server_key)
+            .register_key(uuid::Uuid::new_v4(), public_key, server_key)
             .expect("Failed to register test keys");
         key_ids.push(key_id);
     }

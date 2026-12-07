@@ -118,7 +118,7 @@ export function PasskeyManagementSection({
 }: Readonly<{ access: VaultAccess | null }>) {
   const router = useRouter();
   const { dialog: vaultKeyDialog, requestVaultKey } = useVaultKeyPrompt();
-  const [passkeys, setPasskeys] = useState<PasskeyCredential[]>([]);
+  const [passkeys, setPasskeys] = useState<PasskeyCredential[] | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [isAdding, setIsAdding] = useState(false);
@@ -132,7 +132,7 @@ export function PasskeyManagementSection({
 
   // Optimistic state for instant feedback on delete and rename
   const [optimisticPasskeys, applyOptimistic] = useOptimistic(
-    passkeys,
+    passkeys ?? [],
     (currentPasskeys, action: OptimisticAction) => {
       if (action.type === "delete") {
         return currentPasskeys.filter((p) => p.id !== action.id);
@@ -154,6 +154,7 @@ export function PasskeyManagementSection({
       }
       setPasskeys(result.data);
     } catch (err) {
+      setPasskeys(null);
       setError(err instanceof Error ? err.message : "Failed to load passkeys");
     } finally {
       setIsLoading(false);
@@ -167,9 +168,7 @@ export function PasskeyManagementSection({
     });
     checkPrfSupport()
       .then((result) => setPrfSupported(result.supported))
-      .catch(() => {
-        // PRF is optional; absence handled gracefully
-      });
+      .catch(() => setPrfSupported(false));
   }, [loadPasskeys]);
 
   /**
@@ -236,12 +235,13 @@ export function PasskeyManagementSection({
         ? await openVaultAfterRegistration(confirmation, salts)
         : null);
     if (opened) {
-      await addVaultCredential(opened, {
+      const material = {
         type: "passkey",
         credentialId: registration.credentialId,
         prfOutput: registration.prfOutput,
         prfSalt,
-      });
+      } as const;
+      await addVaultCredential(opened, material);
     }
     router.refresh();
     return "registered";
@@ -257,8 +257,7 @@ export function PasskeyManagementSection({
     setPasswordError(null);
     setIsAdding(true);
     try {
-      // Before the first passkey, the password or wallet opens the vault so
-      // the new passkey can open it too.
+      // Open an existing vault so the first passkey can open it too.
       let vaultKey: VaultKey | null = null;
       if (optimisticPasskeys.length === 0) {
         const request = await requestVaultKey();
@@ -348,7 +347,7 @@ export function PasskeyManagementSection({
     // Close dialog immediately for instant feedback
     setDeleteConfirm(null);
 
-    const credentialId = passkeys.find((p) => p.id === id)?.credentialID ?? "";
+    const credentialId = passkeys?.find((p) => p.id === id)?.credentialID ?? "";
     const opensVault = Boolean(
       credentialId &&
         access?.passkeys.some(
@@ -360,7 +359,15 @@ export function PasskeyManagementSection({
     applyOptimistic({ type: "delete", id });
 
     try {
-      const result = await removePasskey({ id, credentialId, opensVault });
+      const request = opensVault ? await requestVaultKey() : null;
+      if (request && request.status !== "unlocked") {
+        await loadPasskeys();
+        return;
+      }
+      const result = await removePasskey(
+        { id, credentialId, opensVault },
+        request?.vaultKey
+      );
       if (result.error) {
         throw new Error(result.error.message || "Failed to remove passkey");
       }
@@ -562,7 +569,7 @@ export function PasskeyManagementSection({
         {/* Add passkey button */}
         <Button
           className="w-full"
-          disabled={isAdding || prfSupported === false}
+          disabled={isAdding || isLoading || !passkeys || prfSupported !== true}
           onClick={asyncHandler(handleAddPasskey)}
           variant="outline"
         >

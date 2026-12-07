@@ -8,6 +8,7 @@ interface StoredWrapper {
   credentialId: string;
   kekSource?: string;
   prfSalt?: string | null;
+  verifierHash?: string;
   wrappedDek: string;
 }
 
@@ -24,8 +25,7 @@ vi.mock("@/lib/trpc/client", () => ({
           Promise.resolve({
             secret: {
               id: SECRET_ID,
-              blobHash: null,
-              blobRef: null,
+              blobHash: "a".repeat(64),
               metadata: null,
             },
             wrappers: state.wrappers,
@@ -66,12 +66,10 @@ const MATERIALS: Record<
     prfOutput: fill(32, 0x40),
     prfSalt: fill(32, 0x80),
   },
-  opaque: { type: "opaque", exportKey: fill(64, 0x10) },
-  wallet: {
-    type: "wallet",
-    address: "0x00000000000000000000000000000000000000aa",
-    chainId: 11_155_111,
-    signatureBytes: fill(65, 0x20),
+  opaque: {
+    type: "opaque",
+    exportKey: fill(64, 0x10),
+    credentialVersion: "record-version",
   },
   recovery_key: { type: "recovery_key", recoveryKey: fill(32, 0xc0) },
 };
@@ -79,14 +77,12 @@ const MATERIALS: Record<
 const CREDENTIAL_IDS: Record<VaultCredentialMaterial["type"], string> = {
   passkey: "vector-passkey",
   opaque: "opaque",
-  wallet: "wallet:11155111:0x00000000000000000000000000000000000000aa",
   recovery_key: "recovery_key",
 };
 
 const KEK_SOURCES: Record<VaultCredentialMaterial["type"], string> = {
   passkey: "prf",
   opaque: "opaque",
-  wallet: "wallet",
   recovery_key: "recovery_key",
 };
 
@@ -97,8 +93,6 @@ const STORED_WRAPPED_DEKS: Record<VaultCredentialMaterial["type"], string> = {
     '{"alg":"AES-GCM","iv":"z8uPbCubbH5JS9sL","ciphertext":"3E46attV3u27z+Xk3otmKZRzwIfOLzYEPB114HUZIYTf0dMUEyaNkYLCF+APtPi5"}',
   opaque:
     '{"alg":"AES-GCM","iv":"bRlUzXXDLc3JOJdk","ciphertext":"OjO5v6aXDFeUBKpwJFYmRfoYcb3/Jrfz3Zn2fZqUI5Z4KAZ7uyj+Kgez0ebJhoD2"}',
-  wallet:
-    '{"alg":"AES-GCM","iv":"LJTvvtpmIpPSo08Y","ciphertext":"tNsWHAAdJbPPSXM188MfP/31Br2NLIkNChE+5TTbuSNWxxBohd1AJqZiMrMq4q18"}',
   recovery_key:
     '{"alg":"AES-GCM","iv":"aWSzBv7VxpBJoXIz","ciphertext":"uyrsfQHLosM9moGtops5lgE0IrqnyyM5LJ59lHfhFcUUSZSbqR2HWtp5OEywiojB"}',
 };
@@ -121,11 +115,6 @@ function withWrongBytes(
       return { ...material, prfOutput: flipFirstByte(material.prfOutput) };
     case "opaque":
       return { ...material, exportKey: flipFirstByte(material.exportKey) };
-    case "wallet":
-      return {
-        ...material,
-        signatureBytes: flipFirstByte(material.signatureBytes),
-      };
     case "recovery_key":
       return { ...material, recoveryKey: flipFirstByte(material.recoveryKey) };
     default:
@@ -181,6 +170,7 @@ describe("vault credential wrapping", () => {
       expect(added?.prfSalt).toBe(
         type === "passkey" ? bytesToBase64(fill(32, 0x80)) : undefined
       );
+      expect(added?.verifierHash !== undefined).toBe(type === "recovery_key");
 
       state.wrappers = state.added;
       const vaultKey = await unlockVaultKey(MATERIALS[type], {
@@ -228,5 +218,38 @@ describe("vault credential wrapping", () => {
         { type: "opaque", exportKey: fill(32, 0) }
       )
     ).rejects.toThrow("OPAQUE export key must be 64 bytes");
+  });
+
+  it("refuses wallet signature material", async () => {
+    const walletMaterial = {
+      type: "wallet",
+      address: "0x00000000000000000000000000000000000000aa",
+      chainId: 11_155_111,
+      signatureBytes: fill(65, 0x20),
+    } as unknown as VaultCredentialMaterial;
+    state.wrappers = [
+      {
+        credentialId:
+          "wallet:11155111:0x00000000000000000000000000000000000000aa",
+        kekSource: "wallet",
+        wrappedDek: STORED_WRAPPED_DEKS.opaque,
+      },
+    ];
+
+    await expect(
+      unlockVaultKey(walletMaterial, { userId: USER_ID })
+    ).rejects.toThrow("Unknown credential type");
+    await expect(
+      addVaultCredential(
+        {
+          key: VAULT_KEY,
+          secretId: SECRET_ID,
+          unlockedWith: "x",
+          userId: USER_ID,
+        },
+        walletMaterial
+      )
+    ).rejects.toThrow();
+    expect(state.added).toEqual([]);
   });
 });

@@ -17,7 +17,7 @@ Zentity's architecture separates proving (browser), verifying (server), and comp
 | OCR | RapidOCR (PPOCRv5), python-stdnum | Document parsing, field extraction, and validation. |
 | FHE and Web3 | TFHE-rs (Rust), fhEVM, Base mirror | Encrypted computation off-chain, encrypted on-chain attestation, and narrow public payment-time predicates. |
 | Storage | SQLite (libSQL/Turso), Drizzle ORM | Privacy-first storage of commitments, proofs, and encrypted blobs. |
-| Auth + key custody | Better Auth + WebAuthn + PRF + OPAQUE + Wallet (SIWE sign-in, EIP-712 keys) | Passkey, OPAQUE password, or wallet signature authentication; all three derive client-held keys for sealing secrets. |
+| Auth + key custody | Better Auth + WebAuthn + PRF + OPAQUE + Sign-In with Ethereum + recovery key | Passkey, OPAQUE password, or wallet sign-in. Passkey PRF, the OPAQUE export key, or a recovery key derives the client-held keys that seal secrets; a wallet never does. |
 | Verifiable credentials | OIDC4VCI, OIDC4VP, SD-JWT VC, DCQL, JARM | Credential issuance and wallet presentation via OpenID standards. |
 | HAIP compliance | @better-auth/haip (DPoP, PAR, JARM, wallet attestation, DCQL) | High Assurance Interoperability Profile for regulated wallet integrations. |
 | CIBA | @better-auth/ciba (backchannel auth, poll + ping modes) | Agent-initiated async authorization via email/push notification and user approval. |
@@ -105,7 +105,7 @@ Raw document images, selfies, plaintext PII, and biometric templates are never s
 
 ## Account Recovery
 
-The server cannot unwrap any data key, so account recovery restores sign-in, not sealed secrets. A user who loses a passkey replaces it at `/recovery/passkey`; password users reset through `/recovery/password` and then reconnect the new password at `/recovery/vault`. In both cases the browser opens the vault with a credential the user still has, or with their recovery key (24 words generated and shown only in the browser), wraps the vault key for the new credential, and retires the lost one. When nothing the user holds can open the vault, the sealed profile and FHE keys are unrecoverable: the user starts over with new keys and re-verifies. Admin impersonation is disabled.
+The server cannot unwrap any data key, so account recovery restores sign-in, not sealed secrets. A user who loses a passkey replaces it at `/recovery/passkey`; password users use `/recovery/password`. If the password opens the vault, the browser opens it with the recovery key and uploads a new wrapper with the new password record. Passkey accounts must also authorize the wrapper change. The recovery key is 24 words generated and shown only in the browser. When nothing the user holds can open the vault, the sealed profile and FHE keys are unrecoverable: the user starts over with new keys and re-verifies. Admin impersonation is disabled.
 
 On an account that holds a passkey, a password, a mailbox, or a stolen session must not become lasting control. Adding a passkey, changing the email, the password, a wallet, the vault root, or the recovery key, linking or unlinking a social sign-in account, detaching a credential from the vault, removing a passkey, or deleting the account needs one of these in the same session:
 
@@ -177,7 +177,7 @@ sequenceDiagram
 
   Note over User,FHE: Phase 1.5: FHE Enrollment Preflight
   User->>UI: Click "Start verification"
-  UI->>UI: Confirm credential (PRF / wallet sig / password)
+  UI->>UI: Confirm vault credential (PRF / password / new passkey or recovery key)
   UI->>UI: Generate FHE keys (TFHE WASM)
   UI->>API: Store encrypted secret + wrapper
   API->>FHE: Register public + server keys
@@ -219,17 +219,17 @@ OPAQUE authentication uses a password-derived export key:
 
 **Wallet flow**
 
-A wallet signs two different messages: a Sign-In with Ethereum (EIP-4361) message to authenticate, and an EIP-712 `KeyDerivation` message whose signature derives the KEK:
+A wallet only signs in. It signs a Sign-In with Ethereum (EIP-4361) message and never derives a key:
 
 - Sign-in and sign-up sign a server-built EIP-4361 message with EIP-191 `personal_sign`. The message names the app origin from `NEXT_PUBLIC_APP_URL`, states its purpose (sign-in and sign-up differ), and carries a single-use nonce that expires five minutes after it is issued. The server accepts only the exact message it issued for that purpose, and verifies the signature as an ECDSA signature from the wallet's own key (EOA). A wallet prompt appears only after the user chooses wallet sign-in or sign-up.
-- User signs the EIP-712 `KeyDerivation` message during verification preflight and vault unlock.
-- At sign-up and at verification preflight, the wallet signs the same message twice and the signatures are compared, to reject clearly unstable signers before key wrapping.
-- This check does not guarantee future wallet behavior across firmware/app changes or device migration, so wallet users should add a backup passkey.
-- Signature bytes are processed through **HKDF-SHA256** to derive the KEK.
-- The private key never leaves the wallet; the signature stays in the browser.
+- The private key never leaves the wallet.
 - Server stores the wallet address for account association.
-- Secret wrappers are stored with `kek_source = "wallet"`.
-- Supports hardware wallets (Ledger/Trezor) for enhanced security.
+- Supports hardware wallets (Ledger/Trezor).
+
+A wallet signature is not key material. ECDSA allows many valid signatures for one message, and a signature does not stay secret. A wallet-only account therefore adds a vault credential at the verification preflight, before FHE keys are registered:
+
+- **Passkey**: a new PRF-capable passkey, stored with `kek_source = "prf"`.
+- **Recovery key**: 24 words generated in the browser and shown once. Its HKDF-derived KEK wraps the vault key, stored with `kek_source = "recovery_key"` and the SHA-256 of a verifier that lets the key confirm an account recovery.
 
 ### Disclosure
 
@@ -247,7 +247,7 @@ sequenceDiagram
   Note over RP,UI: OAuth authorize + consent
   RP->>UI: Redirect (scope: openid proof:identity identity.name)
   User->>UI: Approve selected scopes
-  UI->>UI: Decrypt profile vault (passkey / password / wallet)
+  UI->>UI: Decrypt profile vault (passkey / password / recovery key)
   UI->>API: Stage PII → ephemeral in-memory (5min TTL)
   API-->>RP: Auth code → tokens
 

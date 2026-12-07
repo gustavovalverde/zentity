@@ -10,7 +10,6 @@ import { z } from "zod";
 import { env } from "@/env";
 import { POLICY_VERSION } from "@/lib/blockchain/attestation/policy";
 import { POLICY_HASH } from "@/lib/blockchain/attestation/policy-hash";
-import { db } from "@/lib/db/connection";
 import { isSqliteWriteContention } from "@/lib/db/errors";
 import { upsertAttestationEvidence } from "@/lib/db/queries/attestation";
 import {
@@ -25,8 +24,10 @@ import {
   isNullifierUsedByOtherUser,
   reconcileIdentityBundle,
   resolveDedupKeyForUser,
+  updateIdentityBundleFheStatus,
 } from "@/lib/db/queries/identity";
 import {
+  getEncryptedAttributeTypesByUserId,
   insertProofArtifact,
   insertSignedClaim,
 } from "@/lib/db/queries/privacy";
@@ -37,6 +38,7 @@ import {
   dobToDaysSince1900,
   parseBirthYearFromDob,
 } from "@/lib/identity/verification/birth-year";
+import { isFheComplete } from "@/lib/identity/verification/compliance";
 import {
   computeNullifierSeed,
   NULLIFIER_SEED_SOURCE,
@@ -44,6 +46,7 @@ import {
 import { materializeVerificationChecks } from "@/lib/identity/verification/materialize";
 import { logger } from "@/lib/logging/logger";
 import { scheduleFheEncryption } from "@/lib/privacy/fhe/encryption";
+import { runSecretBlobTransaction } from "@/lib/privacy/secrets/uploads.server";
 import { signAttestationClaim } from "@/lib/privacy/zk/attestation-claims";
 import { computeProofSetHash } from "@/lib/privacy/zk/proof-verification";
 import { verifyZkPassportProofs } from "@/lib/privacy/zk/zkpassport-verifier";
@@ -111,21 +114,26 @@ export const passportChipRouter = router({
   createSession: protectedProcedure.mutation(async ({ ctx }) => {
     const now = Date.now();
     const id = crypto.randomUUID();
-    const session = await createIdentityVerificationSession({
-      id,
-      userId: ctx.userId,
-      method: "nfc_chip",
-      provider: "zkpassport",
-      status: "pending",
-      proofScope: PASSPORT_CHIP_PROOF_SCOPE,
-      proofBinding: buildProofBinding(id),
-      queryHash: expectedQueryHash(),
-      createdAt: now,
-      expiresAt: now + PASSPORT_CHIP_SESSION_TTL_MS,
-      consumedAt: null,
-      requestId: null,
-      verificationId: null,
-    });
+    const session = await runSecretBlobTransaction((tx) =>
+      createIdentityVerificationSession(
+        {
+          id,
+          userId: ctx.userId,
+          method: "nfc_chip",
+          provider: "zkpassport",
+          status: "pending",
+          proofScope: PASSPORT_CHIP_PROOF_SCOPE,
+          proofBinding: buildProofBinding(id),
+          queryHash: expectedQueryHash(),
+          createdAt: now,
+          expiresAt: now + PASSPORT_CHIP_SESSION_TTL_MS,
+          consumedAt: null,
+          requestId: null,
+          verificationId: null,
+        },
+        tx
+      )
+    );
 
     return {
       verificationSessionId: session.id,
@@ -267,7 +275,7 @@ export const passportChipRouter = router({
 
       const now = verifyResult.evidence.verifiedAt;
 
-      const writeVerification = db.transaction(async (tx) => {
+      const writeVerification = runSecretBlobTransaction(async (tx) => {
         const [accountIdentity, nullifierUsed] = await Promise.all([
           getAccountIdentity(userId, tx),
           isNullifierUsedByOtherUser(chipNullifier, userId, tx),
@@ -288,14 +296,19 @@ export const passportChipRouter = router({
             validityStatus: bundle.validityStatus,
             verificationExpiresAt: accountIdentity.verificationExpiresAt,
           }) === "verified";
-        // A current identity can reopen the vault with a fresh read of the same chip.
-        const vaultVerification =
+        const fheTypes = await getEncryptedAttributeTypesByUserId(
+          userId,
+          { keyId: bundle.fheKeyId },
+          tx
+        );
+        const needsEncryption = !isFheComplete(fheTypes, "nfc_chip");
+        const retryVerification =
           hasCurrentChip &&
           existingVerification?.chipNullifier === chipNullifier &&
-          !(await hasProfileSecret(userId, tx))
+          (needsEncryption || !(await hasProfileSecret(userId, tx)))
             ? existingVerification
             : null;
-        if (hasCurrentChip && !vaultVerification) {
+        if (hasCurrentChip && !retryVerification) {
           throw new TRPCError({
             code: "CONFLICT",
             message: "Passport chip already verified",
@@ -308,7 +321,7 @@ export const passportChipRouter = router({
           });
         }
 
-        const id = vaultVerification?.id ?? crypto.randomUUID();
+        const id = retryVerification?.id ?? crypto.randomUUID();
         const consumed = await consumeIdentityVerificationSession(
           {
             id: verificationSession.id,
@@ -324,8 +337,14 @@ export const passportChipRouter = router({
             message: "Passport chip verification session already used",
           });
         }
-        if (vaultVerification) {
-          return { verificationId: id, created: false };
+        if (needsEncryption && bundle.fheError) {
+          await updateIdentityBundleFheStatus(
+            { userId, fheStatus: "pending", fheKeyId: bundle.fheKeyId },
+            tx
+          );
+        }
+        if (retryVerification) {
+          return { verificationId: id, needsEncryption };
         }
 
         await createVerification(
@@ -443,9 +462,9 @@ export const passportChipRouter = router({
           source: "system",
           occurredAt: now,
         });
-        return { verificationId: id, created: true };
+        return { verificationId: id, needsEncryption };
       });
-      const { verificationId, created } = await writeVerification.catch(
+      const { verificationId, needsEncryption } = await writeVerification.catch(
         (error: unknown) => {
           if (isSqliteWriteContention(error)) {
             throw new TRPCError({
@@ -458,15 +477,11 @@ export const passportChipRouter = router({
         }
       );
 
-      if (created) {
-        // Convert DOB to dobDays for FHE encryption
-        const dobDays = dobToDaysSince1900(birthdate);
-
-        // Schedule FHE encryption (fire-and-forget)
+      if (needsEncryption) {
         // Chip NFC challenge-response proves physical possession → synthetic liveness 1.0
         scheduleFheEncryption({
           userId,
-          dobDays: dobDays ?? null,
+          dobDays: dobToDaysSince1900(birthdate) ?? null,
           livenessScore: 1.0,
           requestId: ctx.requestId,
           flowId: ctx.flowId ?? undefined,
@@ -496,9 +511,15 @@ export const passportChipRouter = router({
       hasProfileSecret(ctx.userId),
     ]);
 
+    const fheTypes = bundle?.fheKeyId
+      ? await getEncryptedAttributeTypesByUserId(ctx.userId, {
+          keyId: bundle.fheKeyId,
+        })
+      : [];
+    const fheComplete = isFheComplete(fheTypes, "nfc_chip");
     return {
-      fheComplete: bundle?.fheStatus === "complete",
-      fheError: bundle?.fheError ?? null,
+      fheComplete,
+      fheError: fheComplete ? null : (bundle?.fheError ?? null),
       profileSecretStored,
     };
   }),

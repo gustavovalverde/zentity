@@ -121,7 +121,7 @@ export const agentHostPolicies = sqliteTable(
     source: text("source").notNull(),
     status: text("status").notNull().default("active"),
     grantedBy: text("granted_by").references(() => users.id, {
-      onDelete: "set null",
+      onDelete: "cascade",
     }),
     createdAt: integer("created_at", { mode: "timestamp_ms" })
       .notNull()
@@ -165,7 +165,7 @@ export const agentSessionGrants = sqliteTable(
     source: text("source").notNull(),
     status: text("status").notNull().default("pending"),
     grantedBy: text("granted_by").references(() => users.id, {
-      onDelete: "set null",
+      onDelete: "cascade",
     }),
     grantedAt: integer("granted_at", { mode: "timestamp_ms" }),
     expiresAt: integer("expires_at", { mode: "timestamp_ms" }),

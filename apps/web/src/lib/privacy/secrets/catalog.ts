@@ -60,7 +60,6 @@ export const RECOVERY_KEY_CREDENTIAL_ID = "recovery_key";
 export const unlockingKekSourceSchema = z.enum([
   "prf",
   "opaque",
-  "wallet",
   "recovery_key",
 ]);
 export const kekSourceSchema = z.enum([
@@ -128,19 +127,17 @@ interface PasskeyEnrollmentContext {
  * Enrollment context for OPAQUE password credentials.
  */
 interface OpaqueEnrollmentContext {
+  credentialVersion?: string | undefined;
   exportKey: Uint8Array;
   userId: string;
 }
 
 /**
- * Enrollment context for wallet (EIP-712) credentials.
+ * Enrollment context for a recovery key: the 32 bytes of entropy behind its
+ * 24 words.
  */
-interface WalletEnrollmentContext {
-  address: string;
-  chainId: number;
-  expiresAt: number;
-  signatureBytes: Uint8Array;
-  signedAt: number;
+interface RecoveryKeyEnrollmentContext {
+  recoveryKey: Uint8Array;
   userId: string;
 }
 
@@ -150,4 +147,4 @@ interface WalletEnrollmentContext {
 export type EnrollmentCredential =
   | { type: "passkey"; context: PasskeyEnrollmentContext }
   | { type: "opaque"; context: OpaqueEnrollmentContext }
-  | { type: "wallet"; context: WalletEnrollmentContext };
+  | { type: "recovery_key"; context: RecoveryKeyEnrollmentContext };

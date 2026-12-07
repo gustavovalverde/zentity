@@ -118,9 +118,9 @@ export const oidc4vciIssuedCredentials = sqliteTable(
   "oidc4vci_issued_credential",
   {
     id: text("id").primaryKey().default(defaultId),
-    userId: text("user_id")
-      .notNull()
-      .references(() => users.id, { onDelete: "cascade" }),
+    userId: text("user_id").references(() => users.id, {
+      onDelete: "cascade",
+    }),
     credentialConfigurationId: text("credential_configuration_id").notNull(),
     format: text("format").notNull(),
     statusListId: text("status_list_id").notNull(),

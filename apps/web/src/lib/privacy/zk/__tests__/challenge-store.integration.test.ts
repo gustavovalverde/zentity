@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // Mock server-only (no-op in test environment)
 vi.mock("server-only", () => ({}));
 
-import { resetDatabase } from "@/test-utils/db-test-utils";
+import { createTestUser, resetDatabase } from "@/test-utils/db-test-utils";
 
 import {
   consumeChallenge,
@@ -17,6 +17,8 @@ const HEX_NONCE_PATTERN = /^[0-9a-f]{32}$/;
 describe("challenge-store", () => {
   beforeEach(async () => {
     await resetDatabase();
+    await createTestUser({ id: "user-123" });
+    await createTestUser({ id: "user-1" });
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2025-01-15T12:00:00Z"));
   });

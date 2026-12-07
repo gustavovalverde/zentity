@@ -4,7 +4,7 @@ import {
   deriveKekFromOpaqueExport,
   deriveKekFromPrf,
   deriveKekFromRecoveryKey,
-  deriveKekFromWalletSignature,
+  deriveKekFromVaultKey,
   deriveRecoveryKeyVerifier,
   generatePrfSalt,
 } from "@/lib/privacy/credentials/derivation";
@@ -13,6 +13,8 @@ import {
   encryptAesGcm,
   hkdfBits,
 } from "@/lib/privacy/primitives/symmetric";
+
+const WALLET_EXPORT = /wallet|signature/i;
 
 describe("key-derivation", () => {
   describe("generatePrfSalt", () => {
@@ -171,62 +173,28 @@ describe("key-derivation", () => {
     });
   });
 
-  describe("deriveKekFromWalletSignature", () => {
-    it("derives deterministic KEK from same signature and userId", async () => {
-      const signatureBytes = new Uint8Array(65).fill(0x42);
-      const userId = "user-123";
+  describe("wallet signatures", () => {
+    // The size of a secp256k1 signature (r, s, v).
+    const signature = new Uint8Array(65).fill(0x42);
 
-      const kek1 = await deriveKekFromWalletSignature(signatureBytes, userId);
-      const kek2 = await deriveKekFromWalletSignature(signatureBytes, userId);
-
-      const testData = new TextEncoder().encode("test");
-      const encrypted = await encryptAesGcm(kek1, testData);
-      const decrypted = await decryptAesGcm(kek2, encrypted);
-
-      expect(decrypted).toEqual(testData);
-    });
-
-    it("derives different KEKs for different userIds with same signature", async () => {
-      const signatureBytes = new Uint8Array(65).fill(0x42);
-      const kek1 = await deriveKekFromWalletSignature(signatureBytes, "user-1");
-      const kek2 = await deriveKekFromWalletSignature(signatureBytes, "user-2");
-
-      const testData = new TextEncoder().encode("test");
-      const encrypted = await encryptAesGcm(kek1, testData);
-
-      await expect(decryptAesGcm(kek2, encrypted)).rejects.toThrow();
-    });
-
-    it("throws on signature not equal to 65 bytes", async () => {
-      const shortSignature = new Uint8Array(64).fill(0x42);
-      await expect(
-        deriveKekFromWalletSignature(shortSignature, "user-123")
-      ).rejects.toThrow("Wallet signature must be 65 bytes");
-    });
-
-    it("throws on empty signature", async () => {
-      const emptySignature = new Uint8Array(0);
-      await expect(
-        deriveKekFromWalletSignature(emptySignature, "user-123")
-      ).rejects.toThrow("Wallet signature must be 65 bytes");
-    });
-
-    it("throws on signature that is too long", async () => {
-      const longSignature = new Uint8Array(128).fill(0x42);
-      await expect(
-        deriveKekFromWalletSignature(longSignature, "user-123")
-      ).rejects.toThrow("Wallet signature must be 65 bytes");
-    });
-
-    it("produces non-extractable CryptoKey", async () => {
-      const signatureBytes = crypto.getRandomValues(new Uint8Array(65));
-      const kek = await deriveKekFromWalletSignature(
-        signatureBytes,
-        "user-123"
+    it("exports no wallet or signature derivation", async () => {
+      const exported = Object.keys(
+        await import("@/lib/privacy/credentials/derivation")
       );
+      expect(exported.filter((name) => WALLET_EXPORT.test(name))).toEqual([]);
+    });
 
-      expect(kek.extractable).toBe(false);
-      expect(kek.algorithm).toMatchObject({ name: "AES-GCM", length: 256 });
+    it.each([
+      ["passkey PRF", () => deriveKekFromPrf(signature, "user-123")],
+      ["OPAQUE", () => deriveKekFromOpaqueExport(signature, "user-123")],
+      ["recovery key", () => deriveKekFromRecoveryKey(signature, "user-123")],
+      ["vault key", () => deriveKekFromVaultKey(signature, "user-123")],
+      [
+        "recovery key verifier",
+        () => deriveRecoveryKeyVerifier(signature, "user-123"),
+      ],
+    ])("refuses a signature as %s input", async (_label, derive) => {
+      await expect(derive()).rejects.toThrow("got 65");
     });
   });
 
@@ -298,20 +266,6 @@ describe("key-derivation", () => {
       const encrypted = await encryptAesGcm(prfKek, testData);
 
       await expect(decryptAesGcm(opaqueKek, encrypted)).rejects.toThrow();
-    });
-
-    it("PRF and wallet KEKs differ for equivalent-sized inputs", async () => {
-      const input = new Uint8Array(32).fill(0x42);
-
-      const prfKek = await deriveKekFromPrf(input, "user-123");
-
-      const walletInput = new Uint8Array(65).fill(0x42);
-      const walletKek = await deriveKekFromWalletSignature(walletInput, "user");
-
-      const testData = new TextEncoder().encode("test");
-      const encrypted = await encryptAesGcm(prfKek, testData);
-
-      await expect(decryptAesGcm(walletKek, encrypted)).rejects.toThrow();
     });
 
     it("different info strings produce different keys from same input", async () => {

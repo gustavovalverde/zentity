@@ -83,6 +83,16 @@ export function computeInitialStep(
     return { step: "enrollment", context: defaultContext };
   }
 
+  if (details.chipVerified) {
+    return {
+      step: "method",
+      context: {
+        ...defaultContext,
+        missingProfileSecret: details.missingProfileSecret,
+      },
+    };
+  }
+
   // Has incomplete proofs (identity done but proofs failed) — retry from document
   if (details.hasIncompleteProofs || details.needsDocumentReprocessing) {
     return {

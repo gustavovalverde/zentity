@@ -361,11 +361,17 @@ export const attestationRouter = router({
         });
       }
 
+      const issuingRegistry = {
+        networkId: input.networkId,
+        chainId: network.chainId,
+        registryAddress: network.contracts.identityRegistry,
+      };
+      // Recheck the issuing registry before using a previous confirmation or expiry.
+      await ingestChainValidityEvents(issuingRegistry);
+
       if (
         await hasPendingWalletRevocation({
-          networkId: input.networkId,
-          chainId: network.chainId,
-          registryAddress: network.contracts.identityRegistry,
+          ...issuingRegistry,
           walletAddress: input.walletAddress,
         })
       ) {
@@ -375,14 +381,6 @@ export const attestationRouter = router({
             "A previous attestation for this wallet is still being revoked.",
         });
       }
-
-      const issuingRegistry = {
-        networkId: input.networkId,
-        chainId: network.chainId,
-        registryAddress: network.contracts.identityRegistry,
-      };
-      // Recheck the issuing registry before using a previous confirmation or expiry.
-      await ingestChainValidityEvents(issuingRegistry);
 
       const provider = createProvider(input.networkId);
 

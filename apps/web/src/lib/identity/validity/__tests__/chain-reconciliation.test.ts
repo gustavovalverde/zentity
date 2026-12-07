@@ -83,6 +83,7 @@ async function seedConfirmedAttestation(withDocument = false) {
     userId,
     method: "ocr",
     status: "verified",
+    verifiedAt: new Date().toISOString(),
   });
   await reconcileIdentityBundle(userId);
   if (withDocument) {

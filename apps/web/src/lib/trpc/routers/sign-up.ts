@@ -4,7 +4,7 @@ import { TRPCError } from "@trpc/server";
 import { createEmailVerificationToken } from "better-auth/api";
 import z from "zod";
 
-import { auth } from "@/lib/auth/auth-config";
+import { auth, runAuthWriteTransaction } from "@/lib/auth/auth-config";
 import { getAppOrigin } from "@/lib/auth/origin";
 import { isServiceAccountEmail } from "@/lib/auth/service-account";
 import { isUniqueConstraintError } from "@/lib/db/errors";
@@ -24,7 +24,7 @@ import { logError } from "@/lib/logging/error-logger";
 import { hashIdentifier } from "@/lib/observability/telemetry";
 
 import {
-  protectedProcedure,
+  browserSessionProcedure,
   requireRecoveryFactorChange,
   router,
 } from "../server";
@@ -60,7 +60,7 @@ async function sendSignUpVerificationEmail(userId: string): Promise<void> {
 }
 
 export const signUpRouter = router({
-  completeAccountCreation: protectedProcedure
+  completeAccountCreation: browserSessionProcedure
     .input(
       z
         .object({
@@ -126,7 +126,11 @@ export const signUpRouter = router({
 
       // Clean up stale anonymous users from previous incomplete signup attempts
       if (email) {
-        await deleteStaleAnonymousUserByEmail(email, ctx.userId);
+        await deleteStaleAnonymousUserByEmail(
+          email,
+          ctx.userId,
+          runAuthWriteTransaction
+        );
       }
 
       let identityUpdate: Promise<void>;

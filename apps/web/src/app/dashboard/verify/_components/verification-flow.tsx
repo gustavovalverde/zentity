@@ -5,6 +5,7 @@ import type {
   VerificationStep,
 } from "@/lib/identity/verification/steps";
 import type { CountryDocumentEntry } from "@/lib/identity/verification/zkpassport-registry";
+import type { VaultAccess } from "@/lib/privacy/secrets/vault-access";
 
 import { useRouter } from "next/navigation";
 import { useCallback } from "react";
@@ -25,7 +26,7 @@ interface VerificationFlowProps {
   hasPasskeys: boolean;
   hasPassword: boolean;
   initialStep: VerificationStep;
-  wallet: { address: string; chainId: number } | null;
+  vaultAccess: VaultAccess | null;
   zkPassportEnabled: boolean;
 }
 
@@ -44,7 +45,7 @@ export function VerificationFlow({
   documentOcrEnabled,
   hasPasskeys,
   hasPassword,
-  wallet,
+  vaultAccess,
   zkPassportEnabled,
 }: VerificationFlowProps) {
   const router = useRouter();
@@ -83,7 +84,7 @@ export function VerificationFlow({
           hasPassword={hasPassword}
           inline
           onComplete={handleEnrollmentComplete}
-          wallet={wallet}
+          vaultAccess={vaultAccess}
         />
       );
 
@@ -112,17 +113,10 @@ export function VerificationFlow({
       );
 
     case "liveness":
-      return (
-        <LivenessOrchestrator
-          onComplete={navigateToDashboard}
-          wallet={wallet}
-        />
-      );
+      return <LivenessOrchestrator onComplete={navigateToDashboard} />;
 
     case "passport-chip":
-      return (
-        <ZkPassportFlow onComplete={navigateToDashboard} wallet={wallet} />
-      );
+      return <ZkPassportFlow onComplete={navigateToDashboard} />;
 
     default: {
       const _exhaustive: never = stepper.currentStep;

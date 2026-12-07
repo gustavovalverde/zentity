@@ -1,11 +1,9 @@
 import { and, eq, inArray } from "drizzle-orm";
-import { KeyRound, Settings, TriangleAlert, User } from "lucide-react";
+import { KeyRound, Settings, User } from "lucide-react";
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 
 import { PageHeader } from "@/components/chrome/page-header";
-import { Web3Provider } from "@/components/providers/web3-provider";
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { configuredSocialProviders } from "@/lib/auth/auth-config";
 import { getCachedSession } from "@/lib/auth/session";
@@ -39,13 +37,12 @@ function parseDefaultTab(tab?: string): SettingsTab {
 export default async function SettingsPage({
   searchParams,
 }: Readonly<{
-  searchParams: Promise<{ error?: string; tab?: string; walletRisk?: string }>;
+  searchParams: Promise<{ error?: string; tab?: string }>;
 }>) {
   const headersObj = await headers();
   const session = await getCachedSession(headersObj);
   const params = await searchParams;
   const defaultTab = parseDefaultTab(params.tab);
-  const showWalletRiskNotice = params.walletRisk === "1";
 
   if (!session) {
     redirect("/sign-in");
@@ -88,31 +85,12 @@ export default async function SettingsPage({
       : [],
   ]);
 
-  const credentialSections = (
-    <>
-      <PasskeyManagementSection access={access} />
-      {hasPassword ? <OpaqueChangePasswordSection /> : <SetPasswordSection />}
-      <RecoveryKeySection access={access} />
-    </>
-  );
-
   return (
     <div className="space-y-6">
       <PageHeader
         description="Manage your account settings and security"
         title="Settings"
       />
-
-      {showWalletRiskNotice && (
-        <Alert variant="warning">
-          <TriangleAlert />
-          <AlertTitle>Wallet access can be fragile</AlertTitle>
-          <AlertDescription>
-            Wallet signatures may change across firmware or wallet app changes.
-            Add a backup passkey now.
-          </AlertDescription>
-        </Alert>
-      )}
 
       <Tabs className="w-full" defaultValue={defaultTab}>
         <TabsList className="grid w-full grid-cols-3">
@@ -137,13 +115,13 @@ export default async function SettingsPage({
             title="Authentication"
           />
           <VaultAccessNotice access={access} place="settings" />
-          {access?.wallet ? (
-            <Web3Provider cookies={headersObj.get("cookie")}>
-              {credentialSections}
-            </Web3Provider>
+          <PasskeyManagementSection access={access} />
+          {hasPassword ? (
+            <OpaqueChangePasswordSection />
           ) : (
-            credentialSections
+            <SetPasswordSection />
           )}
+          <RecoveryKeySection access={access} />
         </TabsContent>
 
         {/* PROFILE TAB - Your verified information */}

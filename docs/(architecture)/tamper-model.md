@@ -152,7 +152,7 @@ When using the NFC chip verification path:
 - **One-time proof session binding**: The server creates an `identity_verification_sessions` row before launching the mobile request. The row stores the expected query profile hash, stable proof scope, one-time proof binding, expiry, and consumption state. The submitted ZKPassport result must include `bind.custom_data` equal to that proof binding. Missing, expired, consumed, wrong-profile, or wrong-binding sessions are rejected before proof verification.
 - **Synthetic liveness**: A liveness score of 1.0 is assigned server-side because NFC chip challenge-response proves physical possession of the document. No face match or gesture-based liveness is performed.
 - **Dev mode**: Development and test environments accept proofs without full cryptographic checks. Production enforces strict verification; this relaxation must never be enabled in production.
-- **Vault-only re-verification**: When a chip-verified user's profile secret storage failed (dialog dismissed, credential expired), they can re-submit the same passport to retrieve disclosed PII for vault storage. The re-verify path enforces three constraints: proofs are re-verified, the nullifier must match the existing verification's unique identifier (prevents different-passport substitution), and no new verification record, signed claim, or FHE encryption is created (existing artifacts are reused).
+- **Vault and FHE recovery**: A chip-verified user can re-submit the same passport when the profile secret is missing or FHE encryption is incomplete for the enrolled key. The server verifies fresh, session-bound proofs and requires the nullifier to match the existing verification. It reuses the saved verification and signed claim. It returns the verified disclosures for vault storage and encrypts any missing FHE attributes under the enrolled key.
 
 ---
 
@@ -175,11 +175,11 @@ tag = HMAC-SHA256(key, encodeAad([userId, attributeType]) || ciphertext)
 
 The tag is verified with timing-safe comparison on every read. A tampered or substituted ciphertext is rejected before it can be used for any computation. The `encodeAad` function uses length-prefixed encoding to prevent concatenation collisions.
 
-### FHE Public Key Fingerprint
+### FHE Public Bundle Fingerprint
 
-**Threat:** A malicious server replaces the stored FHE public key with one it controls, so all subsequent FHE computations use the attacker's key.
+**Threat:** Registration substitutes either the FHE public key or its evaluation key.
 
-**Control:** A SHA-256 fingerprint of the public key is computed client-side at keygen time and stored in the secret's metadata. On every load, the fingerprint is recomputed and compared against the stored value. A mismatch throws before the key can be used. The public key itself lives inside the AES-GCM encrypted blob (tamper-proof via AAD), so the fingerprint is a second-layer check that catches metadata-level substitution.
+**Control:** The browser declares a digest of both keys when storing the vault. The web route and FHE service compare the submitted bundle with that digest. The internal reservation authenticates the digest, registration ID, and expiration. The server cannot see the private key in the encrypted vault.
 
 ### Secret Blob Client Hash
 
@@ -187,7 +187,7 @@ The tag is verified with timing-safe comparison on every read. A tampered or sub
 
 **Control:** The blob SHA-256 hash is computed client-side before upload and stored via a separate endpoint. On download, the client verifies the blob against this client-asserted hash. The enrollment/complete endpoint cross-validates the client hash against the server's upload record to catch buggy clients. AES-GCM authenticated encryption remains the primary integrity boundary; the client hash is defense-in-depth.
 
-A stored secret is never rewritten in place. The upload endpoint refuses a secret id that any account already stores, and `secrets.storeSecret` refuses to write the vault root under its existing id: a new vault key is stored under a new id, through the vault root replacement rule, and a new credential is added with `secrets.addWrapper`.
+A stored secret is never rewritten in place. The upload endpoint refuses a secret ID that any account already stores. When a vault root already exists, `secrets.storeSecret` refuses to store another. To generate a new vault key, reset the vault and enroll again. To add a credential to the current vault, use `secrets.addWrapper`.
 
 ### JWKS Private Key Encryption at Rest
 
@@ -209,13 +209,11 @@ The previous sections addressed data integrity at the proof and storage layers. 
 
 The controls in this section prevent two categories of attack: duplicate identity registration (Sybil) and unauthorized privilege escalation through consent manipulation. Both exploit the binding between a user account and the claims associated with it.
 
-### Credential Binding Commitment Admission
+### Vault Binding Commitment
 
-**Threat:** A signed-in user registers an arbitrary `base_commitment` and later uses it to satisfy identity-binding proof checks without proving that the commitment came from the credential that protects their FHE key material.
+**Threat:** A later wrapper change replaces the commitment used to verify identity-binding proofs for the same vault.
 
-**Control:** Identity-binding commitments are stored in `credential_binding_commitments`, not on `secret_wrappers`. The only admission path is `credentialBindings.register`, which requires a fresh authentication context for the same credential kind (or, for a passkey, its registration by the same user within the freshness window) and an existing FHE key wrapper for the same user, secret, credential ID, and KEK source. Removing a credential from the vault, or resetting the password, revokes its commitment. The ZK verifier reads active credential binding commitments from this table when validating the circuit's public `base_commitment`.
-
-Secret wrappers remain key-custody records only. They should not grow proof-admission fields.
+**Control:** The server records one binding commitment on the FHE root at creation. ZK verification compares the public `base_commitment` to that value. Wrapper changes retain the commitment. Resetting the vault removes it with the root.
 
 ### Sybil and Duplicate Identity Prevention
 

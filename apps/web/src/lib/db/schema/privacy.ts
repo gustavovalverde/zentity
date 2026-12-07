@@ -9,7 +9,7 @@ import {
   uniqueIndex,
 } from "drizzle-orm/sqlite-core";
 
-import { isoTimestampNow, users } from "./auth";
+import { accounts, isoTimestampNow, passkeys, users } from "./auth";
 
 export const proofSessions = sqliteTable(
   "proof_sessions",
@@ -136,7 +136,7 @@ export const zkChallenges = sqliteTable(
         onDelete: "cascade",
       }
     ),
-    userId: text("user_id"),
+    userId: text("user_id").references(() => users.id, { onDelete: "cascade" }),
     msgSender: text("msg_sender"),
     audience: text("audience"),
     createdAt: integer("created_at").notNull(),
@@ -203,10 +203,15 @@ export const encryptedSecrets = sqliteTable(
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
     secretType: text("secret_type").notNull(),
-    encryptedBlob: text("encrypted_blob").notNull(),
-    blobRef: text("blob_ref"),
-    blobHash: text("blob_hash"),
-    blobSize: integer("blob_size"),
+    blobRef: text("blob_ref").notNull(),
+    blobHash: text("blob_hash").notNull(),
+    blobSize: integer("blob_size").notNull(),
+    bindingCommitment: text("binding_commitment"),
+    vaultSigningPublicKey: text("vault_signing_public_key"),
+    wrapperVersion: integer("wrapper_version").notNull().default(0),
+    fheRegistrationId: text("fhe_registration_id").unique(),
+    fheBundleFingerprint: text("fhe_bundle_fingerprint"),
+    registeredFheKeyId: text("registered_fhe_key_id"),
     metadata: text("metadata", { mode: "json" }).$type<
       Record<string, unknown>
     >(),
@@ -219,11 +224,48 @@ export const encryptedSecrets = sqliteTable(
   (table) => [
     index("idx_encrypted_secrets_user_id").on(table.userId),
     index("idx_encrypted_secrets_type").on(table.secretType),
+    index("idx_encrypted_secrets_blob_ref").on(table.blobRef),
     uniqueIndex("encrypted_secrets_user_secret_type_unique").on(
       table.userId,
       table.secretType
     ),
   ]
+);
+
+export const fheKeyRetirements = sqliteTable(
+  "fhe_key_retirements",
+  {
+    keyId: text("key_id").primaryKey(),
+    createdAt: text("created_at").notNull().default(isoTimestampNow),
+    nextAttemptAt: integer("next_attempt_at").notNull().default(0),
+    attempts: integer("attempts").notNull().default(0),
+  },
+  (table) => [index("idx_fhe_retirement_attempt").on(table.nextAttemptAt)]
+);
+
+export const retiredSecretBlobs = sqliteTable(
+  "retired_secret_blobs",
+  {
+    secretId: text("secret_id").primaryKey(),
+    nextAttemptAt: integer("next_attempt_at").notNull().default(0),
+    attempts: integer("attempts").notNull().default(0),
+  },
+  (table) => [index("idx_retired_blob_attempt").on(table.nextAttemptAt)]
+);
+
+export const pendingSecretUploads = sqliteTable(
+  "pending_secret_uploads",
+  {
+    secretId: text("secret_id").primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    uploadId: text("upload_id").notNull(),
+    uploadedAt: integer("uploaded_at").notNull(),
+    blobHash: text("blob_hash"),
+    blobSize: integer("blob_size"),
+  },
+  (table) => [index("idx_pending_secret_uploads_age").on(table.uploadedAt)]
 );
 
 export const secretWrappers = sqliteTable(
@@ -239,6 +281,11 @@ export const secretWrappers = sqliteTable(
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
     credentialId: text("credential_id").notNull(),
+    credentialVersion: text("credential_version"),
+    passkeyId: text("passkey_id").references(() => passkeys.id),
+    passwordAccountId: text("password_account_id").references(
+      () => accounts.id
+    ),
     wrappedDek: text("wrapped_dek").notNull(),
     prfSalt: text("prf_salt"),
     kekSource: text("kek_source").notNull().default("prf"),
@@ -256,41 +303,10 @@ export const secretWrappers = sqliteTable(
   (table) => [
     index("idx_secret_wrappers_user_id").on(table.userId),
     index("idx_secret_wrappers_credential_id").on(table.credentialId),
+    index("idx_secret_wrappers_passkey").on(table.passkeyId),
+    index("idx_secret_wrappers_password").on(table.passwordAccountId),
     index("idx_secret_wrappers_kek_source").on(table.kekSource),
     uniqueIndex("secret_wrappers_secret_credential_unique").on(
-      table.secretId,
-      table.credentialId
-    ),
-  ]
-);
-
-export const credentialBindingCommitments = sqliteTable(
-  "credential_binding_commitments",
-  {
-    id: text("id")
-      .primaryKey()
-      .$defaultFn(() => crypto.randomUUID()),
-    secretId: text("secret_id")
-      .notNull()
-      .references(() => encryptedSecrets.id, { onDelete: "cascade" }),
-    userId: text("user_id")
-      .notNull()
-      .references(() => users.id, { onDelete: "cascade" }),
-    credentialId: text("credential_id").notNull(),
-    credentialKind: text("credential_kind", {
-      enum: ["passkey", "opaque", "wallet"],
-    }).notNull(),
-    commitment: text("commitment").notNull(),
-    authContextId: text("auth_context_id"),
-    createdAt: text("created_at").notNull().default(isoTimestampNow),
-    revokedAt: text("revoked_at"),
-  },
-  (table) => [
-    index("idx_credential_binding_commitments_user_id").on(table.userId),
-    index("idx_credential_binding_commitments_credential_id").on(
-      table.credentialId
-    ),
-    uniqueIndex("credential_binding_secret_credential_unique").on(
       table.secretId,
       table.credentialId
     ),
@@ -320,8 +336,3 @@ export type NewEncryptedSecret = typeof encryptedSecrets.$inferInsert;
 
 export type SecretWrapperRecord = typeof secretWrappers.$inferSelect;
 export type NewSecretWrapper = typeof secretWrappers.$inferInsert;
-
-export type CredentialBindingCommitmentRecord =
-  typeof credentialBindingCommitments.$inferSelect;
-export type NewCredentialBindingCommitment =
-  typeof credentialBindingCommitments.$inferInsert;

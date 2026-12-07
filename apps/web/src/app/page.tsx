@@ -42,10 +42,9 @@ export default function Home() {
           </h1>
           <p className="mt-6 text-lg text-muted-foreground leading-8">
             Prove who you are without revealing your personal data. Zentity uses
-            passkey, password, or wallet authentication and key custody,
-            zero-knowledge proofs, fully homomorphic encryption, and
-            cryptographic commitments to verify your identity while keeping your
-            information private.
+            passkeys, passwords, or wallets for sign-in and keeps your data in
+            an encrypted vault that you open with a passkey, password, or
+            recovery key.
           </p>
 
           <Alert className="mt-8 text-left" variant="warning">
