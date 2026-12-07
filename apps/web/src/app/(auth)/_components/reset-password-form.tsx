@@ -12,6 +12,7 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import {
   Field,
+  FieldDescription,
   FieldError,
   FieldGroup,
   FieldLabel,
@@ -140,7 +141,8 @@ export function ResetPasswordForm({ token }: Readonly<ResetPasswordFormProps>) {
       setError(null);
 
       try {
-        const words = recoveryWords.trim();
+        const words =
+          vault?.recoveryWrappedDek && !vaultKey ? recoveryWords.trim() : "";
         const key = words ? parseRecoveryKey(words) : null;
         if (words && !key) {
           throw new Error("Enter all 24 words of your recovery key.");
@@ -156,7 +158,7 @@ export function ResetPasswordForm({ token }: Readonly<ResetPasswordFormProps>) {
               exportKey,
               version
             );
-        } else if (vault && key) {
+        } else if (vault?.recoveryWrappedDek && key) {
           prepareWrapper = (exportKey, version) =>
             rewrapVaultForPasswordReset(vault, key, exportKey, version);
         }
@@ -247,9 +249,8 @@ export function ResetPasswordForm({ token }: Readonly<ResetPasswordFormProps>) {
       {vault?.passwordConnected && !vaultKey && (
         <Alert>
           <AlertDescription>
-            An email reset can change your sign-in password. Your encrypted data
-            stays locked until you open it with your recovery key or a connected
-            passkey, or reset the vault and start over.
+            An email-only reset changes your sign-in password. Your encrypted
+            data stays locked until you open it or reset the vault.
           </AlertDescription>
         </Alert>
       )}
@@ -270,6 +271,7 @@ export function ResetPasswordForm({ token }: Readonly<ResetPasswordFormProps>) {
         <Field>
           <FieldLabel htmlFor={recoveryKeyId}>Recovery key</FieldLabel>
           <Textarea
+            aria-describedby={`${recoveryKeyId}-description`}
             autoComplete="off"
             disabled={isLoading}
             id={recoveryKeyId}
@@ -277,6 +279,10 @@ export function ResetPasswordForm({ token }: Readonly<ResetPasswordFormProps>) {
             spellCheck={false}
             value={recoveryWords}
           />
+          <FieldDescription id={`${recoveryKeyId}-description`}>
+            Enter the 24 words to connect your new password to your encrypted
+            data.
+          </FieldDescription>
         </Field>
       )}
 

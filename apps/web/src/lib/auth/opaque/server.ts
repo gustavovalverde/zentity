@@ -807,7 +807,9 @@ export const opaque = (options: OpaquePluginOptions) => {
                     secretId: root.id,
                     userId: verification.value,
                     wrapperVersion: root.wrapperVersion,
-                    recoveryWrappedDek: recovery?.wrappedDek ?? null,
+                    recoveryWrappedDek: recovery?.verifierHash
+                      ? recovery.wrappedDek
+                      : null,
                     passwordConnected: Boolean(
                       passwordWrapper &&
                         passwordWrapper.credentialVersion ===

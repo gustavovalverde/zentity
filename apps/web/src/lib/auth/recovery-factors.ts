@@ -1192,8 +1192,15 @@ async function afterPasskeyRegistration(ctx: HookCtx) {
 export const LAST_PASSKEY_MESSAGE =
   "Add another passkey before you remove this one.";
 
+interface AllowedPasskeyRemoval {
+  allowed: true;
+  mayRemoveLast: boolean;
+  passkeyId: string;
+  undo: SessionRecord | null;
+}
+
 type PasskeyRemovalDecision =
-  | { allowed: true; mayRemoveLast: boolean; undo: SessionRecord | null }
+  | AllowedPasskeyRemoval
   | { allowed: false; reason: "last_passkey" | "reverification_required" };
 
 /**
@@ -1241,7 +1248,12 @@ export async function checkPasskeyRemoval(
       ).filter((record) => record.value.passkeyId === target.id)
     : [];
   if (ownEnrollment) {
-    return { allowed: true, mayRemoveLast: true, undo: ownEnrollment };
+    return {
+      allowed: true,
+      mayRemoveLast: true,
+      passkeyId: target.id,
+      undo: ownEnrollment,
+    };
   }
   const decision = await checkRecoveryFactorChange(
     {
@@ -1260,7 +1272,35 @@ export async function checkPasskeyRemoval(
   if (!decision.allowed) {
     return { allowed: false, reason: "reverification_required" };
   }
-  return { allowed: true, mayRemoveLast, undo: null };
+  return { allowed: true, mayRemoveLast, passkeyId: target.id, undo: null };
+}
+
+export async function deleteOwnedPasskey(
+  userId: string,
+  { passkeyId, mayRemoveLast, undo }: AllowedPasskeyRemoval,
+  tx: DbExecutor
+): Promise<boolean> {
+  const anotherPasskey = tx
+    .select({ id: passkeys.id })
+    .from(passkeys)
+    .where(and(eq(passkeys.userId, userId), ne(passkeys.id, passkeyId)));
+  const result = await tx
+    .delete(passkeys)
+    .where(
+      and(
+        eq(passkeys.id, passkeyId),
+        eq(passkeys.userId, userId),
+        mayRemoveLast ? undefined : exists(anotherPasskey)
+      )
+    )
+    .run();
+  if (result.rowsAffected !== 1) {
+    return false;
+  }
+  if (undo) {
+    await tx.delete(verifications).where(eq(verifications.id, undo.id)).run();
+  }
+  return true;
 }
 
 const pendingPasskeyRemoval = defineRequestState<{
@@ -1352,28 +1392,8 @@ export async function persistPasskeyRemoval(passkeyId: string) {
         : reverificationRequired();
     }
     await requireDetachedVaultCredential(userId, target.credentialId, tx);
-    const anotherPasskey = tx
-      .select({ id: passkeys.id })
-      .from(passkeys)
-      .where(and(eq(passkeys.userId, userId), ne(passkeys.id, passkeyId)));
-    const result = await tx
-      .delete(passkeys)
-      .where(
-        and(
-          eq(passkeys.id, passkeyId),
-          eq(passkeys.userId, userId),
-          decision.mayRemoveLast ? undefined : exists(anotherPasskey)
-        )
-      )
-      .run();
-    if (result.rowsAffected !== 1) {
+    if (!(await deleteOwnedPasskey(userId, decision, tx))) {
       throw lastPasskeyError();
-    }
-    if (decision.undo) {
-      await tx
-        .delete(verifications)
-        .where(eq(verifications.id, decision.undo.id))
-        .run();
     }
   });
   await pendingNotice.set({ notice: "passkey_removed", userId });

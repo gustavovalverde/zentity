@@ -15,7 +15,11 @@ import { z } from "zod";
 
 import { auth } from "@/lib/auth/auth-config";
 import { getAuthenticationStateBySessionId } from "@/lib/auth/auth-context";
-import { notifyRecoveryFactorChange } from "@/lib/auth/recovery-factors";
+import {
+  deleteOwnedPasskey,
+  LAST_PASSKEY_MESSAGE,
+  notifyRecoveryFactorChange,
+} from "@/lib/auth/recovery-factors";
 import { clearVaultFheRegistration } from "@/lib/db/queries/identity";
 import {
   deleteVaultSecrets,
@@ -24,7 +28,7 @@ import {
   getSecretWrappersBySecretId,
   retireStoredSecretBlobs,
 } from "@/lib/db/queries/privacy";
-import { accounts, passkeys } from "@/lib/db/schema/auth";
+import { accounts } from "@/lib/db/schema/auth";
 import {
   encryptedSecrets,
   type SecretWrapperRecord,
@@ -532,8 +536,10 @@ export const secretsRouter = router({
           });
         }
       }
-      const { wrapperVersion } = await runSecretBlobTransaction((tx) =>
-        changeVaultWrapper(
+      const { wrapperVersion } = await runSecretBlobTransaction((tx) => {
+        let passkeyRemoval: Awaited<ReturnType<typeof requirePasskeyRemoval>> =
+          null;
+        return changeVaultWrapper(
           tx,
           ctx.userId,
           { remove: input.credentialId },
@@ -541,9 +547,14 @@ export const secretsRouter = router({
             kind: "browser_session",
             sessionId: ctx.session.session.id,
             authorize: async (factor, credentialId) => {
-              await requireRecoveryFactorChange(ctx, factor, tx);
               if (factor === "passkey") {
-                await requirePasskeyRemoval(ctx, credentialId, tx);
+                passkeyRemoval = await requirePasskeyRemoval(
+                  ctx,
+                  credentialId,
+                  tx
+                );
+              } else {
+                await requireRecoveryFactorChange(ctx, factor, tx);
               }
             },
           },
@@ -580,23 +591,19 @@ export const secretsRouter = router({
                       )
                       .run();
                   } else if (
-                    input.credentialId !== RECOVERY_KEY_CREDENTIAL_ID
+                    passkeyRemoval &&
+                    !(await deleteOwnedPasskey(ctx.userId, passkeyRemoval, tx))
                   ) {
-                    await tx
-                      .delete(passkeys)
-                      .where(
-                        and(
-                          eq(passkeys.userId, ctx.userId),
-                          eq(passkeys.credentialID, input.credentialId)
-                        )
-                      )
-                      .run();
+                    throw new TRPCError({
+                      code: "BAD_REQUEST",
+                      message: LAST_PASSKEY_MESSAGE,
+                    });
                   }
                 }
               : undefined,
           }
-        )
-      );
+        );
+      });
       if (input.credentialId === RECOVERY_KEY_CREDENTIAL_ID) {
         await notifyRecoveryFactorChange({
           notice: "recovery_key_removed",

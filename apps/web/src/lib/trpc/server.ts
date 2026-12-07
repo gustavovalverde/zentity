@@ -665,7 +665,7 @@ export async function requirePasskeyRemoval(
   ctx: RecoveryFactorChangeContext,
   credentialId: string,
   executor?: DbExecutor
-): Promise<void> {
+) {
   const decision = await checkPasskeyRemoval(
     {
       passkey: { credentialId },
@@ -676,11 +676,12 @@ export async function requirePasskeyRemoval(
   );
   if (!decision) {
     await requireRecoveryFactorChange(ctx, "passkey", executor);
-    return;
+    return null;
   }
   if (!decision.allowed) {
     throw decision.reason === "last_passkey"
       ? new TRPCError({ code: "BAD_REQUEST", message: LAST_PASSKEY_MESSAGE })
       : reverificationRequired();
   }
+  return decision;
 }

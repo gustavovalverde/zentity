@@ -147,7 +147,8 @@ function sessionFrom(response: Response, sessionId: string): TestSession {
 
 async function passkeySignIn(
   authenticator: TestAuthenticator,
-  userVerified: boolean
+  userVerified: boolean,
+  previousCookie?: string
 ): Promise<TestSession> {
   const options = await auth.handler(
     new Request(`${AUTH}/passkey/generate-authenticate-options`)
@@ -161,7 +162,9 @@ async function passkeySignIn(
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        cookie: challengeCookie,
+        cookie: previousCookie
+          ? `${previousCookie}; ${challengeCookie}`
+          : challengeCookie,
         origin: APP,
       },
       body: JSON.stringify({
@@ -1512,6 +1515,70 @@ describe("recovery factor changes on an account without a passkey", () => {
     }
   );
 
+  it("erases an anonymous password vault when its browser signs in to another account", async () => {
+    const anonymousId = await createTestUser();
+    await db
+      .update(users)
+      .set({ isAnonymous: true })
+      .where(eq(users.id, anonymousId))
+      .run();
+    const anonymous = await sessionSignedInWith(anonymousId, "opaque");
+    expect((await setPassword(anonymous.cookie)).status).toBe(200);
+    const rootId = await createVault(anonymousId);
+    await addPasswordWrapper(anonymousId, rootId);
+
+    const otherId = await createTestUser();
+    const authenticator = await new TestAuthenticator().register(otherId);
+    const signedIn = await passkeySignIn(authenticator, true, anonymous.cookie);
+
+    expect(await userExists(anonymousId)).toBe(false);
+    expect(await vaultRootId(anonymousId)).toBeUndefined();
+    expect(await wrapperIds(rootId)).toEqual([]);
+    expect(await providerIds(anonymousId)).toEqual([]);
+    await expect(
+      db.select().from(sessions).where(eq(sessions.userId, anonymousId)).all()
+    ).resolves.toEqual([]);
+    await expect(
+      db
+        .select({ userId: sessions.userId })
+        .from(sessions)
+        .where(eq(sessions.id, signedIn.sessionId))
+        .get()
+    ).resolves.toEqual({ userId: otherId });
+  });
+
+  it("offers a recovery wrapper for password reset only while its verifier is live", async () => {
+    const userId = await createTestUser();
+    const session = await sessionSignedInWith(userId, "opaque");
+    expect((await setPassword(session.cookie)).status).toBe(200);
+    const { rootId } = await createVaultWithVerifier(userId);
+    await addPasswordWrapper(userId, rootId);
+    const token = await passwordResetToken(userId);
+
+    const inspect = async () => {
+      const response = await post("/password-reset/opaque/vault", { token });
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    await expect(inspect()).resolves.toMatchObject({
+      vault: { passwordConnected: true, recoveryWrappedDek: WRAPPED_DEK },
+    });
+    await db
+      .update(secretWrappers)
+      .set({ verifierHash: null })
+      .where(
+        and(
+          eq(secretWrappers.secretId, rootId),
+          eq(secretWrappers.credentialId, "recovery_key")
+        )
+      )
+      .run();
+    await expect(inspect()).resolves.toMatchObject({
+      vault: { passwordConnected: true, recoveryWrappedDek: null },
+    });
+    expect(await wrapperIds(rootId)).toContain("recovery_key");
+  });
+
   it("keeps the vault when Better Auth refuses a stale session's deletion", async () => {
     const userId = await createTestUser({
       email: "owner@example.com",
@@ -2588,6 +2655,69 @@ describe("adding a passkey", () => {
       expect(response.status).toBe(200);
       expect(await enrollmentMethods(userId)).toContain("account_recovery");
     });
+
+    it.each(["account recovery", "six-minute-old passkey confirmation"])(
+      "lets the same session undo its connected replacement after %s",
+      async (method) => {
+        await addSettledPassword(userId);
+        const session =
+          method === "account recovery"
+            ? await magicLinkSignIn(email)
+            : await passkeySignIn(authenticator, true);
+        if (method === "account recovery") {
+          await verifyPasswordInSession(userId, session);
+        }
+        const { authenticator: replacement, response } =
+          await registerPasskey(session);
+        expect(response.status).toBe(200);
+        const secretId = await createVault(userId);
+        const caller = secrets(userId, session);
+        const wrapper = {
+          secretId,
+          credentialId: replacement.credentialId,
+          kekSource: "prf" as const,
+          wrappedDek: WRAPPED_DEK,
+          prfSalt: PRF_SALT,
+        };
+        await caller.addWrapper({
+          ...wrapper,
+          proof: await fixtureProof(wrapper),
+        });
+        if (method === "account recovery") {
+          const denied = await registerPasskey(session);
+          expect(await refusal(denied.response)).toEqual(REFUSED);
+        } else {
+          await db
+            .update(authenticationContexts)
+            .set({
+              authenticatedAt: new Date(Date.now() - SIX_MINUTES_MS),
+            })
+            .where(
+              eq(authenticationContexts.sourceSessionId, session.sessionId)
+            )
+            .run();
+        }
+        const removal = {
+          secretId,
+          credentialId: replacement.credentialId,
+          deleteCredential: true,
+        };
+        await expect(
+          caller.removeCredential({
+            ...removal,
+            proof: await fixtureProof(removal, 1),
+          })
+        ).resolves.toMatchObject({ success: true });
+        expect(await passkeyCount(userId)).toBe(1);
+        expect(await wrapperIds(secretId)).not.toContain(
+          replacement.credentialId
+        );
+        if (method === "account recovery") {
+          expect((await registerPasskey(session)).response.status).toBe(200);
+          expect(await passkeyCount(userId)).toBe(2);
+        }
+      }
+    );
 
     it("keeps one established passkey after two concurrent deletions", async () => {
       const second = await new TestAuthenticator().register(userId);

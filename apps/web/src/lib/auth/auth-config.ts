@@ -2318,10 +2318,7 @@ export const auth = betterAuth({
         });
       }
 
-      if (
-        ctx.path === "/admin/remove-user" ||
-        ctx.path === "/delete-anonymous-user"
-      ) {
+      if (ctx.path === "/admin/remove-user") {
         const { eraseUser } = await import("@/lib/db/queries/auth");
         // The plugin validates the caller before invoking these adapter methods.
         // Leave session deletion to the same transaction as the user erase.
@@ -2482,6 +2479,23 @@ export const auth = betterAuth({
     }),
     anonymous({
       emailDomainName: ANONYMOUS_EMAIL_DOMAIN,
+      disableDeleteAnonymousUser: true,
+      onLinkAccount: async ({ anonymousUser, newUser }) => {
+        if (
+          anonymousUser.user.id === newUser.user.id ||
+          newUser.user.isAnonymous
+        ) {
+          return;
+        }
+        const { eraseUser } = await import("@/lib/db/queries/auth");
+        await eraseUser(anonymousUser.user.id, runAuthWriteTransaction).catch(
+          (error: unknown) =>
+            logError(error, {
+              userId: anonymousUser.user.id,
+              operation: "anonymous-post-link-erasure",
+            })
+        );
+      },
     }),
     magicLink({
       sendMagicLink: async ({ email, url }) => {

@@ -1,4 +1,4 @@
-import { AlertCircle, LockKeyhole } from "lucide-react";
+import { AlertCircle } from "lucide-react";
 import Link from "next/link";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -58,18 +58,9 @@ export default async function ResetPasswordPage({
     <Card className="w-full max-w-md">
       <CardHeader className="text-center">
         <CardTitle className="text-2xl">Reset Password</CardTitle>
-        <CardDescription>Enter your new password below</CardDescription>
+        <CardDescription>A new password restores sign-in.</CardDescription>
       </CardHeader>
       <CardContent className="space-y-6">
-        <Alert>
-          <LockKeyhole />
-          <AlertDescription>
-            A new password restores sign-in. If the current password opens your
-            encrypted data, use your recovery key to connect the new password
-            during the reset. A vault protected by a passkey may also require
-            sign-in confirmation.
-          </AlertDescription>
-        </Alert>
         <ResetPasswordForm token={token} />
         <div className="mt-6 text-center text-muted-foreground text-sm">
           Remember your password?{" "}

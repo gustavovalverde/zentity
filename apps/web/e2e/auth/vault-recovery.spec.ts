@@ -298,6 +298,9 @@ async function resetPassword(
   });
   if (expectLocked) {
     await expect(page.getByText(RESET_LOCK_NOTICE)).toBeVisible();
+    await expect(page.getByLabel("Recovery key", { exact: true })).toHaveCount(
+      0
+    );
   }
   if (recoveryWords) {
     await page.getByLabel("Recovery key").fill(recoveryWords);
@@ -403,6 +406,32 @@ test.describe("Vault recovery", () => {
     await page.context().clearCookies();
     await resetPassword(page, email, undefined, true);
     await expect(page.getByText(DATA_LOCKED)).toBeVisible();
+  });
+
+  test("offers an email-only reset after the recovery key has been spent", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    const { email, password } = await createPasswordVaultUser(page, {
+      firstName: "Spent Recovery Key",
+    });
+    await page.goto("/dashboard/settings");
+    await page.getByRole("button", { name: CREATE_RECOVERY_KEY }).click();
+    await unlockWithPassword(page, password);
+    await saveRecoveryKey(page);
+    await withDatabase(async (db) => {
+      const result = await db.execute({
+        sql: "UPDATE secret_wrappers SET verifier_hash = NULL WHERE credential_id = 'recovery_key' AND user_id = (SELECT id FROM user WHERE email = ?)",
+        args: [email],
+      });
+      expect(result.rowsAffected).toBe(1);
+    });
+
+    await page.context().clearCookies();
+    await resetPassword(page, email, undefined, true);
+    await expect(
+      page.getByRole("button", { name: USE_RECOVERY_KEY })
+    ).toBeVisible();
   });
 
   test("uses a connected passkey to change a forgotten vault password", async ({
