@@ -710,6 +710,63 @@ describe("registrar state reconciliation", () => {
     ).resolves.toBeUndefined();
   });
 
+  it("purges a superseded detached issuance while a receipt is unavailable", async () => {
+    const { userId, attestationId } = await seedConfirmedAttestation();
+    const rpc = registrarHarness(11_155_111);
+    await submitRegistrarCall(rpc.client, wallet, 10n, {
+      to: registry,
+      data: "0x01",
+    });
+    rpc.finalize();
+    await deleteIdentityData(userId);
+    await db
+      .update(blockchainAttestations)
+      .set({ status: "superseded" })
+      .where(eq(blockchainAttestations.id, attestationId))
+      .run();
+    rpc.readContract.mockResolvedValue(8n);
+    const receipt = vi.mocked(rpc.client.getTransactionReceipt);
+    receipt.mockRejectedValueOnce(new Error("receipt unavailable"));
+    const pass = () =>
+      reconcileRegistryAccount(
+        rpc.client,
+        { number: 10n, hash },
+        {
+          registryAddress: registry,
+          walletAddress: wallet,
+          networkId: "confidential_sepolia",
+        }
+      );
+    const result = await pass().catch((error: unknown) => error);
+    await expect(
+      db
+        .select()
+        .from(blockchainAttestations)
+        .where(eq(blockchainAttestations.id, attestationId))
+        .get()
+    ).resolves.toBeUndefined();
+    expect(result).toBeNull();
+    expect(receipt).toHaveBeenCalledBefore(rpc.readContract);
+    const pending = await db.select().from(registrarTransactions).get();
+    expect(pending).toMatchObject({
+      settledAt: null,
+      recoveryRetryAfter: expect.any(Number),
+    });
+    expect(pending?.recoveryRetryAfter).toBeGreaterThan(Date.now());
+
+    await pass();
+    expect(receipt).toHaveBeenCalledOnce();
+    expect(rpc.readContract).toHaveBeenCalledTimes(2);
+    expect(rpc.signed).toHaveLength(1);
+
+    await db.update(registrarTransactions).set({ recoveryRetryAfter: 0 }).run();
+    await pass();
+    expect(receipt).toHaveBeenCalledTimes(2);
+    expect(await db.select().from(registrarTransactions).get()).toMatchObject({
+      settlementOutcome: "success",
+    });
+  });
+
   it("purges a detached issuance after a successor generation owns the mirror", async () => {
     const { userId, attestationId } = await seedConfirmedAttestation();
     await db
@@ -999,13 +1056,24 @@ describe("registrar state reconciliation", () => {
         new Error(failure === "transport" ? "HTTP 503" : "InvalidMintId")
       );
     }
-    await expect(submit()).rejects.toThrow();
+    const recoveryFailed = failure === "another call's settlement";
+    if (recoveryFailed) {
+      await expect(submit()).resolves.toBeNull();
+      expect(await db.select().from(registrarTransactions).get()).toMatchObject(
+        {
+          settledAt: null,
+          recoveryRetryAfter: expect.any(Number),
+        }
+      );
+    } else {
+      await expect(submit()).rejects.toThrow();
+    }
     expect(
       await db.select().from(registrarMintReservations).get()
     ).toMatchObject({
       status: "pending",
       failureReason: null,
-      retryAfter: expect.any(Number),
+      retryAfter: recoveryFailed ? null : expect.any(Number),
     });
     if (failure === "transport") {
       const prepared = prepare.mock.calls.length;
@@ -1197,7 +1265,10 @@ describe("registrar state reconciliation", () => {
     );
     await expect(
       reconcileRegistrarAccount(rpc.client, wallet, 22n, call)
-    ).rejects.toThrow("replacement broadcast interrupted");
+    ).resolves.toBeNull();
+    await reconcileRegistrarAccount(rpc.client, wallet, 23n, call);
+    expect(rpc.send).toHaveBeenCalledTimes(2);
+    await db.update(registrarTransactions).set({ recoveryRetryAfter: 0 }).run();
     await reconcileRegistrarAccount(rpc.client, wallet, 23n, call);
     expect(rpc.send).toHaveBeenCalledTimes(3);
     expect(rpc.send.mock.calls[2]).toEqual(rpc.send.mock.calls[1]);

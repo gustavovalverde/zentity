@@ -772,6 +772,7 @@ export const registrarTransactions = sqliteTable(
     variants: text("variants", { mode: "json" })
       .$type<RegistrarVariant[]>()
       .notNull(),
+    recoveryRetryAfter: integer("recovery_retry_after"),
     settledAt: text("settled_at"),
     settlementOutcome: text("settlement_outcome", {
       enum: ["success", "reverted", "externally_consumed"],

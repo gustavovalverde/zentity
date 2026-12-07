@@ -42,6 +42,7 @@ import { toHexPrefixed } from "./providers";
 
 const FEE_BUMP_INTERVAL_BLOCKS = 12n;
 const MINT_RETRY_DELAY_MS = 30_000;
+const RECOVERY_RETRY_DELAY_MS = 30_000;
 const UNDERPRICED_TRANSACTION = /underpriced|replacement fee too low/i;
 
 export function createRegistrarClient(
@@ -679,16 +680,46 @@ export async function recoverRegistrarAccount(
   if (!pending) {
     return true;
   }
-  const finalizedNonce = await client.getTransactionCount({
-    address: pending.registrar as Address,
-    blockNumber: height,
-  });
-  if (finalizedNonce <= pending.nonce) {
-    await resumeReservation(client, pending, height);
+  if (
+    pending.recoveryRetryAfter !== null &&
+    pending.recoveryRetryAfter > Date.now()
+  ) {
     return false;
   }
-  const outcome = await settleReservation(client, pending, height);
-  return !pending.mintReservationId && outcome !== "externally_consumed";
+  try {
+    const finalizedNonce = await client.getTransactionCount({
+      address: pending.registrar as Address,
+      blockNumber: height,
+    });
+    if (finalizedNonce <= pending.nonce) {
+      await resumeReservation(client, pending, height);
+      return false;
+    }
+    const outcome = await settleReservation(client, pending, height);
+    return !pending.mintReservationId && outcome !== "externally_consumed";
+  } catch (error) {
+    logError(error, {
+      path: "validity.registrar-reservation",
+      operation: pending.id,
+    });
+    await db
+      .update(registrarTransactions)
+      .set({ recoveryRetryAfter: Date.now() + RECOVERY_RETRY_DELAY_MS })
+      .where(
+        and(
+          eq(registrarTransactions.id, pending.id),
+          isNull(registrarTransactions.settledAt)
+        )
+      )
+      .run()
+      .catch((backoffError: unknown) => {
+        logError(backoffError, {
+          path: "validity.registrar-reservation-backoff",
+          operation: pending.id,
+        });
+      });
+    return false;
+  }
 }
 
 async function nextRegistrarNonce(
