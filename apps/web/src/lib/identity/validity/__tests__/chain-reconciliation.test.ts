@@ -10,10 +10,13 @@ import {
   ContractFunctionRevertedError,
   decodeFunctionData,
   encodeAbiParameters,
+  encodeErrorResult,
   encodeFunctionData,
+  InternalRpcError,
   keccak256,
   maxUint64,
   parseTransaction,
+  RpcRequestError,
   stringToHex,
   TransactionNotFoundError,
   TransactionReceiptNotFoundError,
@@ -121,6 +124,21 @@ async function seedConfirmedAttestation(withDocument = false) {
   return { attestationId: issuance.id, userId, verificationId };
 }
 
+async function queueTestMint() {
+  const mint = await createMintReservation({
+    userId: await createTestUser(),
+    chainId: 11_155_111,
+    networkId: "confidential_sepolia",
+    walletAddress: wallet,
+    tokenAddress: registry,
+    amount: "10",
+  });
+  if (!mint) {
+    throw new Error("Missing test mint reservation");
+  }
+  return mint;
+}
+
 function registrarHarness(chainId: number) {
   let finalizedNonce = 0;
   let pendingNonce = 0;
@@ -199,6 +217,10 @@ function registrarHarness(chainId: number) {
     readContract,
     send,
     signed,
+    setNonces: (finalized: number, pending: number) => {
+      finalizedNonce = finalized;
+      pendingNonce = pending;
+    },
     forgetPending: () => {
       accepted.clear();
       pendingNonce = finalizedNonce;
@@ -328,46 +350,6 @@ describe("registrar state reconciliation", () => {
       }
     }
   );
-
-  it("fails and releases a mint when the signer rejects the first variant", async () => {
-    const input = {
-      userId: await createTestUser(),
-      chainId: 11_155_111,
-      networkId: "confidential_sepolia",
-      walletAddress: wallet,
-      tokenAddress: registry,
-      amount: "10",
-    };
-    const mint = await createMintReservation(input);
-    if (!mint) {
-      throw new Error("Missing test mint reservation");
-    }
-    const rpc = registrarHarness(input.chainId);
-    vi.mocked(rpc.client.account.signTransaction).mockRejectedValue(
-      new Error("Signing failed")
-    );
-    await expect(
-      submitRegistrarCall(rpc.client, wallet, 10n, {
-        to: registry,
-        data: "0x",
-        mintReservationId: mint.id,
-      })
-    ).rejects.toThrow("Signing failed");
-    expect(await db.select().from(registrarTransactions).all()).toHaveLength(0);
-    expect(
-      await db.select().from(registrarMintReservations).get()
-    ).toMatchObject({
-      id: mint.id,
-      status: "failed",
-      failureReason: "Signing failed",
-    });
-    expect(
-      await createMintReservation({ ...input, amount: "1" })
-    ).toMatchObject({
-      amount: "1",
-      status: "pending",
-    });
-  });
 
   it("waits for in-flight compliance before reconciling revocation from the resulting mirror state", async () => {
     const { userId, attestationId } = await seedConfirmedAttestation(true);
@@ -550,6 +532,40 @@ describe("registrar state reconciliation", () => {
     await pass();
     expect(rpc.signed.map(({ nonce }) => nonce)).toEqual([0, 1]);
   });
+
+  it.each(["finalized", "dropped"] as const)(
+    "recovers a %s registry reservation before a failed registry read",
+    async (outcome) => {
+      const { userId } = await seedConfirmedAttestation();
+      await revokeIdentity(userId, "admin", "fraud", "admin");
+      const rpc = registrarHarness(11_155_111);
+      const pass = () =>
+        reconcileRegistryAccount(
+          rpc.client,
+          { number: 10n, hash },
+          {
+            registryAddress: registry,
+            walletAddress: wallet,
+            networkId: "confidential_sepolia",
+          }
+        );
+      rpc.readContract.mockReturnValue(7n);
+      await pass();
+      if (outcome === "finalized") {
+        rpc.finalize();
+      } else {
+        rpc.forgetPending();
+      }
+      rpc.readContract.mockRejectedValue(new Error("registry unavailable"));
+      await expect(pass()).rejects.toThrow("registry unavailable");
+      const row = await db.select().from(registrarTransactions).get();
+      if (outcome === "finalized") {
+        expect(row?.settlementOutcome).toBe("success");
+      } else {
+        expect(rpc.send.mock.calls[1]).toEqual(rpc.send.mock.calls[0]);
+      }
+    }
+  );
 
   it("refuses address-only registry revocation when the guarded call is unavailable", async () => {
     const { userId } = await seedConfirmedAttestation();
@@ -896,41 +912,265 @@ describe("registrar state reconciliation", () => {
     }
   );
 
-  it("releases a mint reservation when estimation fails before signing", async () => {
-    const userId = await createTestUser();
-    const input = {
-      userId,
-      chainId: 11_155_111,
-      networkId: "confidential_sepolia",
-      tokenAddress: registry,
-      walletAddress: wallet,
-      amount: "10",
-    };
-    const mint = await createMintReservation(input);
+  it.each([
+    "transport",
+    "lagging finalized head",
+    "fee cap",
+    "SQLITE_BUSY",
+    "SQLITE_CONSTRAINT_UNIQUE",
+    "another call's settlement",
+    "finalized height race",
+    "signer",
+    "unfinalized supply cap",
+    "message-only revert",
+  ] as const)("keeps an unsigned mint queued after %s", async (failure) => {
     const rpc = registrarHarness(11_155_111);
-    rpc.client.prepareTransactionRequest = vi
-      .fn()
-      .mockRejectedValue(new Error("estimate unavailable"));
+    const mint = await queueTestMint();
+    const submit = () =>
+      submitRegistrarCall(rpc.client, wallet, 10n, {
+        to: registry,
+        data: "0x",
+        mintReservationId: mint.id,
+      });
+    const prepare = vi.mocked(rpc.client.prepareTransactionRequest);
+    const original = prepare.getMockImplementation();
+    if (failure === "lagging finalized head") {
+      await observeFinalizedHead(11_155_111, 11n);
+    } else if (failure === "fee cap") {
+      prepare.mockImplementationOnce(
+        async (request) =>
+          ({
+            ...(await original?.(request)),
+            maxFeePerGas: 100_000_000_001n,
+          }) as Awaited<
+            ReturnType<RegistrarClient["prepareTransactionRequest"]>
+          >
+      );
+    } else if (
+      failure === "SQLITE_BUSY" ||
+      failure === "SQLITE_CONSTRAINT_UNIQUE"
+    ) {
+      vi.spyOn(db, "transaction").mockRejectedValueOnce(
+        Object.assign(new Error(failure), { code: failure })
+      );
+    } else if (failure === "another call's settlement") {
+      await submitRegistrarCall(rpc.client, wallet, 10n, {
+        to: registry,
+        data: "0x01",
+      });
+      rpc.finalize();
+      vi.mocked(rpc.client.getTransactionReceipt).mockRejectedValueOnce(
+        new Error("could not settle a different call", {
+          cause: {
+            data: encodeErrorResult({
+              abi: compliantErc20Abi,
+              errorName: "InvalidMintId",
+            }),
+          },
+        })
+      );
+    } else if (failure === "finalized height race") {
+      prepare.mockImplementationOnce(async (request) => {
+        await observeFinalizedHead(11_155_111, 11n);
+        return (await original?.(request)) as Awaited<
+          ReturnType<RegistrarClient["prepareTransactionRequest"]>
+        >;
+      });
+    } else if (failure === "signer") {
+      vi.mocked(rpc.client.account.signTransaction).mockRejectedValueOnce(
+        new Error("signer unavailable")
+      );
+    } else if (failure === "unfinalized supply cap") {
+      prepare.mockRejectedValueOnce(
+        new InternalRpcError(
+          new RpcRequestError({
+            body: { method: "eth_estimateGas" },
+            error: {
+              code: -32_603,
+              data: "0xe5cfe957",
+              message: "execution reverted",
+            },
+            url: "http://127.0.0.1",
+          })
+        )
+      );
+    } else {
+      prepare.mockRejectedValueOnce(
+        new Error(failure === "transport" ? "HTTP 503" : "InvalidMintId")
+      );
+    }
+    await expect(submit()).rejects.toThrow();
+    expect(
+      await db.select().from(registrarMintReservations).get()
+    ).toMatchObject({
+      status: "pending",
+      failureReason: null,
+      retryAfter: expect.any(Number),
+    });
+    if (failure === "transport") {
+      const prepared = prepare.mock.calls.length;
+      await submit();
+      expect(prepare).toHaveBeenCalledTimes(prepared);
+    }
+  });
+
+  it("fails an unsigned mint on a decoded permanent token error", async () => {
+    const rpc = registrarHarness(11_155_111);
+    const mint = await queueTestMint();
+    vi.mocked(rpc.client.prepareTransactionRequest).mockRejectedValueOnce(
+      new Error("An internal error was received.", {
+        cause: {
+          data: encodeErrorResult({
+            abi: compliantErc20Abi,
+            errorName: "InvalidMintRecipient",
+          }),
+        },
+      })
+    );
     await expect(
       submitRegistrarCall(rpc.client, wallet, 10n, {
         to: registry,
         data: "0x",
-        mintReservationId: mint?.id,
+        mintReservationId: mint.id,
       })
-    ).rejects.toThrow("estimate unavailable");
+    ).rejects.toThrow();
+    expect(
+      await db.select().from(registrarMintReservations).get()
+    ).toMatchObject({
+      status: "failed",
+      failureReason: expect.stringContaining("InvalidMintRecipient"),
+    });
     expect(rpc.signed).toHaveLength(0);
+  });
+
+  it("counts signed mint requests once and preserves the slot for a transient failure", async () => {
+    const rpc = registrarHarness(11_155_111);
+    const input = {
+      userId: await createTestUser(),
+      chainId: 11_155_111,
+      networkId: "confidential_sepolia",
+      walletAddress: wallet,
+      tokenAddress: registry,
+      amount: "10",
+    };
+    const previous = await db
+      .insert(registrarMintReservations)
+      .values([
+        { ...input, status: "succeeded" },
+        { ...input, status: "succeeded" },
+      ])
+      .returning();
+    for (const [nonce, row] of [
+      previous[0],
+      previous[0],
+      previous[1],
+    ].entries()) {
+      await db.insert(registrarTransactions).values({
+        chainId: input.chainId,
+        registrar: registrar.address.toLowerCase(),
+        walletAddress: wallet,
+        nonce,
+        mintReservationId: row?.id,
+        variants: [],
+        settledAt: new Date().toISOString(),
+      });
+    }
+    rpc.setNonces(3, 3);
+    const mint = await createMintReservation(input);
+    if (!mint) {
+      throw new Error("Multiple attempts consumed more than one mint slot");
+    }
+    vi.mocked(rpc.client.prepareTransactionRequest).mockRejectedValueOnce(
+      new Error("HTTP 503")
+    );
     await expect(
-      db.select().from(registrarMintReservations).all()
-    ).resolves.toMatchObject([
-      {
-        id: mint?.id,
-        status: "failed",
-        failureReason: "estimate unavailable",
-      },
-    ]);
-    await expect(
-      createMintReservation({ ...input, amount: "1" })
-    ).resolves.toMatchObject({ status: "pending", amount: "1" });
+      submitRegistrarCall(rpc.client, wallet, 10n, {
+        to: registry,
+        data: "0x",
+        mintReservationId: mint.id,
+      })
+    ).rejects.toThrow();
+    expect((await createMintReservation(input))?.id).toBe(mint.id);
+    await db
+      .update(registrarMintReservations)
+      .set({ retryAfter: 0 })
+      .where(eq(registrarMintReservations.id, mint.id));
+    await submitRegistrarCall(rpc.client, wallet, 11n, {
+      to: registry,
+      data: "0x",
+      mintReservationId: mint.id,
+    });
+    expect(await db.select().from(registrarTransactions).all()).toHaveLength(4);
+    await db
+      .update(registrarMintReservations)
+      .set({ status: "succeeded" })
+      .where(eq(registrarMintReservations.id, mint.id));
+    expect(await createMintReservation(input)).toBeNull();
+  });
+
+  it("ignores an external pending nonce and owns that nonce even if the external send drops", async () => {
+    const rpc = registrarHarness(11_155_111);
+    rpc.setNonces(8, 9);
+    const call = { to: registry, data: "0x01" as const };
+    await submitRegistrarCall(rpc.client, wallet, 10n, call);
+    expect(rpc.client.prepareTransactionRequest).toHaveBeenCalledWith(
+      expect.objectContaining({ nonce: 8 })
+    );
+    expect(rpc.signed.map(({ nonce }) => nonce)).toEqual([8]);
+    rpc.forgetPending();
+    await submitRegistrarCall(rpc.client, wallet, 11n, call);
+    expect(rpc.send).toHaveBeenCalledTimes(2);
+  });
+
+  it("stops a registrar at an unowned gap and resumes after the missing external nonce finalizes", async () => {
+    const rpc = registrarHarness(11_155_111);
+    const other = "0x0000000000000000000000000000000000000005";
+    const call = { to: registry, data: "0x01" as const };
+    rpc.setNonces(9, 9);
+    await submitRegistrarCall(rpc.client, wallet, 10n, call);
+    rpc.setNonces(8, 10);
+    const alert = vi.spyOn(logger, "error").mockImplementation(() => undefined);
+    try {
+      await submitRegistrarCall(rpc.client, other, 11n, call);
+      expect(rpc.signed.map(({ nonce }) => nonce)).toEqual([9]);
+      expect(alert).toHaveBeenCalledWith(
+        expect.objectContaining({ finalizedNonce: 8 }),
+        expect.stringContaining("unowned nonce gap")
+      );
+      rpc.setNonces(9, 10);
+      await submitRegistrarCall(rpc.client, other, 12n, call);
+      expect(rpc.signed.map(({ nonce }) => nonce)).toEqual([9, 10]);
+    } finally {
+      alert.mockRestore();
+    }
+  });
+
+  it("rebroadcasts the lowest-fee signed variant with backoff when all variants were rejected", async () => {
+    const rpc = registrarHarness(11_155_111);
+    const call = { to: registry, data: "0x01" as const };
+    vi.mocked(rpc.client.prepareTransactionRequest).mockResolvedValueOnce({
+      ...call,
+      nonce: 0,
+      gas: 50_000n,
+      maxFeePerGas: 80_000_000_000n,
+      maxPriorityFeePerGas: 1n,
+    } as Awaited<ReturnType<RegistrarClient["prepareTransactionRequest"]>>);
+    const rejected = new Error("replacement transaction underpriced");
+    rpc.send
+      .mockRejectedValueOnce(rejected)
+      .mockRejectedValueOnce(rejected)
+      .mockRejectedValueOnce(rejected);
+    await submitRegistrarCall(rpc.client, wallet, 10n, call);
+    await submitRegistrarCall(rpc.client, wallet, 22n, call);
+    const [original, bump] = rpc.send.mock.calls;
+    expect(bump).not.toEqual(original);
+    await submitRegistrarCall(rpc.client, wallet, 34n, call);
+    expect(rpc.send.mock.calls.at(-1)).toEqual(original);
+    await submitRegistrarCall(rpc.client, wallet, 35n, call);
+    expect(rpc.send).toHaveBeenCalledTimes(3);
+    await submitRegistrarCall(rpc.client, wallet, 46n, call);
+    expect(rpc.send).toHaveBeenCalledTimes(4);
+    expect(rpc.send.mock.calls.at(-1)).toEqual(original);
   });
 
   it("bumps the fee under the same reservation after the pending nonce stalls", async () => {
@@ -1111,6 +1351,10 @@ describe("registrar state reconciliation", () => {
     rpc.readContract.mockImplementation(({ functionName }) =>
       functionName === "totalSupply" ? maxUint64 - 1n : zeroHash
     );
+    await db
+      .update(registrarMintReservations)
+      .set({ retryAfter: 0 })
+      .where(eq(registrarMintReservations.id, mint.id));
     await submitRegistrarCall(rpc.client, wallet, 13n, call);
     expect(await db.select().from(registrarTransactions).get()).toMatchObject({
       settledAt: expect.any(String),

@@ -207,11 +207,6 @@ export function MintForm({
             </AlertDescription>
           </Alert>
         ) : null}
-        {mint?.status === "reverted" ? (
-          <Alert variant="destructive">
-            <AlertDescription>The mint transaction reverted.</AlertDescription>
-          </Alert>
-        ) : null}
         {mint?.status === "failed" ? (
           <Alert variant="destructive">
             <AlertDescription>

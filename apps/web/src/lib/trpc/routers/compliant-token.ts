@@ -62,7 +62,7 @@ const REQUIRED_COMPLIANCE_ATTRIBUTES = ATTR.COMPLIANCE | ATTR.BLACKLIST;
 function mintView(mint: {
   id: string;
   networkId: string;
-  status: "pending" | "succeeded" | "reverted" | "failed";
+  status: "pending" | "succeeded" | "failed";
   failureReason: string | null;
   minedHash: string | null;
 }) {

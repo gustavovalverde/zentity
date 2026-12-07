@@ -25,6 +25,7 @@ import {
   mintIdForReservation,
   type RegistrarClient,
   reconcileRegistrarAccount,
+  recoverRegistrarAccount,
   submitRegistrarCall,
 } from "@/lib/blockchain/attestation/registrar-transaction";
 import {
@@ -93,7 +94,11 @@ export async function reconcileRegistryAccount(
   readMirror?: (wallet: Address) => Promise<MirrorObservation>
 ): Promise<MirrorCandidate | null> {
   const { registryAddress, walletAddress } = account;
-  await observeFinalizedHead(client.chain.id, block.number);
+  const canWrite = await recoverRegistrarAccount(
+    client,
+    walletAddress,
+    block.number
+  );
   const scope = and(
     eq(blockchainAttestations.networkId, account.networkId),
     eq(blockchainAttestations.chainId, client.chain.id),
@@ -222,14 +227,14 @@ export async function reconcileRegistryAccount(
       : null;
   });
 
+  if (!(canWrite && active)) {
+    return candidate;
+  }
   await reconcileRegistrarAccount(
     client,
     walletAddress,
     block.number,
     async () => {
-      if (!active) {
-        return null;
-      }
       const current = await db
         .select({ id: blockchainAttestations.id })
         .from(blockchainAttestations)
@@ -534,12 +539,7 @@ async function reconcileNetwork(
   for (const { address } of outstanding) {
     if (!processed.has(address)) {
       try {
-        await reconcileRegistrarAccount(
-          client,
-          address as Address,
-          block.number,
-          () => Promise.resolve(null)
-        );
+        await recoverRegistrarAccount(client, address as Address, block.number);
       } catch (error) {
         logError(error, {
           path: "validity.registrar-reservation",

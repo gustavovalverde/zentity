@@ -729,12 +729,13 @@ export const registrarMintReservations = sqliteTable(
     tokenAddress: text("token_address").notNull().$type<`0x${string}`>(),
     amount: text("amount").notNull(),
     status: text("status", {
-      enum: ["pending", "succeeded", "reverted", "failed"],
+      enum: ["pending", "succeeded", "failed"],
     })
       .notNull()
       .default("pending"),
     minedHash: text("mined_hash").$type<`0x${string}`>(),
     failureReason: text("failure_reason"),
+    retryAfter: integer("retry_after"),
     createdAt: text("created_at").notNull().default(isoTimestampNow),
   },
   (table) => [
@@ -742,12 +743,17 @@ export const registrarMintReservations = sqliteTable(
       .on(table.userId)
       .where(sql`${table.status} = 'pending'`),
     index("registrar_mint_user_created").on(table.userId, table.createdAt),
+    check(
+      "registrar_mint_status",
+      sql`${table.status} in ('pending', 'succeeded', 'failed')`
+    ),
   ]
 );
 
 export interface RegistrarVariant {
   feeSetAtBlock: number;
   hash: `0x${string}`;
+  lastRetryAtBlock?: number;
   signedTransaction: `0x${string}`;
   status: "signed" | "accepted" | "rejected";
 }

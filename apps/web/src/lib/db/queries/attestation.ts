@@ -14,6 +14,8 @@ import {
   isNotNull,
   isNull,
   lte,
+  ne,
+  or,
   sql,
 } from "drizzle-orm";
 import { getAddress } from "viem";
@@ -35,6 +37,7 @@ import {
   identityVerifications,
   liveIssuanceStatuses,
   registrarMintReservations,
+  registrarTransactions,
 } from "../schema/identity";
 import { verificationChecks } from "../schema/privacy";
 
@@ -670,7 +673,21 @@ export function createMintReservation(input: NewMint) {
         and(
           eq(registrarMintReservations.userId, input.userId),
           eq(registrarMintReservations.networkId, input.networkId),
-          gte(registrarMintReservations.createdAt, cutoff)
+          gte(registrarMintReservations.createdAt, cutoff),
+          or(
+            ne(registrarMintReservations.status, "pending"),
+            exists(
+              tx
+                .select({ id: registrarTransactions.id })
+                .from(registrarTransactions)
+                .where(
+                  eq(
+                    registrarTransactions.mintReservationId,
+                    registrarMintReservations.id
+                  )
+                )
+            )
+          )
         )
       )
       .get();

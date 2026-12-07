@@ -6,12 +6,14 @@ import {
   compliantErc20Abi,
   identityRegistryMirrorAbi,
 } from "@zentity/contracts";
-import { and, eq, isNull, max } from "drizzle-orm";
+import { and, count, eq, gte, isNull, max } from "drizzle-orm";
 import {
-  BaseError,
+  ContractFunctionRevertedError,
   createWalletClient,
+  decodeErrorResult,
   encodeAbiParameters,
   http,
+  isHex,
   keccak256,
   maxUint64,
   parseTransaction,
@@ -19,7 +21,6 @@ import {
   stringToHex,
   TransactionNotFoundError,
   TransactionReceiptNotFoundError,
-  toFunctionSelector,
   zeroHash,
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
@@ -40,6 +41,7 @@ import { assertFinalizedHead, observeFinalizedHead } from "./finalized-head";
 import { toHexPrefixed } from "./providers";
 
 const FEE_BUMP_INTERVAL_BLOCKS = 12n;
+const MINT_RETRY_DELAY_MS = 30_000;
 const UNDERPRICED_TRANSACTION = /underpriced|replacement fee too low/i;
 
 export function createRegistrarClient(
@@ -167,12 +169,25 @@ async function broadcastVariant(
 async function recoverVariant(
   client: RegistrarClient,
   pending: Reservation,
-  height: bigint
+  height: bigint,
+  allowRejected = false
 ) {
-  const variant = pending.variants.findLast(
+  const preferred = pending.variants.findLast(
     (attempt) => attempt.status !== "rejected"
   );
+  // Fees increase monotonically, so the first variant is the cheapest fallback.
+  const fallback =
+    !preferred && allowRejected ? pending.variants[0] : undefined;
+  const variant = preferred ?? fallback;
   if (!variant) {
+    return;
+  }
+  if (
+    fallback &&
+    height <
+      BigInt(fallback.lastRetryAtBlock ?? fallback.feeSetAtBlock) +
+        FEE_BUMP_INTERVAL_BLOCKS
+  ) {
     return;
   }
   try {
@@ -186,10 +201,22 @@ async function recoverVariant(
   }
   const address = pending.registrar as Address;
   if (
-    (await client.getTransactionCount({ address, blockTag: "latest" })) <=
+    (await client.getTransactionCount({ address, blockTag: "latest" })) >
     pending.nonce
   ) {
+    return;
+  }
+  if (!fallback) {
     await broadcastVariant(client, pending, variant, height);
+    return;
+  }
+  const retry = { ...fallback, lastRetryAtBlock: Number(height) };
+  const updated = await saveVariants(pending, [
+    retry,
+    ...pending.variants.slice(1),
+  ]);
+  if (updated) {
+    await broadcastVariant(client, updated, retry, height);
   }
 }
 
@@ -238,7 +265,7 @@ async function resumeReservation(
       },
       "Registrar reservation reached its fee cap"
     );
-    await recoverVariant(client, pending, height);
+    await recoverVariant(client, pending, height, true);
     return;
   }
   const replacement = await signVariant(
@@ -507,16 +534,36 @@ async function settleReservation(
   return outcome;
 }
 
-const SUPPLY_CAP_SELECTOR = toFunctionSelector("TotalSupplyOverflow()");
-function isSupplyCapError(error: unknown) {
-  const matches = (cause: unknown) =>
-    cause instanceof Error &&
-    (cause.message.includes("TotalSupplyOverflow") ||
-      cause.message.includes(SUPPLY_CAP_SELECTOR));
-  return (
-    matches(error) ||
-    (error instanceof BaseError && Boolean(error.walk(matches)))
-  );
+const PERMANENT_MINT_REVERTS = new Set([
+  "InvalidMintId",
+  "InvalidMintRecipient",
+  "UnauthorizedMinter",
+]);
+
+function decodeMintRevert(error: unknown) {
+  const visited = new Set<object>();
+  let cause = error;
+  while (cause && typeof cause === "object" && !visited.has(cause)) {
+    visited.add(cause);
+    let data: unknown;
+    if (cause instanceof ContractFunctionRevertedError) {
+      data = cause.raw;
+    } else if ("data" in cause) {
+      data = cause.data;
+    }
+    const raw =
+      data && typeof data === "object" && "data" in data ? data.data : data;
+    if (typeof raw === "string" && isHex(raw) && raw.length >= 10) {
+      try {
+        return decodeErrorResult({ abi: compliantErc20Abi, data: raw })
+          .errorName;
+      } catch {
+        // The RPC can wrap a failed decode around the original revert data.
+      }
+    }
+    cause = "cause" in cause ? cause.cause : undefined;
+  }
+  return null;
 }
 
 export function submitRegistrarCall(
@@ -528,14 +575,24 @@ export function submitRegistrarCall(
   return reconcileRegistrarAccount(client, wallet, height, () =>
     Promise.resolve(call)
   ).catch(async (error: unknown) => {
-    if (call.mintReservationId && !isSupplyCapError(error)) {
-      const fallback =
-        error instanceof Error ? error.message : "Mint preparation failed";
-      const message =
-        error instanceof BaseError ? error.shortMessage : fallback;
-      const reason =
-        message.split("\n")[0]?.slice(0, 300) || "Mint preparation failed";
-      await failUnsignedMint(call.mintReservationId, reason);
+    if (call.mintReservationId) {
+      try {
+        await db
+          .update(registrarMintReservations)
+          .set({ retryAfter: Date.now() + MINT_RETRY_DELAY_MS })
+          .where(
+            and(
+              eq(registrarMintReservations.id, call.mintReservationId),
+              eq(registrarMintReservations.status, "pending")
+            )
+          )
+          .run();
+      } catch (backoffError) {
+        logError(backoffError, {
+          path: "validity.mint-backoff",
+          operation: call.mintReservationId,
+        });
+      }
     }
     throw error;
   });
@@ -543,40 +600,123 @@ export function submitRegistrarCall(
 
 async function prepareRegistrarCall(
   client: RegistrarClient,
-  call: RegistrarCall
+  call: RegistrarCall,
+  nonce: number,
+  height: bigint
 ) {
-  const request = await client.prepareTransactionRequest({
-    to: call.to,
-    data: call.data,
-    account: client.account,
-    type: "eip1559",
-  });
+  const request = await client
+    .prepareTransactionRequest({
+      to: call.to,
+      data: call.data,
+      account: client.account,
+      type: "eip1559",
+      nonce,
+    })
+    .catch(async (error: unknown) => {
+      const revert = call.mintReservationId && decodeMintRevert(error);
+      // Supply exhaustion from estimation can disappear until it finalizes.
+      if (
+        call.mintReservationId &&
+        revert &&
+        PERMANENT_MINT_REVERTS.has(revert)
+      ) {
+        await failUnsignedMint(
+          client.chain.id,
+          height,
+          call.mintReservationId,
+          revert
+        );
+      }
+      throw error;
+    });
   if (request.maxFeePerGas > feeCap()) {
     throw new Error("Estimated registrar fee exceeds its configured cap");
   }
   return request;
 }
 
-async function failUnsignedMint(mintReservationId: string, reason: string) {
+async function failUnsignedMint(
+  chainId: number,
+  height: bigint,
+  mintReservationId: string,
+  revert: string
+) {
   await db.transaction(async (tx) => {
+    await assertFinalizedHead(chainId, height, tx);
     const signed = await tx
       .select({ id: registrarTransactions.id })
       .from(registrarTransactions)
       .where(eq(registrarTransactions.mintReservationId, mintReservationId))
       .get();
     if (!signed) {
-      await tx
-        .update(registrarMintReservations)
-        .set({ status: "failed", failureReason: reason })
-        .where(
-          and(
-            eq(registrarMintReservations.id, mintReservationId),
-            eq(registrarMintReservations.status, "pending")
-          )
-        )
-        .run();
+      await recordMintOutcome(tx, mintReservationId, {
+        status: "failed",
+        failureReason: `The token rejected the mint (${revert}).`,
+      });
     }
   });
+}
+
+function openRegistrarWallet(chainId: number, wallet: Address) {
+  return and(
+    eq(registrarTransactions.chainId, chainId),
+    eq(registrarTransactions.walletAddress, wallet.toLowerCase()),
+    isNull(registrarTransactions.settledAt)
+  );
+}
+
+export async function recoverRegistrarAccount(
+  client: RegistrarClient,
+  wallet: Address,
+  height: bigint
+) {
+  await observeFinalizedHead(client.chain.id, height);
+  const pending = await db
+    .select()
+    .from(registrarTransactions)
+    .where(openRegistrarWallet(client.chain.id, wallet))
+    .get();
+  if (!pending) {
+    return true;
+  }
+  const finalizedNonce = await client.getTransactionCount({
+    address: pending.registrar as Address,
+    blockNumber: height,
+  });
+  if (finalizedNonce <= pending.nonce) {
+    await resumeReservation(client, pending, height);
+    return false;
+  }
+  const outcome = await settleReservation(client, pending, height);
+  return !pending.mintReservationId && outcome !== "externally_consumed";
+}
+
+async function nextRegistrarNonce(
+  chainId: number,
+  registrar: Address,
+  finalizedNonce: number,
+  tx: DbExecutor = db
+) {
+  const owned = await tx
+    .select({ highest: max(registrarTransactions.nonce), count: count() })
+    .from(registrarTransactions)
+    .where(
+      and(
+        eq(registrarTransactions.chainId, chainId),
+        eq(registrarTransactions.registrar, registrar),
+        gte(registrarTransactions.nonce, finalizedNonce)
+      )
+    )
+    .get();
+  const highest = owned?.highest ?? finalizedNonce - 1;
+  if (owned && owned.count !== highest - finalizedNonce + 1) {
+    logger.error(
+      { chainId, registrar, finalizedNonce, highestOwnedNonce: highest },
+      "Registrar allocation stopped at an unowned nonce gap"
+    );
+    return null;
+  }
+  return highest + 1;
 }
 
 export async function reconcileRegistrarAccount(
@@ -585,38 +725,9 @@ export async function reconcileRegistrarAccount(
   height: bigint,
   compare: () => Promise<RegistrarCall | null>
 ) {
-  await observeFinalizedHead(client.chain.id, height);
-  const registrar = client.account.address.toLowerCase();
-  const walletAddress = wallet.toLowerCase();
-  const signer = and(
-    eq(registrarTransactions.chainId, client.chain.id),
-    eq(registrarTransactions.registrar, registrar)
-  );
-  const target = and(
-    eq(registrarTransactions.chainId, client.chain.id),
-    eq(registrarTransactions.walletAddress, walletAddress),
-    isNull(registrarTransactions.settledAt)
-  );
-  const pending = await db
-    .select()
-    .from(registrarTransactions)
-    .where(target)
-    .get();
-  if (pending) {
-    const finalizedNonce = await client.getTransactionCount({
-      address: pending.registrar as Address,
-      blockNumber: height,
-    });
-    if (finalizedNonce <= pending.nonce) {
-      await resumeReservation(client, pending, height);
-      return null;
-    }
-    const outcome = await settleReservation(client, pending, height);
-    if (pending.mintReservationId || outcome === "externally_consumed") {
-      return null;
-    }
+  if (!(await recoverRegistrarAccount(client, wallet, height))) {
+    return null;
   }
-
   const call = await compare();
   if (!call) {
     return null;
@@ -625,15 +736,32 @@ export async function reconcileRegistrarAccount(
     const mint = await getMintReservation(call.mintReservationId);
     if (
       mint?.status !== "pending" ||
+      (mint.retryAfter !== null && mint.retryAfter > Date.now()) ||
       !(await checkMintBeforeSigning(client, mint, height))
     ) {
       return null;
     }
   }
-  const request = await prepareRegistrarCall(client, call);
+  const chainId = client.chain.id;
+  const registrar = client.account.address.toLowerCase() as Address;
+  const finalizedNonce = await client.getTransactionCount({
+    address: registrar,
+    blockNumber: height,
+  });
+  const nonce = await nextRegistrarNonce(chainId, registrar, finalizedNonce);
+  if (nonce === null) {
+    return null;
+  }
+  const request = await prepareRegistrarCall(client, call, nonce, height);
   const reserved = await db.transaction(async (tx) => {
-    await assertFinalizedHead(client.chain.id, height, tx);
-    if (await tx.select().from(registrarTransactions).where(target).get()) {
+    await assertFinalizedHead(chainId, height, tx);
+    if (
+      await tx
+        .select()
+        .from(registrarTransactions)
+        .where(openRegistrarWallet(chainId, wallet))
+        .get()
+    ) {
       return null;
     }
     if (call.mintReservationId) {
@@ -651,12 +779,12 @@ export async function reconcileRegistrarAccount(
         return null;
       }
     }
-    const last = await tx
-      .select({ nonce: max(registrarTransactions.nonce) })
-      .from(registrarTransactions)
-      .where(signer)
-      .get();
-    const nonce = Math.max(request.nonce, (last?.nonce ?? -1) + 1);
+    if (
+      nonce !==
+      (await nextRegistrarNonce(chainId, registrar, finalizedNonce, tx))
+    ) {
+      throw new Error("Registrar nonce changed before reservation");
+    }
     await call.validateReservation?.(tx);
     const variant = await signVariant(
       client,
@@ -667,9 +795,9 @@ export async function reconcileRegistrarAccount(
     const reservation = await tx
       .insert(registrarTransactions)
       .values({
-        chainId: client.chain.id,
+        chainId,
         registrar,
-        walletAddress,
+        walletAddress: wallet.toLowerCase(),
         nonce,
         variants: [variant],
         mintReservationId: call.mintReservationId,
