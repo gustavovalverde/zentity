@@ -5,7 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { inflateSync } from "node:zlib";
 
 import { makeSignature } from "better-auth/crypto";
-import { eq, isNotNull, sql } from "drizzle-orm";
+import { and, eq, isNotNull, sql } from "drizzle-orm";
 import {
   decodeJwt,
   decodeProtectedHeader,
@@ -43,7 +43,11 @@ import {
 } from "@/lib/db/schema/identity";
 import { oauthClients, pairwiseSubjects } from "@/lib/db/schema/oauth-provider";
 import {
+  OIDC4VCI_ALLOCATED_STATUS,
+  OIDC4VCI_PREPARED_STATUS,
   OIDC4VCI_PROVISIONAL_STATUS,
+  OIDC4VCI_REVOKED_STATUS,
+  OIDC4VCI_VALID_STATUS,
   oidc4vciApprovals,
   oidc4vciIssuedCredentials,
 } from "@/lib/db/schema/oidc-credentials";
@@ -1234,6 +1238,86 @@ describe("OIDC4VCI wallet subjects", () => {
     });
     expect(await publishedStatus(strength.credentialClaims)).toBe(0);
     expect(await publishedStatus(verification.credentialClaims)).toBe(1);
+  });
+
+  it.each(["identity revocation", "humanity detachment"])(
+    "%s revokes evidence-bound credentials in every issuance state",
+    async (operation) => {
+      await seedChipEvidence();
+      const evidence = await seedHumanity();
+      const states = [
+        OIDC4VCI_ALLOCATED_STATUS,
+        OIDC4VCI_PROVISIONAL_STATUS,
+        OIDC4VCI_PREPARED_STATUS,
+        OIDC4VCI_VALID_STATUS,
+      ];
+      await db
+        .insert(oidc4vciIssuedCredentials)
+        .values(
+          states.map((status, statusListIndex) => ({
+            userId,
+            credentialConfigurationId: CREDENTIAL_CONFIGURATION_ID,
+            format: "dc+sd-jwt",
+            statusListId: "evidence-bound",
+            statusListIndex,
+            status,
+            humanityEvidenceId: evidence.id,
+          }))
+        )
+        .run();
+
+      if (operation === "identity revocation") {
+        await revokeIdentity(userId, "admin", "fraud", "admin");
+      } else {
+        expect((await detachWorldId()).status).toBe(200);
+      }
+
+      const credentials = await db
+        .select()
+        .from(oidc4vciIssuedCredentials)
+        .all();
+      expect(credentials).toHaveLength(states.length);
+      expect(credentials).toMatchObject(
+        states.map(() => ({
+          status: OIDC4VCI_REVOKED_STATUS,
+          revokedAt: expect.any(Date),
+        }))
+      );
+    }
+  );
+
+  it("cannot publish a prepared credential after identity revocation", async () => {
+    await seedChipEvidence();
+    const keyPair = await createTestDpopKeyPair();
+    const accessToken = await walletToken(await registerWallet(), keyPair);
+    const transaction = db.transaction.bind(db);
+    let revoked = false;
+
+    vi.spyOn(db, "transaction").mockImplementation(async (run, config) => {
+      const result = await transaction(run, config);
+      if (
+        !revoked &&
+        (await db.query.oidc4vciIssuedCredentials.findFirst({
+          where: and(
+            eq(oidc4vciIssuedCredentials.userId, userId),
+            eq(oidc4vciIssuedCredentials.status, OIDC4VCI_PREPARED_STATUS)
+          ),
+        }))
+      ) {
+        revoked = true;
+        await revokeIdentity(userId, "admin", "fraud", "admin");
+      }
+      return result;
+    });
+
+    const response = await requestCredential(accessToken, keyPair);
+    expect(revoked).toBe(true);
+    expect(await response.json()).not.toHaveProperty("credentials");
+    expect(
+      await db.select().from(oidc4vciIssuedCredentials).all()
+    ).toMatchObject([
+      { status: OIDC4VCI_REVOKED_STATUS, revokedAt: expect.any(Date) },
+    ]);
   });
 
   it("revokes a humanity-backed credential as part of identity revocation", async () => {

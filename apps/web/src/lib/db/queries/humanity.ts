@@ -29,6 +29,9 @@ import {
 } from "../schema/identity";
 import {
   OIDC4VCI_PROVISIONAL_STATUS,
+  OIDC4VCI_REVOKED_STATUS,
+  OIDC4VCI_UNPUBLISHED_STATUSES,
+  OIDC4VCI_VALID_STATUS,
   oidc4vciIssuedCredentials,
 } from "../schema/oidc-credentials";
 import { identityVerificationExpiry } from "./identity-validity";
@@ -295,10 +298,13 @@ export async function revokeUnsupportedHumanityCredentialStatuses(
 
   await executor
     .update(credential)
-    .set({ status: 1, revokedAt: new Date(now) })
+    .set({ status: OIDC4VCI_REVOKED_STATUS, revokedAt: new Date(now) })
     .where(
       and(
-        inArray(credential.status, [OIDC4VCI_PROVISIONAL_STATUS, 0]),
+        inArray(credential.status, [
+          ...OIDC4VCI_UNPUBLISHED_STATUSES,
+          OIDC4VCI_VALID_STATUS,
+        ]),
         userId === undefined ? undefined : eq(credential.userId, userId),
         or(
           and(
@@ -306,7 +312,7 @@ export async function revokeUnsupportedHumanityCredentialStatuses(
             or(notExists(activeEvidence), identityRevoked)
           ),
           and(
-            eq(credential.status, 0),
+            eq(credential.status, OIDC4VCI_VALID_STATUS),
             isNull(credential.humanityEvidenceId),
             isNull(credential.humanityIndependent),
             exists(lostEvidence)

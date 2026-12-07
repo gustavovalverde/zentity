@@ -102,8 +102,17 @@ export const oidc4vciCredentialQuotas = sqliteTable(
   ]
 );
 
-// The issuer reserves this status and promotes it to valid after signing.
+// The vendored issuer allocates an index, reserves quota, and signs before publication.
+export const OIDC4VCI_ALLOCATED_STATUS = -2;
 export const OIDC4VCI_PROVISIONAL_STATUS = -1;
+export const OIDC4VCI_PREPARED_STATUS = -3;
+export const OIDC4VCI_VALID_STATUS = 0;
+export const OIDC4VCI_REVOKED_STATUS = 1;
+export const OIDC4VCI_UNPUBLISHED_STATUSES = [
+  OIDC4VCI_ALLOCATED_STATUS,
+  OIDC4VCI_PROVISIONAL_STATUS,
+  OIDC4VCI_PREPARED_STATUS,
+] as const;
 
 export const oidc4vciIssuedCredentials = sqliteTable(
   "oidc4vci_issued_credential",

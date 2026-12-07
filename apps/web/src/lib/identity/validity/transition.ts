@@ -17,7 +17,9 @@ import {
   upsertIdentityValiditySnapshot,
 } from "@/lib/db/queries/identity-validity";
 import {
-  OIDC4VCI_PROVISIONAL_STATUS,
+  OIDC4VCI_REVOKED_STATUS,
+  OIDC4VCI_UNPUBLISHED_STATUSES,
+  OIDC4VCI_VALID_STATUS,
   oidc4vciIssuedCredentials,
 } from "@/lib/db/schema/oidc-credentials";
 import { logError } from "@/lib/logging/error-logger";
@@ -143,11 +145,14 @@ async function writeValidityTransition(
     (args.eventKind === "stale" && validityStatus === "stale");
   if (event && (invalidatesIssuedCredentials || args.eventKind === "revoked")) {
     const statuses = invalidatesIssuedCredentials
-      ? [OIDC4VCI_PROVISIONAL_STATUS, 0]
-      : [OIDC4VCI_PROVISIONAL_STATUS];
+      ? [...OIDC4VCI_UNPUBLISHED_STATUSES, OIDC4VCI_VALID_STATUS]
+      : OIDC4VCI_UNPUBLISHED_STATUSES;
     await executor
       .update(oidc4vciIssuedCredentials)
-      .set({ status: 1, revokedAt: new Date(event.createdAt) })
+      .set({
+        status: OIDC4VCI_REVOKED_STATUS,
+        revokedAt: new Date(event.createdAt),
+      })
       .where(
         and(
           eq(oidc4vciIssuedCredentials.userId, args.userId),
