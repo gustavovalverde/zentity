@@ -1,5 +1,6 @@
 import "server-only";
 
+import { queueAfterTransactionHook } from "@better-auth/core/context";
 import { and, eq } from "drizzle-orm";
 
 import { db } from "@/lib/db/connection";
@@ -23,7 +24,9 @@ interface ResolvePairwiseSubjectIdOptions {
 export async function upsertPairwiseSubjectIndex(
   entry: PairwiseSubjectIndexEntry
 ): Promise<void> {
-  await db.insert(pairwiseSubjects).values(entry).onConflictDoNothing().run();
+  await queueAfterTransactionHook(async () => {
+    await db.insert(pairwiseSubjects).values(entry).onConflictDoNothing().run();
+  });
 }
 
 export async function resolvePairwiseSubjectId(

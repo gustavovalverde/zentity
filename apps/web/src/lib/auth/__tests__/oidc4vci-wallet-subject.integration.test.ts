@@ -1,6 +1,7 @@
 import type { oidc4vci } from "@better-auth/oidc4vci";
 import type { Session } from "@/lib/auth/auth-config";
 
+import { setTimeout as delay } from "node:timers/promises";
 import { inflateSync } from "node:zlib";
 
 import { makeSignature } from "better-auth/crypto";
@@ -13,7 +14,7 @@ import {
   type JWTPayload,
   SignJWT,
 } from "jose";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { POST as detachHumanity } from "@/app/api/humanity/[provider]/detach/route";
 import { env } from "@/env";
@@ -40,7 +41,7 @@ import {
   humanityCredentials,
   identityValidityEvents,
 } from "@/lib/db/schema/identity";
-import { oauthClients } from "@/lib/db/schema/oauth-provider";
+import { oauthClients, pairwiseSubjects } from "@/lib/db/schema/oauth-provider";
 import {
   OIDC4VCI_PROVISIONAL_STATUS,
   oidc4vciApprovals,
@@ -108,9 +109,17 @@ describe("OIDC4VCI wallet subjects", () => {
     await resetDatabase();
     walletSecrets.clear();
     userId = await createTestUser();
+    await establishSession();
+  });
+
+  async function establishSession() {
     const { token } = await createTestSession(userId);
     const signature = await makeSignature(token, env.BETTER_AUTH_SECRET);
     sessionCookie = `better-auth.session_token=${token}.${signature}`;
+  }
+
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
   function sessionRequest(path: string, body: Record<string, unknown>) {
@@ -588,13 +597,23 @@ describe("OIDC4VCI wallet subjects", () => {
     );
   });
 
-  it("keeps iat in the issuer-signed payload when the offer requests its disclosure", async () => {
+  it("keeps iat signed and refuses offers that ask to disclose it selectively", async () => {
     await seedChipEvidence();
-    const { credentialClaims, credential } = await issueToWallet(
-      await registerWallet(),
-      ["iat", "chip_verified"]
-    );
+    const clientId = await registerWallet();
+    const offer = await sessionRequest("/oidc4vci/credential-offer", {
+      client_id: clientId,
+      credential_configuration_id: CREDENTIAL_CONFIGURATION_ID,
+      claims: [{ path: ["iat"] }],
+    });
+    expect(offer.status).toBe(400);
+    expect(await offer.json()).toMatchObject({
+      error: "invalid_request",
+      error_description: "protected claim iat cannot be selectively disclosed",
+    });
 
+    const { credentialClaims, credential } = await issueToWallet(clientId, [
+      "chip_verified",
+    ]);
     expect(credentialClaims.iat).toBeTypeOf("number");
     expect(disclosedClaims(credential)).toEqual({ chip_verified: true });
   });
@@ -626,11 +645,20 @@ describe("OIDC4VCI wallet subjects", () => {
       }
 
       const lastMillisecond = Math.floor(Date.now() / 1000) * 1000 + 999;
-      vi.spyOn(db, "get")
-        .mockResolvedValueOnce({ now: new Date(lastMillisecond).toISOString() })
-        .mockResolvedValue({
-          now: new Date(lastMillisecond + 1).toISOString(),
-        });
+      let sample = lastMillisecond;
+      const get = db.get.bind(db);
+      vi.spyOn(db, "get").mockImplementation(() =>
+        get(sql`select ${new Date(sample).toISOString()} as now`)
+      );
+      const expiryHook = vi.mocked(resolveCredentialExpiry);
+      const resolveExpiry = expiryHook.getMockImplementation();
+      if (!resolveExpiry) {
+        throw new Error("Missing expiry hook");
+      }
+      expiryHook.mockImplementationOnce((input) => {
+        sample = lastMillisecond + 1;
+        return resolveExpiry(input);
+      });
 
       const response = transaction
         ? await pollDeferredCredential(
@@ -720,6 +748,11 @@ describe("OIDC4VCI wallet subjects", () => {
   ])("retries an elapsed-only expiry crossing during %s", async (flow) => {
     const cap = new Date().setUTCHours(48, 0, 0, 0);
     await seedChipEvidence(new Date(cap + MS_PER_DAY / 2).toISOString());
+    const safeTime = new Date(cap - 60_000).toISOString();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(safeTime));
+    await establishSession();
+    vi.spyOn(db, "get").mockResolvedValue({ now: safeTime });
     const configurationId =
       flow === "deferred poll"
         ? DEFERRED_CONFIGURATION_ID
@@ -750,22 +783,6 @@ describe("OIDC4VCI wallet subjects", () => {
       expect(transactionId).toEqual(expect.any(String));
     }
 
-    const monotonicNow = performance.now.bind(performance);
-    let elapsed = 0;
-    vi.spyOn(performance, "now").mockImplementation(
-      () => monotonicNow() + elapsed
-    );
-    const safeTime = { now: new Date(cap - 60_000).toISOString() };
-    const get = db.get.bind(db);
-    const databaseClock = vi
-      .spyOn(db, "get")
-      .mockResolvedValueOnce(safeTime)
-      .mockResolvedValueOnce(safeTime)
-      .mockImplementationOnce(() => {
-        elapsed = 1100;
-        return get(sql`select ${new Date(cap - 1000).toISOString()} as now`);
-      });
-
     const issuer = auth.options.plugins.find(
       (plugin): plugin is ReturnType<typeof oidc4vci> =>
         plugin.id === "oidc4vci"
@@ -773,6 +790,23 @@ describe("OIDC4VCI wallet subjects", () => {
     if (!issuer) {
       throw new Error("Missing credential issuer");
     }
+    const clock = vi.spyOn(issuer.options, "credentialClock");
+    const expiryHook = vi.mocked(resolveCredentialExpiry);
+    const resolveExpiry = expiryHook.getMockImplementation();
+    if (!resolveExpiry) {
+      throw new Error("Missing expiry hook");
+    }
+    let sampledNearDeadline = false;
+    expiryHook.mockImplementationOnce(async (input) => {
+      const expiration = await resolveExpiry(input);
+      clock.mockImplementationOnce(async () => {
+        sampledNearDeadline = true;
+        await delay(20);
+        return cap - 1;
+      });
+      return expiration;
+    });
+
     const configuredDeferral = issuer.options.deferredIssuance;
     let response: Response;
     try {
@@ -785,7 +819,7 @@ describe("OIDC4VCI wallet subjects", () => {
     } finally {
       issuer.options.deferredIssuance = configuredDeferral;
     }
-    expect(databaseClock).toHaveBeenCalledTimes(3);
+    expect(sampledNearDeadline).toBe(true);
     expect(await db.select().from(oidc4vciIssuedCredentials).all()).toEqual([]);
     expect(
       await db
@@ -814,7 +848,6 @@ describe("OIDC4VCI wallet subjects", () => {
       transactionId = body.transaction_id;
     }
 
-    databaseClock.mockRestore();
     const retry = transactionId
       ? await pollDeferredCredential(accessToken, keyPair, transactionId)
       : await requestCredential(accessToken, keyPair, selector);
@@ -990,7 +1023,11 @@ describe("OIDC4VCI wallet subjects", () => {
     async (change) => {
       vi.useFakeTimers({ toFake: ["Date"] });
       try {
-        const { expiresAt } = await seedChipEvidence();
+        const { expiresAt } = await seedChipEvidence(
+          change === "expiry without a sweep"
+            ? new Date(Date.now() + 60_000).toISOString()
+            : undefined
+        );
         const keyPair = await createTestDpopKeyPair();
         const accessToken = await walletToken(await registerWallet(), keyPair);
         const loadReadModel = verificationReadModel.loadVerificationReadModel;
@@ -1092,8 +1129,10 @@ describe("OIDC4VCI wallet subjects", () => {
     });
 
     const response = await requestCredential(accessToken, keyPair);
-    expect(response.status).toBe(500);
-    expect(await response.json()).toMatchObject({ error: "server_error" });
+    expect(response.status).toBe(202);
+    const pending = await response.json();
+    expect(pending).toMatchObject({ transaction_id: expect.any(String) });
+    expect(pending).not.toHaveProperty("credentials");
     expect(
       await db.select().from(oidc4vciIssuedCredentials).all()
     ).toMatchObject([{ status: 1, revokedAt: expect.any(Date) }]);
@@ -1295,7 +1334,15 @@ describe("OIDC4VCI wallet subjects", () => {
     expect(client?.subjectType).toBe("pairwise");
 
     await seedChipEvidence();
+    expect(await db.select().from(pairwiseSubjects).all()).toEqual([]);
     const issued = await issueToWallet(clientId);
+    expect(await db.select().from(pairwiseSubjects).all()).toMatchObject([
+      {
+        sector: "wallet.example",
+        sub: issued.tokenClaims.sub,
+        subjectId: userId,
+      },
+    ]);
 
     expect(issued.tokenClaims.sub).toEqual(expect.any(String));
     expect(issued.tokenClaims.sub).not.toBe(userId);

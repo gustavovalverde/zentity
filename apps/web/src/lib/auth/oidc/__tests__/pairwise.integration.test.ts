@@ -2,6 +2,7 @@ import type { Client } from "@libsql/client";
 
 import crypto from "node:crypto";
 
+import { runWithTransaction } from "@better-auth/core/context";
 import { makeSignature } from "better-auth/crypto";
 import { and, eq } from "drizzle-orm";
 import { decodeJwt } from "jose";
@@ -153,7 +154,7 @@ describe("pairwise subject resolution (integration)", () => {
       expect(resolved).not.toBe(user3);
     });
 
-    it("indexes the pairwise row atomically during issuance", async () => {
+    it("indexes the pairwise row for issued subjects", async () => {
       await createTestClient();
 
       const pairwiseSub = await issueSubForUser(userId);
@@ -177,6 +178,27 @@ describe("pairwise subject resolution (integration)", () => {
         subjectId: userId,
         subjectType: "user",
       });
+    });
+
+    it("discards the pairwise index write when the auth transaction rolls back", async () => {
+      await createTestClient();
+      const { adapter } = await auth.$context;
+      const failure = new Error("forced auth rollback");
+
+      await expect(
+        runWithTransaction(adapter, async () => {
+          await issueSubForUser(userId);
+          throw failure;
+        })
+      ).rejects.toBe(failure);
+      expect(await db.select().from(pairwiseSubjects).all()).toEqual([]);
+
+      const sub = await runWithTransaction(adapter, () =>
+        issueSubForUser(userId)
+      );
+      await expect(resolveUserIdFromSub(sub, TEST_CLIENT_ID)).resolves.toBe(
+        userId
+      );
     });
 
     it("uses a constant query count once the user pairwise row is indexed", async () => {

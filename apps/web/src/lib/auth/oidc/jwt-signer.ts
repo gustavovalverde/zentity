@@ -1,5 +1,6 @@
 import "server-only";
 
+import type { GenericEndpointContext } from "@better-auth/core";
 import type { JWKOptions, Jwk, JwtOptions } from "better-auth/plugins/jwt";
 import type { JWK } from "jose";
 
@@ -10,6 +11,10 @@ import {
   randomBytes,
 } from "node:crypto";
 
+import {
+  getCurrentAdapter,
+  tryGetCurrentAuthEndpointContext,
+} from "@better-auth/core/context";
 import { generateExportedKeyPair } from "better-auth/plugins/jwt";
 import { and, desc, eq, gt, inArray, isNull, lt, ne, or } from "drizzle-orm";
 import { importJWK, SignJWT } from "jose";
@@ -17,7 +22,7 @@ import { importJWK, SignJWT } from "jose";
 import { env } from "@/env";
 import { projectAudienceSubject } from "@/lib/auth/oidc/pairwise";
 import { db } from "@/lib/db/connection";
-import { jwks } from "@/lib/db/schema/oauth-provider";
+import { jwks, type Jwk as StoredJwk } from "@/lib/db/schema/oauth-provider";
 
 // ---------------------------------------------------------------------------
 // Envelope encryption for JWKS private keys at rest (AES-256-GCM)
@@ -137,15 +142,36 @@ function isSigningAlg(alg: string | null | undefined): alg is SigningAlg {
   return alg === "RS256" || alg === "EdDSA";
 }
 
+async function readSigningKeys(
+  algorithms: SigningAlg[],
+  ctx:
+    | Pick<GenericEndpointContext, "context">
+    | undefined = tryGetCurrentAuthEndpointContext()
+): Promise<StoredJwk[]> {
+  if (ctx) {
+    const adapter = await getCurrentAdapter(ctx.context.adapter);
+    return adapter.findMany<StoredJwk>({
+      model: "jwks",
+      where: [{ field: "alg", operator: "in", value: algorithms }],
+      sortBy: { field: "createdAt", direction: "desc" },
+    });
+  }
+
+  return db
+    .select()
+    .from(jwks)
+    .where(inArray(jwks.alg, algorithms))
+    .orderBy(desc(jwks.createdAt));
+}
+
 /**
  * The plugin adapter's view of the key table: signing keys only (the JARM
  * encryption key shares the table), with private keys decrypted.
  */
-export async function getJwtSigningKeys(): Promise<Jwk[]> {
-  const rows = await db
-    .select()
-    .from(jwks)
-    .where(inArray(jwks.alg, SIGNING_ALGS));
+export async function getJwtSigningKeys(
+  ctx?: GenericEndpointContext
+): Promise<Jwk[]> {
+  const rows = await readSigningKeys(SIGNING_ALGS, ctx);
 
   return rows.flatMap((row) => {
     if (!isSigningAlg(row.alg)) {
@@ -166,21 +192,28 @@ export async function getJwtSigningKeys(): Promise<Jwk[]> {
 }
 
 /** The plugin adapter's key creation path; the row is stored encrypted. */
-export async function createJwtSigningKey(key: Omit<Jwk, "id">): Promise<Jwk> {
-  const id = crypto.randomUUID();
-  await db
-    .insert(jwks)
-    .values({
-      id,
-      publicKey: key.publicKey,
-      privateKey: encryptPrivateKey(key.privateKey),
-      alg: key.alg ?? null,
-      crv: key.crv ?? null,
-      createdAt: key.createdAt,
-      expiresAt: key.expiresAt ?? null,
-    })
-    .run();
-  return { ...key, id };
+export async function createJwtSigningKey(
+  key: Omit<Jwk, "id">,
+  ctx:
+    | Pick<GenericEndpointContext, "context">
+    | undefined = tryGetCurrentAuthEndpointContext()
+): Promise<Jwk> {
+  const data = {
+    id: crypto.randomUUID(),
+    publicKey: key.publicKey,
+    privateKey: encryptPrivateKey(key.privateKey),
+    alg: key.alg ?? null,
+    crv: key.crv ?? null,
+    createdAt: key.createdAt,
+    expiresAt: key.expiresAt ?? null,
+  };
+  if (ctx) {
+    const adapter = await getCurrentAdapter(ctx.context.adapter);
+    await adapter.create({ model: "jwks", data, forceAllowId: true });
+  } else {
+    await db.insert(jwks).values(data).run();
+  }
+  return { ...key, id: data.id };
 }
 
 /**
@@ -214,18 +247,10 @@ async function mintSigningKey(alg: SigningAlg): Promise<Jwk> {
 async function getSigningKey(
   alg: SigningAlg
 ): Promise<{ kid: string; privateKey: CryptoKey | Uint8Array }> {
-  const row = await db
-    .select({ id: jwks.id, privateKey: jwks.privateKey })
-    .from(jwks)
-    .where(
-      and(
-        eq(jwks.alg, alg),
-        or(isNull(jwks.expiresAt), gt(jwks.expiresAt, new Date()))
-      )
-    )
-    .orderBy(desc(jwks.createdAt))
-    .limit(1)
-    .get();
+  const now = new Date();
+  const row = (await readSigningKeys([alg])).find(
+    ({ expiresAt }) => !expiresAt || expiresAt > now
+  );
 
   const key = row
     ? { id: row.id, privateKey: decryptPrivateKey(row.privateKey) }

@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 
-import { decodeJwt } from "jose";
+import { decodeJwt, decodeProtectedHeader } from "jose";
 import { beforeEach, describe, expect, it } from "vitest";
 
 import { createAuthenticationContext } from "@/lib/auth/auth-context";
@@ -12,7 +12,7 @@ import {
 } from "@/lib/auth/oidc/disclosure/context";
 import { db } from "@/lib/db/connection";
 import { sessions, verifications } from "@/lib/db/schema/auth";
-import { oauthClients } from "@/lib/db/schema/oauth-provider";
+import { jwks, oauthClients } from "@/lib/db/schema/oauth-provider";
 import { seedTestCodeConsent } from "@/test-utils/authorization-code-test-utils";
 import { createTestUser, resetDatabase } from "@/test-utils/db-test-utils";
 import { postTokenWithDpop } from "@/test-utils/dpop-test-utils";
@@ -66,7 +66,8 @@ describe("authorization_code id_token claims filtering", () => {
     await resetDatabase();
   });
 
-  it("applies claims.id_token filters during a live authorization_code exchange", async () => {
+  it("mints the first signing key and applies ID token filters during code exchange", async () => {
+    await db.delete(jwks).run();
     const userId = await createTestUser({ emailVerified: true });
     const codeVerifier = "pkce-verifier-id-token-filter";
     const authorizationCode = "auth-code-id-token-filter";
@@ -146,6 +147,10 @@ describe("authorization_code id_token claims filtering", () => {
 
     expect(status).toBe(200);
     expect(json.id_token).toEqual(expect.any(String));
+    const { kid, alg } = decodeProtectedHeader(json.id_token as string);
+    expect(await db.select().from(jwks).all()).toMatchObject([
+      { id: kid, alg, privateKey: expect.stringContaining('"ct":') },
+    ]);
 
     const releaseContext = await loadReleaseContext(
       releaseIdFor(
