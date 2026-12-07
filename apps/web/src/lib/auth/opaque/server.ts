@@ -1,8 +1,10 @@
 import type { AuthContext } from "@better-auth/core";
+import type { Verification } from "better-auth";
 import type { OpaquePluginOptions, PasswordChangeVia } from "./types";
 
 import { randomBytes } from "node:crypto";
 
+import { getCurrentAdapter } from "@better-auth/core/context";
 import { ready, server } from "@serenity-kit/opaque";
 import { APIError, type BetterAuthPlugin } from "better-auth";
 import {
@@ -553,38 +555,41 @@ export const opaque = (options: OpaquePluginOptions) => {
             "registration record"
           );
 
-          // Consumed before any write so concurrent redemptions of one token
-          // cannot both reset. A failure after this point burns the token.
-          const verification =
-            await ctx.context.internalAdapter.consumeVerificationValue(
-              `${RESET_TOKEN_PREFIX}:${ctx.body.token}`
-            );
+          // Reset tokens have private, random identifiers. Claim one with a
+          // single delete-and-return before writing the new account record.
+          const adapter = await getCurrentAdapter(ctx.context.adapter);
+          const verification = await adapter.consumeOne<Verification>({
+            model: "verification",
+            where: [
+              {
+                field: "identifier",
+                value: `${RESET_TOKEN_PREFIX}:${ctx.body.token}`,
+              },
+              { field: "expiresAt", operator: "gt", value: new Date() },
+            ],
+          });
           if (!verification) {
             throw new APIError("BAD_REQUEST", {
               message: "Invalid reset token",
             });
           }
-
+          const userId = verification.value;
           await storePassword(ctx, {
             registrationRecord: ctx.body.registrationRecord,
             sessionId: null,
-            userId: verification.value,
+            userId,
             via: "reset",
           });
 
           if (options.onPasswordReset) {
-            const user = await ctx.context.internalAdapter.findUserById(
-              verification.value
-            );
+            const user = await ctx.context.internalAdapter.findUserById(userId);
             if (user) {
               await options.onPasswordReset({ user }, ctx.request);
             }
           }
 
           if (options.revokeSessionsOnPasswordReset) {
-            await ctx.context.internalAdapter.deleteUserSessions(
-              verification.value
-            );
+            await ctx.context.internalAdapter.deleteUserSessions(userId);
           }
 
           return ctx.json({ success: true });
