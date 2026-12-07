@@ -118,7 +118,8 @@ test("a public MCP-style client completes PKCE authorization without PAR", async
   });
 });
 
-test("credential authorization requires PAR and shows the approved claims", async ({
+test("credential authorization requires PAR and can retry Allow after a submit error", async ({
+  page,
   request,
 }) => {
   const { cookieHeader, userId } = await createIssuerSession(request);
@@ -170,15 +171,54 @@ test("credential authorization requires PAR and shows the approved claims", asyn
   expect(authorized.status()).toBe(302);
   const consent = new URL(authorized.headers().location ?? "", issuer);
   expect(consent.pathname).toBe("/oauth/consent");
-  const rendered = await request.get(consent.href, {
-    headers: { Cookie: cookieHeader },
-  });
-  expect(rendered.ok()).toBe(true);
-  const consentHtml = await rendered.text();
-  expect(consentHtml).toContain("Zentity Identity Credential");
-  expect(consentHtml).toContain("Verification level");
+  const failedSubmit = await request.post(
+    new URL("/oauth/consent/submit", consent).href,
+    {
+      form: {
+        accept: "true",
+        scope: "scope-that-was-not-requested",
+        oauth_query: consent.search.slice(1),
+      },
+      headers: {
+        Cookie: cookieHeader,
+        Origin: consent.origin,
+        Referer: consent.href,
+      },
+      maxRedirects: 0,
+    }
+  );
+  expect(failedSubmit.status()).toBe(303);
+  const retryUrl = new URL(failedSubmit.headers().location ?? "", issuer);
+  expect(retryUrl.searchParams.get("consent_error")).toBe("consent_failed");
 
-  const callback = await approve(request, consent, cookieHeader);
+  const cookies = cookieHeader.split("; ").map((cookie) => {
+    const separator = cookie.indexOf("=");
+    return {
+      name: cookie.slice(0, separator),
+      value: cookie.slice(separator + 1),
+      url: consent.origin,
+    };
+  });
+  await page.context().addCookies(cookies);
+  await page.goto(retryUrl.href);
+  await expect(page.getByText("Scope not originally requested")).toBeVisible();
+  await expect(page.getByText("Zentity Identity Credential")).toBeVisible();
+  await expect(page.getByText("Verification level")).toBeVisible();
+  const allow = page.getByRole("button", { name: "Allow" });
+  await expect(allow).toBeEnabled();
+
+  const submitUrl = new URL("/oauth/consent/submit", consent).href;
+  // Capture the real form response without navigating to the test RP.
+  await page.route(submitUrl, async (route) => {
+    const response = await route.fetch({ maxRedirects: 0 });
+    await route.fulfill({ response, status: 200 });
+  });
+  const [submitted] = await Promise.all([
+    page.waitForResponse(submitUrl),
+    allow.click(),
+  ]);
+  const callback = new URL(submitted.headers().location ?? "", issuer);
+  expect(callback.origin + callback.pathname).toBe(redirectUri);
   const code = callback.searchParams.get("code");
   expect(
     code,

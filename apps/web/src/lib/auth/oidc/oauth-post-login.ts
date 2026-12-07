@@ -11,6 +11,8 @@
  */
 import { authClient } from "@/lib/auth/auth-client";
 
+import { extractSignedOAuthQuery } from "./oauth-query";
+
 /**
  * Check if the current page has OAuth authorization parameters.
  * The authorize endpoint adds a signed `sig` param to the URL when redirecting
@@ -32,18 +34,7 @@ export function getSignedOAuthQuery(): string | null {
   if (typeof window === "undefined") {
     return null;
   }
-  const params = new URLSearchParams(window.location.search);
-  if (!params.has("sig")) {
-    return null;
-  }
-  const signedParams = new URLSearchParams();
-  for (const [key, value] of params.entries()) {
-    signedParams.append(key, value);
-    if (key === "sig") {
-      break;
-    }
-  }
-  return signedParams.toString();
+  return extractSignedOAuthQuery(new URLSearchParams(window.location.search));
 }
 
 /**

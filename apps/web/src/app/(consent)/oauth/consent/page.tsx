@@ -4,6 +4,7 @@ import { eq } from "drizzle-orm";
 import { headers } from "next/headers";
 
 import { env } from "@/env";
+import { extractSignedOAuthQuery } from "@/lib/auth/oidc/oauth-query";
 import { verifySignedOAuthQuery } from "@/lib/auth/oidc/oauth-request";
 import {
   type AuthMode,
@@ -41,8 +42,11 @@ export default async function OAuthConsentPage({
     }
   }
   const clientId = params.get("client_id");
-  const signedQuery = params.has(CREDENTIAL_DETAILS)
-    ? await verifySignedOAuthQuery(params.toString()).catch(() => null)
+  const signedParams = params.has(CREDENTIAL_DETAILS)
+    ? extractSignedOAuthQuery(params)
+    : null;
+  const signedQuery = signedParams
+    ? await verifySignedOAuthQuery(signedParams).catch(() => null)
     : null;
   const credentialDetails = signedQuery?.get(CREDENTIAL_DETAILS);
   const credentials = credentialDetails
