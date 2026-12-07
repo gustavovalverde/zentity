@@ -11,7 +11,12 @@ const webRoot = join(currentDir, "..", "..", "web");
 export default function globalSetup() {
   process.env.E2E_IDENTITY_SEED_VARIANT ??= "verified_with_profile";
 
-  const result = spawnSync("pnpm", ["exec", "tsx", "e2e/run-global-setup.ts"], {
+  const args = ["exec", "tsx", "e2e/run-global-setup.ts"];
+  if (process.env.E2E_EXTERNAL_WEB_SERVER !== "true") {
+    args.push("--provision-veripass-wallet");
+  }
+
+  const result = spawnSync("pnpm", args, {
     cwd: webRoot,
     stdio: "inherit",
     env: process.env,
