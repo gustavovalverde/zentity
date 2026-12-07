@@ -171,6 +171,7 @@ For the OAuth token transition release, push at the step the header of `apps/web
 | `NEXT_PUBLIC_ZENTITY_URL` | <http://localhost:3000> | Public Zentity URL. Links point here, VP verification expects `<url>/api/auth` as the credential issuer, and the status list is fetched from this origin, so the demo server must reach it |
 | `BETTER_AUTH_SECRET` | demo-rp-secret... | Auth secret |
 | `ZENTITY_URL` | <http://localhost:3000> | Zentity server URL |
+| `PQ_SIGNING_ENABLED` | `false` | Register Vino Delivery with ML-DSA-65 and verify its ID tokens with the same algorithm. Enable the flag in Zentity too. The other scenarios use RS256. |
 | `OAUTH_DPOP_KEY_SEED` | Required in production | Seed (min 32 chars) for the DPoP key that binds Zentity sign-in tokens. Keep it stable and different from `ZPAY_DPOP_KEY_SEED`. Without it, development uses a key that changes on every restart |
 | `DATABASE_URL` | file:./.data/demo-rp.db | SQLite database URL |
 | `OIDC4VCI_WALLET_CLIENT_ID` | unset | Registered VeriPass wallet client ID |
@@ -188,7 +189,7 @@ For the OAuth token transition release, push at the step the header of `apps/web
 ## Architecture
 
 - **Next.js 16** with App Router
-- **Better Auth** with the `genericOAuth` plugin for scenario sign-in and step-up
+- **Better Auth** with the `genericOAuth` plugin for scenario sign-in and step-up. When an ID token includes `at_hash` alongside an access token, the callback checks the binding with the algorithm and public key that verified the ID token. An unsupported combination or mismatched digest rejects the sign-in. [OpenID Connect Token Hash Algorithms, draft 00](https://openid.net/specs/openid-connect-token-hash-algorithms-1_0-00.html#section-2).
 - **DPoP sign-in**: `genericOAuth` signs the code exchange and refresh with one key derived from `OAUTH_DPOP_KEY_SEED` and sends `dpop_jkt` on the authorization request. Userinfo, the agent bootstrap token exchange, validity pulls, and Proof-of-Human requests present the tokens with the same key. Sign-in does not use PAR: Zentity's PAR endpoint requires a `resource` indicator, which would change the access token audience
 - **shadcn/ui** for components
 - **SQLite** (via better-sqlite3) for session storage
@@ -251,7 +252,7 @@ The `/veripass` page implements a digital credential wallet with an OID4VP verif
 
 1. User selects a verifier scenario
 2. A DCQL query is built from the scenario's required claims
-3. A VP session is created with a JAR JWT signed using x5c chain (`client_id` is `x509_hash:<leaf certificate thumbprint>`). The session row stores the signed request, and the wallet can fetch it once from `/api/oid4vp/request` before the session expires.
+3. A VP session is created with a JAR JWT signed using x5c chain (`client_id` is `x509_hash:<leaf certificate thumbprint>`). The session row stores the signed request, and the wallet can fetch it once from `/api/oid4vp/request` before the session expires. VeriPass clears the stored response decryption key when verification succeeds or fails. Requests after the five-minute deadline are rejected. Starting a new session clears the keys of expired sessions that no wallet completed.
 4. The wallet selects disclosures matching the query and creates a VP token
 5. The verifier receives the `direct_post.jwt` response (JARM with ECDH-ES P-256 encryption)
 6. The SD-JWT presentation is verified (see below), with the session's `client_id` as the expected KB-JWT audience

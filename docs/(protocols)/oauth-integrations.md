@@ -464,7 +464,7 @@ The `ath` claim is only included when presenting the access token at a resource 
 | --- | --- | --- |
 | Access token for a Zentity endpoint (`userinfo`, the app's APIs) | Opaque (random string) | n/a |
 | Access token for a resource server outside Zentity (the MCP server, the agent wallet) or the OID4VCI credential endpoint | JWT, `typ: at+jwt` | EdDSA |
-| ID token | JWT | RS256 |
+| ID token | JWT | RS256 by default, ML-DSA-65 by client registration |
 | Token type | `"DPoP"` | n/a |
 
 Opaque access tokens keep the user and the DPoP binding server-side. A JWT access token names at most one audience outside Zentity: a request for two such resources is refused with `invalid_target`, at the authorization, PAR, challenge, backchannel, and token endpoints alike. For a pairwise client, the token's `sub` is pairwise for that client and audience together, so the MCP server, the agent wallet, and the client's own ID tokens each see a different value for the same user (see [Pairwise subject identifiers](#pairwise-subject-identifiers)). The OAuth provider makes the subject pairwise under `accessTokenSubject: "pairwise"` and adds `ba_sub`, the user id encrypted with a key only the provider holds; Zentity's signer then replaces the provider's client-level `sub` with the audience's value. A token whose audiences are all Zentity-hosted, such as one for the OID4VCI credential endpoint, keeps the client-level value. UserInfo, `/oauth2/introspect`, and Zentity's own endpoints that validate a JWT access token read the user from `ba_sub`, so UserInfo still answers with the ID-token `sub`. The ciphertext is randomized per token, so it does not link a user across clients or audiences.
@@ -481,13 +481,16 @@ A revoked JWT access token still verifies against the JWKS, so a resource server
 
 | Algorithm | Usage | Notes |
 | --- | --- | --- |
-| RS256 | ID tokens | OIDC Discovery 1.0 mandates RS256 support |
+| RS256 | ID tokens, back-channel logout tokens, and verifiable credentials | 3072-bit RSA |
+| ML-DSA-65 | ID tokens and back-channel logout tokens for opted-in clients | Available with `PQ_SIGNING_ENABLED=true` |
 | ES256 | DPoP proofs | Client-side only |
 | EdDSA | Access token JWTs (internal) | Compact 64-byte signatures |
 
-ID tokens are always RS256: the OAuth provider computes `at_hash` for its configured algorithm, so `id_token_signed_response_alg` is not honored.
+For JWT access tokens, a resource can pin RS256 or EdDSA with `signingAlgorithm`. An unsupported pin fails signing. EdDSA is the default when the resource has no pin.
 
-Signing keys are managed by the Better Auth `jwt` plugin. Each algorithm's key is generated on first use, signs for 90 days, and is then replaced on the next signature. A replaced key stays in the JWKS for 365 days, the lifetime of an SD-JWT VC, so every token and credential it signed remains verifiable. Administrators can rotate a key early with the `admin.rotateSigningKey` tRPC mutation and delete keys past the grace period with `admin.cleanupExpiredKeys`.
+Clients use RS256 by default. When discovery includes ML-DSA-65 in `id_token_signing_alg_values_supported`, add `"id_token_signed_response_alg": "ML-DSA-65"` to your registration to select it for ID tokens from sign-in and refresh, and for back-channel logout tokens. Use the shared `jwks_uri` to select the signing key by `kid`. For an ML-DSA-65 ID token, verify `at_hash` as the base64url-encoded first 32 bytes of a 64-byte SHAKE256 digest of the access token, as specified in OpenID Connect Token Hash Algorithms draft 00. Access token and credential signing retain their classical algorithms.
+
+Signing keys are managed by the Better Auth `jwt` plugin. With post-quantum signing enabled, Zentity provisions both ID token signing keys at startup. Other keys are generated on first use. Each key signs for 90 days and is then replaced when needed. A replaced key stays in the JWKS for 365 days, the lifetime of an SD-JWT VC, so every token and credential it signed remains verifiable. Administrators can rotate a key early with the `admin.rotateSigningKey` tRPC mutation and delete keys past the grace period with `admin.cleanupExpiredKeys`.
 
 ### Client registration
 

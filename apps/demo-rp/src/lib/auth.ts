@@ -1,6 +1,5 @@
 import "server-only";
 
-import crypto from "node:crypto";
 import { defineRequestState } from "@better-auth/core/context";
 import { drizzleAdapter } from "@better-auth/drizzle-adapter";
 import { createOpenIdTokenVerifier, fetchUserInfo } from "@zentity/sdk/rp";
@@ -9,7 +8,6 @@ import { nextCookies } from "better-auth/next-js";
 import type { DpopKeyPair } from "better-auth/oauth2/dpop-client";
 import { genericOAuth } from "better-auth/plugins";
 import { and, eq, sql } from "drizzle-orm";
-import { decodeProtectedHeader } from "jose";
 
 import { getDb } from "@/lib/db/connection";
 import { account, session, user, verification } from "@/lib/db/schema";
@@ -19,6 +17,7 @@ import {
   getOAuthDpopClient,
   getOAuthDpopKeyPair,
 } from "@/lib/oauth-dpop-client";
+import { validateAtHash } from "@/lib/oidc-token-hash";
 import type { RouteScenario } from "@/scenarios/route-scenario";
 import {
   ROUTE_SCENARIO_IDS,
@@ -50,35 +49,11 @@ function getIdTokenVerifier() {
   return idTokenVerifier;
 }
 
-async function verifyIdToken(
-  idToken: string
-): Promise<Record<string, unknown>> {
-  const { payload } = await getIdTokenVerifier().verify(idToken);
-  return payload as Record<string, unknown>;
-}
-
-const ALG_TO_HASH: Record<string, string> = {
-  RS256: "sha256",
-  ES256: "sha256",
-  PS256: "sha256",
-  EdDSA: "sha512",
-};
-
-function validateAtHash(accessToken: string, idToken: string, atHash: string) {
-  const header = decodeProtectedHeader(idToken);
-  const hashAlg = ALG_TO_HASH[header.alg ?? "RS256"] ?? "sha256";
-  const hash = crypto.createHash(hashAlg).update(accessToken, "ascii").digest();
-  const expected = hash.subarray(0, hash.length / 2).toString("base64url");
-
-  if (atHash !== expected) {
-    throw new Error("ID token at_hash mismatch");
-  }
-}
-
-async function buildOAuthProfile(tokens: {
-  accessToken?: string | undefined;
-  idToken?: string | undefined;
-}) {
+async function buildOAuthProfile(
+  tokens: { accessToken?: string | undefined; idToken?: string | undefined },
+  clientId: string,
+  idTokenSigningAlgorithm: string
+) {
   let body: Record<string, unknown> = {};
 
   if (tokens.accessToken) {
@@ -97,11 +72,23 @@ async function buildOAuthProfile(tokens: {
 
   // Merge id_token claims (proof/assurance claims only — PII comes from userinfo)
   if (tokens.idToken) {
-    const idTokenClaims = await verifyIdToken(tokens.idToken);
+    const {
+      payload: idTokenClaims,
+      protectedHeader,
+      key,
+    } = await getIdTokenVerifier().verify(tokens.idToken, {
+      audience: clientId,
+      algorithms: [idTokenSigningAlgorithm],
+    });
 
     // Validate at_hash binding (OIDC Core §3.1.3.6)
-    if (tokens.accessToken && typeof idTokenClaims.at_hash === "string") {
-      validateAtHash(tokens.accessToken, tokens.idToken, idTokenClaims.at_hash);
+    if (tokens.accessToken && idTokenClaims.at_hash !== undefined) {
+      await validateAtHash(
+        tokens.accessToken,
+        idTokenClaims.at_hash,
+        protectedHeader.alg,
+        key
+      );
     }
 
     // id_token as base, userinfo on top — userinfo wins for identity PII
@@ -189,6 +176,7 @@ function makeProviderConfig(
   clientSecret: string,
   scopes: string[],
   dpopKeyPair: DpopKeyPair,
+  idTokenSigningAlgorithm: string,
   authorizationUrlParams?: Record<string, string>
 ) {
   return {
@@ -209,7 +197,8 @@ function makeProviderConfig(
     pushedAuthorizationRequest: "auto" as const,
     overrideUserInfo: true,
     authorizationUrlParams,
-    getUserInfo: buildOAuthProfile,
+    getUserInfo: (tokens: Parameters<typeof buildOAuthProfile>[0]) =>
+      buildOAuthProfile(tokens, clientId, idTokenSigningAlgorithm),
     async mapProfileToUser(profile: Record<string, unknown>) {
       await pendingProfile.set({ providerId: oauthProviderId, profile });
       const subject =
@@ -308,6 +297,9 @@ function createAuth(
               client.clientSecret,
               scenario.signInScopes,
               dpopKeyPair,
+              (env.PQ_SIGNING_ENABLED &&
+                scenario.dcr.idTokenSigningAlgorithm) ||
+                "RS256",
               buildAuthorizationUrlParams(scenario)
             ),
           ];

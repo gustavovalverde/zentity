@@ -6,6 +6,7 @@
     "vitest.integration.setup.mts",
     "e2e/run-global-setup.ts",
     "e2e/automation/*.ts",
+    "e2e/oidc/pqc-technical-journey.ts",
     "scripts/*.ts",
     "src/lib/auth/oidc/mcp-client.ts!"
   ],

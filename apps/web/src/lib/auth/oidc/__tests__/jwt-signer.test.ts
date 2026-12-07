@@ -103,6 +103,34 @@ describe("jwt-signer multi-algorithm dispatcher", () => {
     });
   });
 
+  it("uses the requested algorithm even when a token has scope", async () => {
+    const token = await signJwt(
+      { scope: "openid" },
+      { typ: "at+jwt" },
+      { signingAlgorithm: "RS256" }
+    );
+    const key = await importJWK(rsaPublicJwk, "RS256");
+    const { protectedHeader, payload } = await jwtVerify(token, key);
+    expect(protectedHeader).toMatchObject({
+      alg: "RS256",
+      kid: rsaKid,
+      typ: "at+jwt",
+    });
+    expect(payload.scope).toBe("openid");
+  });
+
+  it("uses the requested algorithm even when a token has no scope", async () => {
+    const token = await signJwt({}, undefined, { signingAlgorithm: "EdDSA" });
+    const key = await importJWK(edDsaPublicJwk, "EdDSA");
+    expect((await jwtVerify(token, key)).protectedHeader.kid).toBe(edDsaKid);
+  });
+
+  it("rejects a requested algorithm without a signing key configuration", async () => {
+    await expect(
+      signJwt({ scope: "openid" }, undefined, { signingAlgorithm: "ES256" })
+    ).rejects.toThrow("Unsupported JWT signing algorithm: ES256");
+  });
+
   describe("access token subjects", () => {
     const decodePayload = (token: string) =>
       JSON.parse(

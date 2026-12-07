@@ -1,7 +1,7 @@
 import "server-only";
 
 import { resolve } from "node:path";
-import { and, eq, gt, isNull } from "drizzle-orm";
+import { and, eq, gt, isNull, lte, ne, or, sql } from "drizzle-orm";
 import { exportJWK, generateKeyPair } from "jose";
 import { getDb } from "@/lib/db/connection";
 import { vpSessions } from "@/lib/db/schema";
@@ -89,7 +89,8 @@ export async function createVpSession(
   const requestUri = `${appUrl}/api/oid4vp/request?session_id=${sessionId}`;
   const authorizationUri = `openid4vp://?request_uri=${encodeURIComponent(requestUri)}&client_id=${encodeURIComponent(clientId)}`;
 
-  // Store session
+  // Abandoned sessions have no later request that would erase their keys.
+  await eraseExpiredVpKeys();
   const db = getDb();
   const now = new Date();
   await db.insert(vpSessions).values({
@@ -124,15 +125,20 @@ export async function consumeSignedRequest(
     .where(
       and(
         eq(vpSessions.id, sessionId),
+        eq(vpSessions.status, "pending"),
         isNull(vpSessions.requestFetchedAt),
         gt(vpSessions.expiresAt, now)
       )
     )
     .returning({ signedRequest: vpSessions.signedRequest });
+  if (!fetched) {
+    await eraseExpiredVpKeys(sessionId);
+  }
   return fetched?.signedRequest ?? null;
 }
 
-export function getVpSession(sessionId: string) {
+export async function getVpSession(sessionId: string) {
+  await eraseExpiredVpKeys(sessionId);
   const db = getDb();
   return db.select().from(vpSessions).where(eq(vpSessions.id, sessionId)).get();
 }
@@ -142,13 +148,46 @@ export function getVpSessionByState(state: string) {
   return db.select().from(vpSessions).where(eq(vpSessions.state, state)).get();
 }
 
+export async function eraseExpiredVpKeys(sessionId?: string) {
+  // Include completed rows written before terminal transitions erased the key.
+  await getDb()
+    .update(vpSessions)
+    .set({
+      status: sql`case when ${vpSessions.status} = 'pending' then 'expired' else ${vpSessions.status} end`,
+      encryptionKey: "",
+    })
+    .where(
+      and(
+        sessionId === undefined ? undefined : eq(vpSessions.id, sessionId),
+        ne(vpSessions.encryptionKey, ""),
+        or(
+          ne(vpSessions.status, "pending"),
+          lte(vpSessions.expiresAt, new Date())
+        )
+      )
+    );
+}
+
 export async function updateVpSession(
   sessionId: string,
   updates: {
-    status?: "pending" | "verified" | "expired" | "failed";
+    status: "verified" | "failed";
     result?: string;
   }
 ) {
-  const db = getDb();
-  await db.update(vpSessions).set(updates).where(eq(vpSessions.id, sessionId));
+  const result = await getDb()
+    .update(vpSessions)
+    .set({ ...updates, encryptionKey: "" })
+    .where(
+      and(
+        eq(vpSessions.id, sessionId),
+        eq(vpSessions.status, "pending"),
+        gt(vpSessions.expiresAt, new Date())
+      )
+    );
+  if (result.rowsAffected === 0) {
+    await eraseExpiredVpKeys(sessionId);
+    return false;
+  }
+  return true;
 }

@@ -542,6 +542,54 @@ export function extractIssuedCredential(
   return body.credentials?.[0]?.credential;
 }
 
+export async function issueCredentialForPresentation(
+  request: APIRequestContext,
+  credentialConfigurationId = oidcConfig.identityCredentialConfigurationId,
+  session?: { cookieHeader: string; userId: string }
+) {
+  const { cookieHeader, userId } =
+    session ?? (await createIssuerSession(request));
+  const { clientId, clientSecret } = await createWalletClient(
+    request,
+    cookieHeader
+  );
+  const dpopBinding = await createDpopBinding();
+  const { preAuthorizedCode } = await createCredentialOffer(request, {
+    cookieHeader,
+    clientId,
+    userId,
+    credentialConfigurationId,
+  });
+
+  const tokenRes = await exchangePreAuthorizedCode(request, {
+    preAuthorizedCode,
+    clientId,
+    clientSecret,
+    dpopBinding,
+  });
+  expect(tokenRes.status()).toBe(200);
+  const tokens = (await tokenRes.json()) as { access_token: string };
+
+  const { proofJwt, holderKeyPair, holderJwk } = await createProofJwt(
+    await fetchCNonce(request)
+  );
+  const credentialRes = await issueCredential(request, {
+    accessToken: tokens.access_token,
+    credentialConfigurationId,
+    proofJwt,
+    dpopBinding,
+  });
+  expect(credentialRes.status()).toBe(200);
+  const issued = (await credentialRes.json()) as Parameters<
+    typeof extractIssuedCredential
+  >[0];
+  const credential = extractIssuedCredential(issued);
+  if (!credential) {
+    throw new Error("missing credential in issuance response");
+  }
+  return { credential, holderKeyPair, holderJwk };
+}
+
 export async function fetchIssuerJwks(request: APIRequestContext) {
   const res = await request.get(`${AUTH_BASE_URL}/oauth2/jwks`);
   expect(res.ok()).toBeTruthy();
@@ -557,13 +605,17 @@ export async function verifyIssuedCredential(input: {
   holderJwk: JWK;
   jwks: { keys: JWK[] };
   expectedVct: string;
+  algorithms?: string[];
 }) {
   const [sdJwt] = input.credential.split("~");
   if (!sdJwt) {
     throw new Error("Credential missing SD-JWT payload");
   }
   const jwkSet = createLocalJWKSet(input.jwks);
-  const verified = await jwtVerify(sdJwt, jwkSet, { issuer: ISSUER });
+  const verified = await jwtVerify(sdJwt, jwkSet, {
+    issuer: ISSUER,
+    ...(input.algorithms ? { algorithms: input.algorithms } : {}),
+  });
   const payload = verified.payload as Record<string, unknown>;
   // Holder binding is `cnf.jwk`; a subject would link the holder across
   // verifiers.
@@ -581,7 +633,7 @@ export async function verifyIssuedCredential(input: {
   return payload;
 }
 
-function openE2eDatabase() {
+export function openE2eDatabase() {
   const dbUrl =
     process.env.E2E_TURSO_DATABASE_URL ||
     process.env.TURSO_DATABASE_URL ||
