@@ -101,11 +101,7 @@ const zentityOrigins = [
   normalizeResource(getAuthIssuer()),
 ];
 
-/**
- * Whether a resource indicator names an endpoint Zentity serves itself. User
- * access tokens for these endpoints are opaque reference tokens (ADR
- * privacy/0015).
- */
+/** Whether the resource names an endpoint Zentity serves itself. */
 export function isZentityHostedResource(resource: string): boolean {
   const normalized = normalizeResource(resource);
   return zentityOrigins.some(

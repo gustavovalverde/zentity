@@ -248,7 +248,7 @@ describe("RFC 9728 — protected resource metadata", () => {
     expect((body.authorization_servers as string[])[0]).toContain("/api/auth");
   });
 
-  it("includes scopes_supported with all OAuth scopes", async () => {
+  it("advertises scopes available at the app resource", async () => {
     const { GET } = await import(
       "@/app/.well-known/oauth-protected-resource/route"
     );
@@ -266,7 +266,7 @@ describe("RFC 9728 — protected resource metadata", () => {
       expect(scopes).toContain(is);
     }
     expect(scopes).toContain("compliance:read");
-    expect(scopes).toContain("identity_verification");
+    expect(scopes).not.toContain("identity_verification");
   });
 
   it("advertises header tokens and the DPoP proof algorithm", async () => {
