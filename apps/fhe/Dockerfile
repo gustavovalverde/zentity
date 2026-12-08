@@ -57,7 +57,7 @@ RUN --mount=type=cache,id=s/6bb539e1-aad1-4b72-baf0-6e9253435464-/usr/local/carg
     cp ${APP_HOME}/target/release/fhe-service ${APP_HOME}/fhe-service
 
 # --- Stage 2: Runtime ---
-FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS runtime
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime
 
 ARG APP_UID
 ARG APP_GID
