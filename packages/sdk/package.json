@@ -48,7 +48,7 @@
     "@noble/curves": "^2.4.0",
     "@noble/hashes": "2.4.0",
     "@serenity-kit/opaque": "^1.1.0",
-    "@x402/core": "^2.31.0",
+    "@x402/core": "^2.32.0",
     "jose": "^6.3.0",
     "zod": "^4.6.7"
   },
