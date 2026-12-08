@@ -4,7 +4,6 @@ import { decodeJwt } from "jose";
 const TRAILING_SLASHES_REGEX = /\/+$/;
 
 import {
-  BUILT_IN_WALLET_CLIENT_ID,
   createCredentialOffer,
   createDpopBinding,
   createIssuerSession,
@@ -58,7 +57,10 @@ test.describe("OIDC4VCI issuer", () => {
     request,
   }) => {
     const { cookieHeader, userId } = await createIssuerSession(request);
-    const clientId = BUILT_IN_WALLET_CLIENT_ID;
+    const { clientId, clientSecret } = await createWalletClient(
+      request,
+      cookieHeader
+    );
     const dpopBinding = await createDpopBinding();
     const { preAuthorizedCode } = await createCredentialOffer(request, {
       cookieHeader,
@@ -70,6 +72,7 @@ test.describe("OIDC4VCI issuer", () => {
     const tokenRes = await exchangePreAuthorizedCode(request, {
       preAuthorizedCode,
       clientId,
+      clientSecret,
       dpopBinding,
     });
     expect(tokenRes.status()).toBe(200);
@@ -80,7 +83,6 @@ test.describe("OIDC4VCI issuer", () => {
       }>;
     };
 
-    // The built-in wallet is pairwise too.
     expect(decodeJwt(tokens.access_token).sub).not.toBe(userId);
 
     const credentialIdentifier =
@@ -117,7 +119,10 @@ test.describe("OIDC4VCI issuer", () => {
   test("issues a credential to a registered wallet", async ({ request }) => {
     const { cookieHeader, userId } = await createIssuerSession(request);
     // Registered through `/oauth2/create-client`, so pairwise.
-    const clientId = await createWalletClient(request, cookieHeader);
+    const { clientId, clientSecret } = await createWalletClient(
+      request,
+      cookieHeader
+    );
     const dpopBinding = await createDpopBinding();
     const { preAuthorizedCode } = await createCredentialOffer(request, {
       cookieHeader,
@@ -129,6 +134,7 @@ test.describe("OIDC4VCI issuer", () => {
     const tokenRes = await exchangePreAuthorizedCode(request, {
       preAuthorizedCode,
       clientId,
+      clientSecret,
       dpopBinding,
     });
     expect(tokenRes.status()).toBe(200);
@@ -171,7 +177,10 @@ test.describe("OIDC4VCI issuer", () => {
     // OID4VCI 1.0 identifies the credential by credential_identifier or
     // credential_configuration_id; a Draft 11 format + vct request is refused.
     const { cookieHeader, userId } = await createIssuerSession(request);
-    const clientId = BUILT_IN_WALLET_CLIENT_ID;
+    const { clientId, clientSecret } = await createWalletClient(
+      request,
+      cookieHeader
+    );
     const dpopBinding = await createDpopBinding();
     const { preAuthorizedCode } = await createCredentialOffer(request, {
       cookieHeader,
@@ -183,6 +192,7 @@ test.describe("OIDC4VCI issuer", () => {
     const tokenRes = await exchangePreAuthorizedCode(request, {
       preAuthorizedCode,
       clientId,
+      clientSecret,
       dpopBinding,
     });
     expect(tokenRes.status()).toBe(200);
@@ -203,7 +213,10 @@ test.describe("OIDC4VCI issuer", () => {
 
   test("rejects reuse of a c_nonce", async ({ request }) => {
     const { cookieHeader, userId } = await createIssuerSession(request);
-    const clientId = BUILT_IN_WALLET_CLIENT_ID;
+    const { clientId, clientSecret } = await createWalletClient(
+      request,
+      cookieHeader
+    );
     const dpopBinding = await createDpopBinding();
     const { preAuthorizedCode } = await createCredentialOffer(request, {
       cookieHeader,
@@ -215,6 +228,7 @@ test.describe("OIDC4VCI issuer", () => {
     const tokenRes = await exchangePreAuthorizedCode(request, {
       preAuthorizedCode,
       clientId,
+      clientSecret,
       dpopBinding,
     });
     expect(tokenRes.status()).toBe(200);
@@ -232,8 +246,23 @@ test.describe("OIDC4VCI issuer", () => {
     });
     expect(first.status()).toBe(200);
 
+    const nextOffer = await createCredentialOffer(request, {
+      cookieHeader,
+      clientId,
+      userId,
+      credentialConfigurationId: oidcConfig.identityCredentialConfigurationId,
+    });
+    const nextToken = await exchangePreAuthorizedCode(request, {
+      ...nextOffer,
+      clientId,
+      clientSecret,
+      dpopBinding,
+    });
+    expect(nextToken.status()).toBe(200);
+    const nextTokens = (await nextToken.json()) as { access_token: string };
+
     const second = await issueCredential(request, {
-      accessToken: tokens.access_token,
+      accessToken: nextTokens.access_token,
       credentialConfigurationId: oidcConfig.identityCredentialConfigurationId,
       proofJwt,
       dpopBinding,
@@ -244,11 +273,16 @@ test.describe("OIDC4VCI issuer", () => {
   });
 
   test("rejects invalid pre-authorized codes", async ({ request }) => {
-    const clientId = BUILT_IN_WALLET_CLIENT_ID;
+    const { cookieHeader } = await createIssuerSession(request);
+    const { clientId, clientSecret } = await createWalletClient(
+      request,
+      cookieHeader
+    );
     const dpopBinding = await createDpopBinding();
     const tokenRes = await exchangePreAuthorizedCode(request, {
       preAuthorizedCode: "not-a-real-code",
       clientId,
+      clientSecret,
       dpopBinding,
     });
     expect(tokenRes.status()).toBe(400);
@@ -260,7 +294,10 @@ test.describe("OIDC4VCI issuer", () => {
     request,
   }) => {
     const { cookieHeader, userId } = await createIssuerSession(request);
-    const clientId = BUILT_IN_WALLET_CLIENT_ID;
+    const { clientId, clientSecret } = await createWalletClient(
+      request,
+      cookieHeader
+    );
     const dpopBinding = await createDpopBinding();
     const { preAuthorizedCode } = await createCredentialOffer(request, {
       cookieHeader,
@@ -272,6 +309,7 @@ test.describe("OIDC4VCI issuer", () => {
     const tokenRes = await exchangePreAuthorizedCode(request, {
       preAuthorizedCode,
       clientId,
+      clientSecret,
       dpopBinding,
     });
     expect(tokenRes.status()).toBe(200);
@@ -322,7 +360,10 @@ test.describe("OIDC4VCI issuer", () => {
     request,
   }) => {
     const { cookieHeader, userId } = await createIssuerSession(request);
-    const clientId = BUILT_IN_WALLET_CLIENT_ID;
+    const { clientId, clientSecret } = await createWalletClient(
+      request,
+      cookieHeader
+    );
     const dpopBinding = await createDpopBinding();
     const { preAuthorizedCode } = await createCredentialOffer(request, {
       cookieHeader,
@@ -334,6 +375,7 @@ test.describe("OIDC4VCI issuer", () => {
     const tokenRes = await exchangePreAuthorizedCode(request, {
       preAuthorizedCode,
       clientId,
+      clientSecret,
       dpopBinding,
     });
     expect(tokenRes.status()).toBe(200);

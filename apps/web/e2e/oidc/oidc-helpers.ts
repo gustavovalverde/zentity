@@ -26,7 +26,13 @@ import {
   SignJWT,
 } from "jose";
 
+import {
+  identityBundles,
+  identityVerifications,
+} from "../../src/lib/db/schema/identity";
 import { oidc4vciIssuedCredentials } from "../../src/lib/db/schema/oidc-credentials";
+import { verificationChecks } from "../../src/lib/db/schema/privacy";
+import { VERIFICATION_CHECK_TYPES } from "../../src/lib/identity/verification/compliance";
 
 type DpopKeyPair = Awaited<ReturnType<typeof generateKeyPair>>;
 
@@ -282,12 +288,6 @@ export async function createIssuerSession(_request: APIRequestContext) {
 
 // --- OAuth/OIDC4VCI Helpers ---
 
-/**
- * The wallet client the server creates for itself, which the dashboard's
- * credential offer targets by default. It is pairwise like every client.
- */
-export const BUILT_IN_WALLET_CLIENT_ID = "zentity-wallet";
-
 /** A wallet registered through `/oauth2/create-client`, which is pairwise. */
 export async function createWalletClient(
   request: APIRequestContext,
@@ -296,7 +296,7 @@ export async function createWalletClient(
   const res = await request.post(`${AUTH_BASE_URL}/oauth2/create-client`, {
     data: {
       redirect_uris: ["https://wallet.example/cb"],
-      token_endpoint_auth_method: "none",
+      token_endpoint_auth_method: "client_secret_post",
       skip_consent: true,
       grant_types: ["urn:ietf:params:oauth:grant-type:pre-authorized_code"],
     },
@@ -306,11 +306,14 @@ export async function createWalletClient(
     },
   });
   expect(res.ok()).toBeTruthy();
-  const body = (await res.json()) as { client_id?: string };
-  if (!body.client_id) {
-    throw new Error("Missing client_id from OAuth client creation");
+  const body = (await res.json()) as {
+    client_id?: string;
+    client_secret?: string;
+  };
+  if (!(body.client_id && body.client_secret)) {
+    throw new Error("Missing credentials from wallet client creation");
   }
-  return body.client_id;
+  return { clientId: body.client_id, clientSecret: body.client_secret };
 }
 
 const CIBA_GRANT_TYPE = "urn:openid:params:grant-type:ciba";
@@ -350,6 +353,7 @@ export async function createCredentialOffer(
     credentialConfigurationId: string;
   }
 ) {
+  await seedIssuerEvidence(input.userId);
   const res = await request.post(`${AUTH_BASE_URL}/oidc4vci/credential-offer`, {
     data: {
       client_id: input.clientId,
@@ -391,6 +395,7 @@ export async function exchangePreAuthorizedCode(
   input: {
     preAuthorizedCode: string;
     clientId?: string;
+    clientSecret?: string;
     dpopBinding?: DpopBinding;
   }
 ) {
@@ -402,6 +407,9 @@ export async function exchangePreAuthorizedCode(
   form.set("pre-authorized_code", input.preAuthorizedCode);
   if (input.clientId) {
     form.set("client_id", input.clientId);
+  }
+  if (input.clientSecret) {
+    form.set("client_secret", input.clientSecret);
   }
 
   return sendDpopRequest(
@@ -534,6 +542,54 @@ export function extractIssuedCredential(
   return body.credentials?.[0]?.credential;
 }
 
+export async function issueCredentialForPresentation(
+  request: APIRequestContext,
+  credentialConfigurationId = oidcConfig.identityCredentialConfigurationId,
+  session?: { cookieHeader: string; userId: string }
+) {
+  const { cookieHeader, userId } =
+    session ?? (await createIssuerSession(request));
+  const { clientId, clientSecret } = await createWalletClient(
+    request,
+    cookieHeader
+  );
+  const dpopBinding = await createDpopBinding();
+  const { preAuthorizedCode } = await createCredentialOffer(request, {
+    cookieHeader,
+    clientId,
+    userId,
+    credentialConfigurationId,
+  });
+
+  const tokenRes = await exchangePreAuthorizedCode(request, {
+    preAuthorizedCode,
+    clientId,
+    clientSecret,
+    dpopBinding,
+  });
+  expect(tokenRes.status()).toBe(200);
+  const tokens = (await tokenRes.json()) as { access_token: string };
+
+  const { proofJwt, holderKeyPair, holderJwk } = await createProofJwt(
+    await fetchCNonce(request)
+  );
+  const credentialRes = await issueCredential(request, {
+    accessToken: tokens.access_token,
+    credentialConfigurationId,
+    proofJwt,
+    dpopBinding,
+  });
+  expect(credentialRes.status()).toBe(200);
+  const issued = (await credentialRes.json()) as Parameters<
+    typeof extractIssuedCredential
+  >[0];
+  const credential = extractIssuedCredential(issued);
+  if (!credential) {
+    throw new Error("missing credential in issuance response");
+  }
+  return { credential, holderKeyPair, holderJwk };
+}
+
 export async function fetchIssuerJwks(request: APIRequestContext) {
   const res = await request.get(`${AUTH_BASE_URL}/oauth2/jwks`);
   expect(res.ok()).toBeTruthy();
@@ -549,13 +605,17 @@ export async function verifyIssuedCredential(input: {
   holderJwk: JWK;
   jwks: { keys: JWK[] };
   expectedVct: string;
+  algorithms?: string[];
 }) {
   const [sdJwt] = input.credential.split("~");
   if (!sdJwt) {
     throw new Error("Credential missing SD-JWT payload");
   }
   const jwkSet = createLocalJWKSet(input.jwks);
-  const verified = await jwtVerify(sdJwt, jwkSet, { issuer: ISSUER });
+  const verified = await jwtVerify(sdJwt, jwkSet, {
+    issuer: ISSUER,
+    ...(input.algorithms ? { algorithms: input.algorithms } : {}),
+  });
   const payload = verified.payload as Record<string, unknown>;
   // Holder binding is `cnf.jwk`; a subject would link the holder across
   // verifiers.
@@ -573,7 +633,7 @@ export async function verifyIssuedCredential(input: {
   return payload;
 }
 
-function openE2eDatabase() {
+export function openE2eDatabase() {
   const dbUrl =
     process.env.E2E_TURSO_DATABASE_URL ||
     process.env.TURSO_DATABASE_URL ||
@@ -590,10 +650,63 @@ function openE2eDatabase() {
 
   return createClient({
     url,
+    timeout: 5000,
     ...(process.env.TURSO_AUTH_TOKEN === undefined
       ? {}
       : { authToken: process.env.TURSO_AUTH_TOKEN }),
   });
+}
+
+export async function seedIssuerEvidence(userId: string) {
+  const client = openE2eDatabase();
+  const db = drizzle(client);
+  try {
+    await db.transaction(async (tx) => {
+      const existing = await tx
+        .select({ verificationId: identityBundles.effectiveVerificationId })
+        .from(identityBundles)
+        .where(eq(identityBundles.userId, userId))
+        .get();
+      if (existing?.verificationId) {
+        return;
+      }
+      const verificationId = crypto.randomUUID();
+      await tx.insert(identityVerifications).values({
+        id: verificationId,
+        userId,
+        method: "nfc_chip",
+        status: "verified",
+        chipNullifier: verificationId,
+        verifiedAt: new Date().toISOString(),
+      });
+      await tx.insert(verificationChecks).values(
+        VERIFICATION_CHECK_TYPES.map((checkType) => ({
+          userId,
+          verificationId,
+          checkType,
+          passed: true,
+          source: "document_signal",
+          evidenceRef: verificationId,
+        }))
+      );
+      const snapshot = {
+        effectiveVerificationId: verificationId,
+        validityStatus: "verified",
+        verificationExpiresAt: new Date(
+          new Date().setUTCHours(48, 0, 0, 0)
+        ).toISOString(),
+      } as const;
+      await tx
+        .insert(identityBundles)
+        .values({ userId, ...snapshot })
+        .onConflictDoUpdate({
+          target: identityBundles.userId,
+          set: snapshot,
+        });
+    });
+  } finally {
+    client.close();
+  }
 }
 
 /** The issued-credential row for the status list entry the credential names. */

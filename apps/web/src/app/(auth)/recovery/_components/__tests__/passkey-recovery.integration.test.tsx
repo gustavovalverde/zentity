@@ -91,14 +91,11 @@ const vaultMocks = vi.hoisted(() => ({
 
 vi.mock("@/lib/privacy/secrets/vault", () => vaultMocks);
 
-vi.mock("@/lib/privacy/zk/binding-context", () => ({
-  registerCredentialBinding: vi.fn().mockResolvedValue(undefined),
-}));
-
 vi.mock("@/lib/auth/redirect", () => ({ redirectTo: vi.fn() }));
 
 vi.mock("@/components/recovery-key-setup", () => ({
   RecoveryKeySetup: () => null,
+  addRecoveryKey: vi.fn(),
 }));
 
 const unlockVaultKey = {
@@ -121,7 +118,6 @@ vi.mock("@/components/vault-unlock", () => ({
       .map((passkey) => passkey.credentialId),
     password: Boolean(access.password?.connected),
     recoveryKey: false,
-    wallet: null,
   }),
   VaultUnlockOptions: ({
     methods,
@@ -190,7 +186,7 @@ const access: VaultAccess = {
   recoveryKey: null,
   secretId: "secret-1",
   unlockingCount: 2,
-  wallet: null,
+  wrapperVersion: 0,
 };
 
 const newPasskey = {
@@ -350,6 +346,14 @@ describe("lost passkey recovery", () => {
     });
   });
 
+  it("shows reset confirmation when requested even if the vault still has a passkey", async () => {
+    render(<VaultRecovery resetRequested />);
+    expect(
+      await screen.findByRole("button", { name: START_OVER_LABEL })
+    ).toBeDefined();
+    expect(trpcMocks.resetVault).not.toHaveBeenCalled();
+  });
+
   describe("connecting the new passkey", () => {
     it("retires the only other passkey when no passkey was used", async () => {
       render(<VaultRecovery newPasskey={newPasskey} />);
@@ -359,11 +363,14 @@ describe("lost passkey recovery", () => {
       );
 
       await waitFor(() =>
-        expect(vaultMocks.removePasskey).toHaveBeenCalledWith({
-          id: "passkey-working",
-          credentialId: "cred-working",
-          opensVault: true,
-        })
+        expect(vaultMocks.removePasskey).toHaveBeenCalledWith(
+          {
+            id: "passkey-working",
+            credentialId: "cred-working",
+            opensVault: true,
+          },
+          unlockVaultKey
+        )
       );
       expect(offeredPasskeys.ids).toEqual([]);
     });
@@ -389,6 +396,7 @@ describe("lost passkey recovery", () => {
         ...access,
         password: null,
         unlockingCount: 1,
+        wrapperVersion: 0,
       });
       passkeyMocks.withPasskeyConfirmation.mockImplementation(
         (action: () => Promise<unknown>) => action()

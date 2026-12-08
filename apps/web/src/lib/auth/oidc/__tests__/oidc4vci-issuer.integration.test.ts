@@ -33,14 +33,16 @@ describe("OID4VCI issuer wire format", () => {
       new Request(`${AUTH_URL}/oidc4vci/status-list`)
     );
     expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("public, max-age=300");
     const statusList = await response.text();
 
     const jwks = (await (await serveJwks()).json()) as JSONWebKeySet;
-    const { protectedHeader } = await jwtVerify(
+    const { payload, protectedHeader } = await jwtVerify(
       statusList,
       createLocalJWKSet(jwks),
       { typ: "statuslist+jwt" }
     );
     expect(protectedHeader.typ).toBe("statuslist+jwt");
+    expect(payload.ttl).toBe(300);
   });
 });

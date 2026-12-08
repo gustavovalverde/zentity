@@ -6,9 +6,19 @@ import { decodeJwt } from "jose";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { env } from "@/env";
+import { getAccountAssurance } from "@/lib/assurance/posture";
 import { auth } from "@/lib/auth/auth-config";
 import { createAuthenticationContext } from "@/lib/auth/auth-context";
 import { db } from "@/lib/db/connection";
+import {
+  createVerification,
+  getIdentityBundleByUserId,
+  upsertIdentityBundle,
+} from "@/lib/db/queries/identity";
+import {
+  insertSignedClaim,
+  upsertEncryptedAttribute,
+} from "@/lib/db/queries/privacy";
 import { sessions } from "@/lib/db/schema/auth";
 import { cibaRequests } from "@/lib/db/schema/ciba";
 import { identityBundles } from "@/lib/db/schema/identity";
@@ -16,6 +26,7 @@ import {
   firstPartyAuthSessions,
   oauthClients,
 } from "@/lib/db/schema/oauth-provider";
+import { materializeVerificationChecks } from "@/lib/identity/verification/materialize";
 import {
   confirmWithPasskey,
   decisionRecord,
@@ -179,6 +190,54 @@ async function seedTier1User(userId: string) {
     .run();
 }
 
+async function seedChipAssurance(
+  userId: string,
+  verificationExpiresAt: string
+) {
+  const verificationId = crypto.randomUUID();
+  const verifiedAt = new Date(Date.now() - 60_000).toISOString();
+  await createVerification({
+    userId,
+    id: verificationId,
+    status: "verified",
+    method: "nfc_chip",
+    chipNullifier: "test-ciba-chip",
+    nationalityCommitment: "test-ciba-nationality",
+    verifiedAt,
+  });
+  await insertSignedClaim({
+    userId,
+    id: crypto.randomUUID(),
+    verificationId,
+    claimType: "chip_verification",
+    claimPayload: "{}",
+    signature: "test-signature",
+    issuedAt: verifiedAt,
+  });
+  await materializeVerificationChecks(userId, verificationId);
+  await upsertIdentityBundle({
+    userId,
+    effectiveVerificationId: verificationId,
+    verificationExpiresAt,
+    validityStatus: "verified",
+    fheKeyId: "test-key",
+    fheStatus: "complete",
+  });
+  for (const attributeType of [
+    "dob_days",
+    "liveness_score",
+    "compliance_level",
+  ]) {
+    await upsertEncryptedAttribute({
+      userId,
+      attributeType,
+      source: "web2_tfhe",
+      keyId: "test-key",
+      ciphertext: Buffer.from("test"),
+    });
+  }
+}
+
 async function approveRequest(authReqId: string, sessionToken: string) {
   const row = await db
     .select({ id: cibaRequests.id })
@@ -230,6 +289,41 @@ describe("CIBA step-up: acr_values at approval time", () => {
     const body = (await response.json()) as { error_description?: string };
     expect(body.error_description).toContain("tier-1");
     expect(body.error_description).toContain("urn:zentity:assurance:tier-2");
+  });
+
+  it("refuses chip assurance at approval and token exchange as soon as evidence expires", async () => {
+    const expiresAt = new Date(Date.now() + 30_000).toISOString();
+    await seedChipAssurance(userId, expiresAt);
+    expect((await getAccountAssurance(userId)).tier).toBe(3);
+
+    const acrValues = storedAcr("urn:zentity:assurance:tier-3");
+    const approved = await insertCibaRequest({ userId, acrValues });
+    const pending = await insertCibaRequest({ userId, acrValues });
+    expect((await approveRequest(approved, sessionToken)).status).toBe(200);
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date(expiresAt));
+      expect((await getIdentityBundleByUserId(userId))?.validityStatus).toBe(
+        "verified"
+      );
+      expect((await getAccountAssurance(userId)).tier).toBe(1);
+      const denied = await approveRequest(pending, sessionToken);
+      expect(denied.status).toBe(403);
+      expect(await denied.json()).toMatchObject({
+        error: "insufficient_user_authentication",
+      });
+      const redemption = await postTokenWithDpop({
+        grant_type: CIBA_GRANT_TYPE,
+        client_secret: TEST_CIBA_CLIENT_SECRET,
+        auth_req_id: approved,
+        client_id: TEST_CLIENT_ID,
+      });
+      expect(redemption.status).toBe(400);
+      expect(redemption.json).toMatchObject({ error: "interaction_required" });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("tier-0 user cannot approve CIBA request requiring tier-1", async () => {

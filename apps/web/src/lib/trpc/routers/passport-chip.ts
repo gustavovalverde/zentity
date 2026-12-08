@@ -10,7 +10,7 @@ import { z } from "zod";
 import { env } from "@/env";
 import { POLICY_VERSION } from "@/lib/blockchain/attestation/policy";
 import { POLICY_HASH } from "@/lib/blockchain/attestation/policy-hash";
-import { db } from "@/lib/db/connection";
+import { isSqliteWriteContention } from "@/lib/db/errors";
 import { upsertAttestationEvidence } from "@/lib/db/queries/attestation";
 import {
   consumeIdentityVerificationSession,
@@ -24,17 +24,21 @@ import {
   isNullifierUsedByOtherUser,
   reconcileIdentityBundle,
   resolveDedupKeyForUser,
+  updateIdentityBundleFheStatus,
 } from "@/lib/db/queries/identity";
 import {
+  getEncryptedAttributeTypesByUserId,
   insertProofArtifact,
   insertSignedClaim,
 } from "@/lib/db/queries/privacy";
+import { currentVerificationStatus } from "@/lib/identity/validity/freshness-deadline";
 import { recordValidityTransition } from "@/lib/identity/validity/transition";
 import {
   calculateBirthYearOffsetFromYear,
   dobToDaysSince1900,
   parseBirthYearFromDob,
 } from "@/lib/identity/verification/birth-year";
+import { isFheComplete } from "@/lib/identity/verification/compliance";
 import {
   computeNullifierSeed,
   NULLIFIER_SEED_SOURCE,
@@ -42,6 +46,7 @@ import {
 import { materializeVerificationChecks } from "@/lib/identity/verification/materialize";
 import { logger } from "@/lib/logging/logger";
 import { scheduleFheEncryption } from "@/lib/privacy/fhe/encryption";
+import { runSecretBlobTransaction } from "@/lib/privacy/secrets/uploads.server";
 import { signAttestationClaim } from "@/lib/privacy/zk/attestation-claims";
 import { computeProofSetHash } from "@/lib/privacy/zk/proof-verification";
 import { verifyZkPassportProofs } from "@/lib/privacy/zk/zkpassport-verifier";
@@ -109,21 +114,26 @@ export const passportChipRouter = router({
   createSession: protectedProcedure.mutation(async ({ ctx }) => {
     const now = Date.now();
     const id = crypto.randomUUID();
-    const session = await createIdentityVerificationSession({
-      id,
-      userId: ctx.userId,
-      method: "nfc_chip",
-      provider: "zkpassport",
-      status: "pending",
-      proofScope: PASSPORT_CHIP_PROOF_SCOPE,
-      proofBinding: buildProofBinding(id),
-      queryHash: expectedQueryHash(),
-      createdAt: now,
-      expiresAt: now + PASSPORT_CHIP_SESSION_TTL_MS,
-      consumedAt: null,
-      requestId: null,
-      verificationId: null,
-    });
+    const session = await runSecretBlobTransaction((tx) =>
+      createIdentityVerificationSession(
+        {
+          id,
+          userId: ctx.userId,
+          method: "nfc_chip",
+          provider: "zkpassport",
+          status: "pending",
+          proofScope: PASSPORT_CHIP_PROOF_SCOPE,
+          proofBinding: buildProofBinding(id),
+          queryHash: expectedQueryHash(),
+          createdAt: now,
+          expiresAt: now + PASSPORT_CHIP_SESSION_TTL_MS,
+          consumedAt: null,
+          requestId: null,
+          verificationId: null,
+        },
+        tx
+      )
+    );
 
     return {
       verificationSessionId: session.id,
@@ -226,41 +236,6 @@ export const passportChipRouter = router({
         });
       }
 
-      const [accountIdentity, nullifierUsed] = await Promise.all([
-        getAccountIdentity(userId),
-        isNullifierUsedByOtherUser(chipNullifier, userId),
-      ]);
-      const bundle = accountIdentity.bundle;
-      const existingVerification = accountIdentity.effectiveVerification;
-
-      if (!bundle?.fheKeyId) {
-        throw new TRPCError({
-          code: "PRECONDITION_FAILED",
-          message: "FHE enrollment required before passport verification",
-        });
-      }
-
-      // Allow re-submission when user is chip-verified but missing profile secret,
-      // only for the SAME passport (nullifier must match to prevent vault/commitment
-      // inconsistency — see tamper-model.md)
-      const isReVerifyForVault =
-        isChipVerified(existingVerification) &&
-        !(await hasProfileSecret(userId)) &&
-        existingVerification?.chipNullifier === chipNullifier;
-
-      if (isChipVerified(existingVerification) && !isReVerifyForVault) {
-        throw new TRPCError({
-          code: "CONFLICT",
-          message: "Passport chip already verified",
-        });
-      }
-      if (nullifierUsed) {
-        throw new TRPCError({
-          code: "CONFLICT",
-          message: "This passport is already registered to another account",
-        });
-      }
-
       // Extract from the verified QueryResult — trusted because proofs passed
       const birthdate = extractBirthdate(result);
       const nationality = extractString(result.nationality);
@@ -298,162 +273,219 @@ export const passportChipRouter = router({
         NULLIFIER_SEED_SOURCE.NFC
       );
 
-      const now = new Date().toISOString();
+      const now = verifyResult.evidence.verifiedAt;
 
-      // Re-verify for vault: reuse existing verification, skip creation
-      const verificationId = isReVerifyForVault
-        ? (existingVerification?.id ?? crypto.randomUUID())
-        : crypto.randomUUID();
+      const writeVerification = runSecretBlobTransaction(async (tx) => {
+        const [accountIdentity, nullifierUsed] = await Promise.all([
+          getAccountIdentity(userId, tx),
+          isNullifierUsedByOtherUser(chipNullifier, userId, tx),
+        ]);
+        const bundle = accountIdentity.bundle;
+        const existingVerification = accountIdentity.effectiveVerification;
 
-      if (!isReVerifyForVault) {
-        await db.transaction(async (tx) => {
-          await createVerification(
-            {
-              id: verificationId,
-              userId,
-              method: "nfc_chip",
-              status: "verified",
-              documentType: documentType ?? null,
-              issuerCountry: issuingCountry ?? null,
-              nameCommitment,
-              dobCommitment,
-              nationalityCommitment,
-              livenessScore: 1.0,
-              birthYearOffset:
-                calculateBirthYearOffsetFromYear(
-                  parseBirthYearFromDob(birthdate)
-                ) ?? null,
-              dedupKey,
-              chipNullifier,
-              nullifierSeed,
-              verifiedAt: now,
-            },
+        if (!bundle?.fheKeyId) {
+          throw new TRPCError({
+            code: "PRECONDITION_FAILED",
+            message: "FHE enrollment required before passport verification",
+          });
+        }
+
+        const hasCurrentChip =
+          isChipVerified(existingVerification) &&
+          currentVerificationStatus({
+            validityStatus: bundle.validityStatus,
+            verificationExpiresAt: accountIdentity.verificationExpiresAt,
+          }) === "verified";
+        const fheTypes = await getEncryptedAttributeTypesByUserId(
+          userId,
+          { keyId: bundle.fheKeyId },
+          tx
+        );
+        const needsEncryption = !isFheComplete(fheTypes, "nfc_chip");
+        const retryVerification =
+          hasCurrentChip &&
+          existingVerification?.chipNullifier === chipNullifier &&
+          (needsEncryption || !(await hasProfileSecret(userId, tx)))
+            ? existingVerification
+            : null;
+        if (hasCurrentChip && !retryVerification) {
+          throw new TRPCError({
+            code: "CONFLICT",
+            message: "Passport chip already verified",
+          });
+        }
+        if (nullifierUsed) {
+          throw new TRPCError({
+            code: "CONFLICT",
+            message: "This passport is already registered to another account",
+          });
+        }
+
+        const id = retryVerification?.id ?? crypto.randomUUID();
+        const consumed = await consumeIdentityVerificationSession(
+          {
+            id: verificationSession.id,
+            verificationEvidence: verifyResult.evidence,
+            requestId: input.requestId,
+            verificationId: id,
+          },
+          tx
+        );
+        if (!consumed) {
+          throw new TRPCError({
+            code: "CONFLICT",
+            message: "Passport chip verification session already used",
+          });
+        }
+        if (needsEncryption && bundle.fheError) {
+          await updateIdentityBundleFheStatus(
+            { userId, fheStatus: "pending", fheKeyId: bundle.fheKeyId },
             tx
           );
+        }
+        if (retryVerification) {
+          return { verificationId: id, needsEncryption };
+        }
 
-          // Store signed claim for chip verification results (tamper-evident)
-          const chipClaimPayload = {
-            type: "chip_verification" as const,
+        await createVerification(
+          {
+            id,
             userId,
-            version: 1,
+            method: "nfc_chip",
+            status: "verified",
+            documentType: documentType ?? null,
+            issuerCountry: issuingCountry ?? null,
+            nameCommitment,
+            dobCommitment,
+            nationalityCommitment,
+            livenessScore: 1.0,
+            birthYearOffset:
+              calculateBirthYearOffsetFromYear(
+                parseBirthYearFromDob(birthdate)
+              ) ?? null,
+            dedupKey,
+            chipNullifier,
+            nullifierSeed,
+            verifiedAt: now,
+          },
+          tx
+        );
+
+        // Store signed claim for chip verification results (tamper-evident)
+        const chipClaimPayload = {
+          type: "chip_verification" as const,
+          userId,
+          version: 1,
+          issuedAt: now,
+          policyVersion: POLICY_VERSION,
+          data: {
+            ageVerified,
+            sanctionsCleared,
+            faceMatchPassed: faceMatchPassed ?? false,
+            livenessScore: 1.0,
+            hasNationality: Boolean(nationalityCommitment),
+            hasName: Boolean(nameCommitment),
+            hasDob: Boolean(dobCommitment),
+          },
+        };
+        const chipClaimSignature = await signAttestationClaim(chipClaimPayload);
+        await insertSignedClaim(
+          {
+            id: crypto.randomUUID(),
+            userId,
+            verificationId: id,
+            claimType: "chip_verification",
+            claimPayload: JSON.stringify(chipClaimPayload),
+            signature: chipClaimSignature,
             issuedAt: now,
-            policyVersion: POLICY_VERSION,
-            data: {
-              ageVerified,
-              sanctionsCleared,
-              faceMatchPassed: faceMatchPassed ?? false,
-              livenessScore: 1.0,
-              hasNationality: Boolean(nationalityCommitment),
-              hasName: Boolean(nameCommitment),
-              hasDob: Boolean(dobCommitment),
-            },
-          };
-          const chipClaimSignature =
-            await signAttestationClaim(chipClaimPayload);
-          await insertSignedClaim(
+          },
+          tx
+        );
+
+        // Store each ZKPassport proof in proof_artifacts
+        const proofHashes: string[] = [];
+        const proofs = input.proofs as ProofResult[];
+        for (const proofResult of proofs) {
+          const proofPayload = proofResult.proof ?? "";
+          const proofHash = crypto
+            .createHash("sha256")
+            .update(proofPayload)
+            .digest("hex");
+          proofHashes.push(proofHash);
+
+          await insertProofArtifact(
             {
               id: crypto.randomUUID(),
               userId,
-              verificationId,
-              claimType: "chip_verification",
-              claimPayload: JSON.stringify(chipClaimPayload),
-              signature: chipClaimSignature,
-              issuedAt: now,
+              verificationId: id,
+              proofSystem: "zkpassport",
+              proofType: proofResult.name ?? "zkpassport",
+              proofHash,
+              proofPayload,
+              verified: true,
+              policyVersion: POLICY_VERSION,
+              metadata: JSON.stringify({
+                verificationSessionId: verificationSession.id,
+                requestId: input.requestId,
+              }),
             },
             tx
           );
+        }
 
-          // Store each ZKPassport proof in proof_artifacts
-          const proofHashes: string[] = [];
-          const proofs = input.proofs as ProofResult[];
-          for (const proofResult of proofs) {
-            const proofPayload = proofResult.proof ?? "";
-            const proofHash = crypto
-              .createHash("sha256")
-              .update(proofPayload)
-              .digest("hex");
-            proofHashes.push(proofHash);
-
-            await insertProofArtifact(
-              {
-                id: crypto.randomUUID(),
-                userId,
-                verificationId,
-                proofSystem: "zkpassport",
-                proofType: proofResult.name ?? "zkpassport",
-                proofHash,
-                proofPayload,
-                verified: true,
-                policyVersion: POLICY_VERSION,
-                metadata: JSON.stringify({
-                  vkeyHash: proofResult.vkeyHash,
-                  version: proofResult.version,
-                  requestId: input.requestId,
-                }),
-              },
-              tx
-            );
-          }
-
-          if (proofHashes.length > 0) {
-            const proofSetHash = computeProofSetHash({
-              proofHashes,
-              policyHash: POLICY_HASH,
-            });
-            await upsertAttestationEvidence(
-              {
-                userId,
-                verificationId,
-                policyVersion: POLICY_VERSION,
-                policyHash: POLICY_HASH,
-                proofSetHash,
-              },
-              tx
-            );
-          }
-
-          await materializeVerificationChecks(userId, verificationId, tx);
-          await consumeIdentityVerificationSession(
-            {
-              id: verificationSession.id,
-              requestId: input.requestId,
-              verificationId,
-            },
-            tx
-          );
-          const reconcileResult = await reconcileIdentityBundle(userId, tx);
-          await recordValidityTransition({
-            executor: tx,
-            userId,
-            verificationId,
-            eventKind: reconcileResult.credentialSuperseded
-              ? "superseded"
-              : "verified",
-            source: "system",
-            occurredAt: now,
+        if (proofHashes.length > 0) {
+          const proofSetHash = computeProofSetHash({
+            proofHashes,
+            policyHash: POLICY_HASH,
           });
+          await upsertAttestationEvidence(
+            {
+              userId,
+              verificationId: id,
+              policyVersion: POLICY_VERSION,
+              policyHash: POLICY_HASH,
+              proofSetHash,
+            },
+            tx
+          );
+        }
+
+        await materializeVerificationChecks(userId, id, tx);
+        const reconcileResult = await reconcileIdentityBundle(userId, tx);
+        await recordValidityTransition({
+          executor: tx,
+          userId,
+          verificationId: id,
+          eventKind: reconcileResult.credentialSuperseded
+            ? "superseded"
+            : "verified",
+          source: "system",
+          occurredAt: now,
         });
+        return { verificationId: id, needsEncryption };
+      });
+      const { verificationId, needsEncryption } = await writeVerification.catch(
+        (error: unknown) => {
+          if (isSqliteWriteContention(error)) {
+            throw new TRPCError({
+              code: "CONFLICT",
+              message: "Passport chip verification is in progress. Try again.",
+              cause: error,
+            });
+          }
+          throw error;
+        }
+      );
 
-        // Convert DOB to dobDays for FHE encryption
-        const dobDays = dobToDaysSince1900(birthdate);
-
-        // Schedule FHE encryption (fire-and-forget)
+      if (needsEncryption) {
         // Chip NFC challenge-response proves physical possession → synthetic liveness 1.0
         scheduleFheEncryption({
           userId,
-          dobDays: dobDays ?? null,
+          dobDays: dobToDaysSince1900(birthdate) ?? null,
           livenessScore: 1.0,
           requestId: ctx.requestId,
           flowId: ctx.flowId ?? undefined,
           reason: "passport_chip_verified",
-        });
-      }
-
-      if (isReVerifyForVault) {
-        await consumeIdentityVerificationSession({
-          id: verificationSession.id,
-          requestId: input.requestId,
-          verificationId,
         });
       }
 
@@ -479,9 +511,15 @@ export const passportChipRouter = router({
       hasProfileSecret(ctx.userId),
     ]);
 
+    const fheTypes = bundle?.fheKeyId
+      ? await getEncryptedAttributeTypesByUserId(ctx.userId, {
+          keyId: bundle.fheKeyId,
+        })
+      : [];
+    const fheComplete = isFheComplete(fheTypes, "nfc_chip");
     return {
-      fheComplete: bundle?.fheStatus === "complete",
-      fheError: bundle?.fheError ?? null,
+      fheComplete,
+      fheError: fheComplete ? null : (bundle?.fheError ?? null),
       profileSecretStored,
     };
   }),

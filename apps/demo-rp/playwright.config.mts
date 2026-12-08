@@ -1,3 +1,4 @@
+import { randomBytes, randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -33,11 +34,19 @@ const issuerPort =
   issuerUrl.port || (issuerUrl.protocol === "https:" ? "443" : "80");
 const demoRpPort =
   demoRpUrl.port || (demoRpUrl.protocol === "https:" ? "443" : "80");
-const issuerDbPath = join(webRoot, "e2e", ".data", "e2e.db");
+const issuerDbPath =
+  process.env.E2E_DATABASE_PATH ?? join(webRoot, "e2e", ".data", "e2e.db");
 const issuerDbUrl = `file:${issuerDbPath}`;
 // Shared web E2E helpers read the issuer database from the test process.
 process.env.E2E_DATABASE_PATH ??= issuerDbPath;
-process.env.E2E_TURSO_DATABASE_URL ??= issuerDbUrl;
+if (useExternalIssuerServer) {
+  process.env.E2E_TURSO_DATABASE_URL ??= issuerDbUrl;
+} else {
+  process.env.E2E_TURSO_DATABASE_URL = issuerDbUrl;
+  process.env.OIDC4VCI_WALLET_CLIENT_ID ??= `veripass-e2e-${randomUUID()}`;
+  process.env.OIDC4VCI_WALLET_CLIENT_SECRET ??=
+    randomBytes(32).toString("base64url");
+}
 const demoRpDbPath = join(currentDir, ".data", "e2e.db");
 const demoRpDbUrl = `file:${demoRpDbPath}`;
 

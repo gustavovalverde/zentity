@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 
 import { decodeJwt } from "jose";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { GET as authRouteGet } from "@/app/api/auth/[...all]/route";
 import { env } from "@/env";
@@ -16,7 +16,9 @@ import {
   reconcileIdentityBundle,
   revokeIdentity,
 } from "@/lib/db/queries/identity";
+import { blockchainAttestations } from "@/lib/db/schema/identity";
 import { oauthClients } from "@/lib/db/schema/oauth-provider";
+import { ingestChainValidityEvents } from "@/lib/identity/validity/chain-ingest";
 import { assertNoInternalIdentifiersInClaims } from "@/test-utils/claims-test-utils";
 import {
   createTestCibaRequest,
@@ -34,6 +36,29 @@ const CIBA_GRANT_TYPE = "urn:openid:params:grant-type:ciba";
 const PRIMARY_CLIENT_ID = "sybil-client-primary";
 const SECONDARY_CLIENT_ID = "sybil-client-secondary";
 const USERINFO_URL = "http://localhost:3000/api/auth/oauth2/userinfo";
+const chain = vi.hoisted(() => ({
+  id: "hardhat",
+  enabled: true,
+  chainId: 31_337,
+  contracts: { identityRegistry: "0x0000000000000000000000000000000000000001" },
+}));
+const registry = vi.hoisted(() => ({
+  getBlockNumber: vi.fn(),
+  getLogs: vi.fn(),
+  readContract: vi.fn(),
+  getBlock: vi.fn(),
+}));
+vi.mock(import("@/lib/blockchain/networks"), async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    getNetworkById: (id) => {
+      const config = actual.getNetworkById(id);
+      return config && id === chain.id ? { ...config, ...chain } : config;
+    },
+    createNetworkPublicClient: vi.fn().mockReturnValue(registry),
+  };
+});
 
 /**
  * The claims Zentity reads for an opaque token, which only it can resolve:
@@ -369,5 +394,76 @@ describe("sybil nullifier disclosure", () => {
     const detachedClaims = await tokenClaims(detachedToken.accessToken);
 
     expect(detachedClaims.rp_unique_humanity_id).toBeUndefined();
+  });
+
+  it("omits the humanity claim from an existing opaque token after chain revocation", async () => {
+    await attachHumanityCredential({
+      userId,
+      provider: "world_id_orb",
+      providerSubjectKind: "nullifier",
+      providerSubjectHash: `world-subject-${crypto.randomUUID()}`,
+    });
+    const { accessToken } = await issueHumanityRpUniqueToken(
+      PRIMARY_CLIENT_ID,
+      userId
+    );
+    expect(await tokenClaims(accessToken)).toHaveProperty(
+      "rp_unique_humanity_id",
+      expect.any(String)
+    );
+
+    const bundle = await reconcileIdentityBundle(userId);
+    const wallet = "0x0000000000000000000000000000000000000003";
+    const commitment = `0x${"a".repeat(64)}`;
+    await db
+      .insert(blockchainAttestations)
+      .values({
+        userId,
+        walletAddress: wallet,
+        networkId: chain.id,
+        chainId: chain.chainId,
+        registryAddress: chain.contracts.identityRegistry,
+        issuedVerificationId: bundle.effectiveVerificationId,
+        issuedCommitment: commitment,
+        chainAttestationId: "7",
+        txHash: `0x${"d".repeat(64)}`,
+        status: "confirmed",
+        permitHash: "0xfingerprint",
+        permitDeadline: 1_800_000_000,
+        permitNonce: "0",
+        consentReceipt: "0xconsent",
+        consentScope: "0x0c",
+        confirmingBlockHash: "0xblock",
+        blockNumber: 9,
+      })
+      .run();
+    registry.getBlockNumber.mockResolvedValue(10n);
+    const blockHash = `0x${"b".repeat(64)}`;
+    registry.getBlock.mockResolvedValue({
+      hash: blockHash,
+      number: 10n,
+      timestamp: 1_800_000_000n,
+      parentHash: `0x${"e".repeat(64)}`,
+    });
+    registry.getLogs.mockResolvedValueOnce([]).mockResolvedValueOnce([
+      {
+        args: { user: wallet },
+        address: chain.contracts.identityRegistry,
+        blockNumber: 10n,
+        blockHash,
+        removed: false,
+        logIndex: 1,
+        transactionHash: `0x${"c".repeat(64)}`,
+      },
+    ]);
+    registry.readContract.mockImplementation(({ functionName }) =>
+      Promise.resolve(functionName === "proofSetHashes" ? commitment : 7n)
+    );
+    await expect(
+      ingestChainValidityEvents({ networkId: chain.id, fromBlock: 10 })
+    ).resolves.toMatchObject({ transitionsCreated: 1 });
+    expect(await tokenClaims(accessToken)).not.toHaveProperty(
+      "rp_unique_humanity_id"
+    );
   });
 });

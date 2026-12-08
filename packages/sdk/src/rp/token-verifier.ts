@@ -1,15 +1,21 @@
 import {
+  type CryptoKey,
   createRemoteJWKSet,
+  decodeProtectedHeader,
   type JWTPayload,
   type JWTVerifyOptions,
   type JWTVerifyResult,
   jwtVerify,
+  type ResolvedKey,
 } from "jose";
 import { createDiscoveryResolver } from "../protocol/discovery";
 
 const DEFAULT_JWKS_TTL_MS = 5 * 60 * 1000;
 
 type RemoteJwkSet = ReturnType<typeof createRemoteJWKSet>;
+
+type VerifiedToken<T extends JWTPayload> = JWTVerifyResult<T> &
+  ResolvedKey<CryptoKey>;
 
 export interface TokenVerifier {
   verify<T extends JWTPayload = JWTPayload>(
@@ -30,13 +36,29 @@ export interface OpenIdTokenVerifierOptions {
   issuerUrl: string | URL;
 }
 
+function throwVerificationError(token: string, error: unknown): never {
+  if (
+    error instanceof Error &&
+    (error.name === "NotSupportedError" ||
+      (error.cause instanceof Error &&
+        error.cause.name === "NotSupportedError"))
+  ) {
+    const { alg } = decodeProtectedHeader(token);
+    if (alg === "ML-DSA-44" || alg === "ML-DSA-65" || alg === "ML-DSA-87") {
+      throw new Error(
+        `This runtime does not support Web Crypto verification with ${alg}`,
+        { cause: error }
+      );
+    }
+  }
+  throw error;
+}
+
 function toUrl(value: string | URL): URL {
   return value instanceof URL ? value : new URL(value);
 }
 
-export function createJwksTokenVerifier(
-  options: JwksTokenVerifierOptions
-): TokenVerifier {
+export function createJwksTokenVerifier(options: JwksTokenVerifierOptions) {
   const jwks = createRemoteJWKSet(toUrl(options.jwksUrl), {
     cacheMaxAge: options.jwksTtlMs ?? DEFAULT_JWKS_TTL_MS,
   });
@@ -45,21 +67,19 @@ export function createJwksTokenVerifier(
     async verify<T extends JWTPayload = JWTPayload>(
       token: string,
       verifyOptions: JWTVerifyOptions = {}
-    ): Promise<JWTVerifyResult<T>> {
-      return jwtVerify<T>(
+    ): Promise<VerifiedToken<T>> {
+      return jwtVerify<T, CryptoKey>(
         token,
         jwks,
         options.issuer
           ? { ...verifyOptions, issuer: options.issuer }
           : verifyOptions
-      );
+      ).catch((error: unknown) => throwVerificationError(token, error));
     },
-  };
+  } satisfies TokenVerifier;
 }
 
-export function createOpenIdTokenVerifier(
-  options: OpenIdTokenVerifierOptions
-): TokenVerifier {
+export function createOpenIdTokenVerifier(options: OpenIdTokenVerifierOptions) {
   const resolver = createDiscoveryResolver({
     issuerUrl: options.issuerUrl,
     ...(options.discoveryUrl ? { discoveryUrl: options.discoveryUrl } : {}),
@@ -93,12 +113,12 @@ export function createOpenIdTokenVerifier(
     async verify<T extends JWTPayload = JWTPayload>(
       token: string,
       verifyOptions: JWTVerifyOptions = {}
-    ): Promise<JWTVerifyResult<T>> {
+    ): Promise<VerifiedToken<T>> {
       const context = await getVerificationContext();
-      return jwtVerify<T>(token, context.jwks, {
+      return jwtVerify<T, CryptoKey>(token, context.jwks, {
         ...verifyOptions,
         issuer: context.issuer,
-      });
+      }).catch((error: unknown) => throwVerificationError(token, error));
     },
-  };
+  } satisfies TokenVerifier;
 }

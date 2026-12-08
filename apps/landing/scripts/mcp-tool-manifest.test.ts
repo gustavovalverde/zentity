@@ -21,7 +21,7 @@ describe("collectCanonicalMcpTools", () => {
 
     expect(tools).toEqual([
       {
-        description: "Check the user's on-chain attestation and blockchain compliance status. Use this for attestation or network compliance questions. This tool does not unlock vault data.",
+        description: "Check the user's current compliance tier, identity validity, and on-chain transaction confirmations by network.",
         name: "check_compliance",
       },
       {

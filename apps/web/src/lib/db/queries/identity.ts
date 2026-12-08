@@ -12,19 +12,24 @@ import type {
   ValidityTransitionSource,
 } from "../schema/identity";
 
-import { and, desc, eq, isNull, ne } from "drizzle-orm";
+import { and, asc, desc, eq, isNotNull, isNull, ne, sql } from "drizzle-orm";
 // React.cache() is per-request memoization - NOT persistent across requests.
 // Safe for shared computers: each HTTP request gets isolated cache scope.
 import { cache } from "react";
 
 import { POLICY_VERSION } from "@/lib/blockchain/attestation/policy";
-import { computeFreshnessDeadline } from "@/lib/identity/validity/freshness";
+import { resolveVerificationExpiry } from "@/lib/identity/validity/freshness-deadline";
 import { recordValidityTransition } from "@/lib/identity/validity/transition";
 import { computeDedupKey } from "@/lib/identity/verification/dedup";
+import { selectLatestCompleteOcrProofRows } from "@/lib/identity/verification/ocr-completeness";
 import {
   computeSecretBlobRef,
   secretBlobExists,
 } from "@/lib/privacy/secrets/storage.server";
+import {
+  deleteRetiredSecretBlob,
+  runSecretBlobTransaction,
+} from "@/lib/privacy/secrets/uploads.server";
 import { ProofType } from "@/lib/privacy/zk/proof-types";
 
 import { type DbExecutor, db } from "../connection";
@@ -50,6 +55,10 @@ import {
   signedClaims,
   zkChallenges,
 } from "../schema/privacy";
+import { detachAttestationsForRevocation } from "./attestation";
+import { retireHumanityCredentials } from "./humanity";
+import { identityVerificationExpiry } from "./identity-validity";
+import { deleteVaultSecrets } from "./privacy";
 
 export function isChipVerified(v: IdentityVerification | null): boolean {
   return v?.method === "nfc_chip" && v.status === "verified";
@@ -59,12 +68,14 @@ interface AccountIdentity {
   bundle: IdentityBundle | null;
   effectiveVerification: IdentityVerification | null;
   groupedCredentials: IdentityVerification[];
+  verificationExpiresAt: string | null;
 }
 
 export async function createIdentityVerificationSession(
-  data: NewIdentityVerificationSession
+  data: NewIdentityVerificationSession,
+  executor: DbExecutor = db
 ): Promise<IdentityVerificationSession> {
-  const [row] = await db
+  const [row] = await executor
     .insert(identityVerificationSessions)
     .values(data)
     .returning();
@@ -90,20 +101,31 @@ export async function consumeIdentityVerificationSession(
   params: {
     id: string;
     requestId: string;
+    verificationEvidence: NonNullable<
+      IdentityVerificationSession["verificationEvidence"]
+    >;
     verificationId: string;
   },
   executor: DbExecutor = db
-): Promise<void> {
-  await executor
+): Promise<boolean> {
+  const row = await executor
     .update(identityVerificationSessions)
     .set({
       requestId: params.requestId,
+      verificationEvidence: params.verificationEvidence,
       status: "verified",
       consumedAt: Date.now(),
       verificationId: params.verificationId,
     })
-    .where(eq(identityVerificationSessions.id, params.id))
-    .run();
+    .where(
+      and(
+        eq(identityVerificationSessions.id, params.id),
+        isNull(identityVerificationSessions.consumedAt)
+      )
+    )
+    .returning({ id: identityVerificationSessions.id })
+    .get();
+  return Boolean(row);
 }
 
 function deriveBundleValidityStatusFromVerifications(
@@ -126,7 +148,7 @@ function deriveBundleValidityStatusFromVerifications(
   return "pending";
 }
 
-async function loadIdentityBundleByUserId(
+export async function loadIdentityBundleByUserId(
   userId: string,
   executor: DbExecutor = db
 ): Promise<IdentityBundle | null> {
@@ -144,9 +166,12 @@ async function loadIdentityBundleByUserId(
  * Profile secret is the sole bridge between verified identity and deliverable
  * identity claims — without it, identity.* OAuth scopes cannot be fulfilled.
  */
-export async function hasProfileSecret(userId: string): Promise<boolean> {
-  const row = await db
-    .select({ blobRef: encryptedSecrets.blobRef, id: encryptedSecrets.id })
+export async function hasProfileSecret(
+  userId: string,
+  executor: DbExecutor = db
+): Promise<boolean> {
+  const row = await executor
+    .select({ id: encryptedSecrets.id })
     .from(encryptedSecrets)
     .innerJoin(secretWrappers, eq(secretWrappers.secretId, encryptedSecrets.id))
     .where(
@@ -158,7 +183,7 @@ export async function hasProfileSecret(userId: string): Promise<boolean> {
     .limit(1)
     .get();
 
-  if (!row?.blobRef) {
+  if (!row) {
     return false;
   }
 
@@ -219,8 +244,12 @@ export async function resolveDedupKeyForUser(args: {
   return { dedupKey, duplicateForOther };
 }
 
-export async function deleteIdentityData(userId: string): Promise<void> {
-  await db.transaction(async (tx) => {
+export async function deleteIdentityData(
+  userId: string,
+  executor?: DbExecutor & Pick<typeof db, "transaction">
+): Promise<string[]> {
+  const erase = async (tx: DbExecutor & Pick<typeof db, "transaction">) => {
+    await detachAttestationsForRevocation(userId, tx);
     await tx
       .delete(pushSubscriptions)
       .where(eq(pushSubscriptions.userId, userId))
@@ -242,14 +271,7 @@ export async function deleteIdentityData(userId: string): Promise<void> {
       .delete(encryptedAttributes)
       .where(eq(encryptedAttributes.userId, userId))
       .run();
-    await tx
-      .delete(secretWrappers)
-      .where(eq(secretWrappers.userId, userId))
-      .run();
-    await tx
-      .delete(encryptedSecrets)
-      .where(eq(encryptedSecrets.userId, userId))
-      .run();
+    const retiredVault = await deleteVaultSecrets([userId], tx);
     await tx
       .delete(proofArtifacts)
       .where(eq(proofArtifacts.userId, userId))
@@ -279,7 +301,16 @@ export async function deleteIdentityData(userId: string): Promise<void> {
       .delete(identityBundles)
       .where(eq(identityBundles.userId, userId))
       .run();
-  });
+    return retiredVault;
+  };
+  if (executor) {
+    return (await erase(executor)).blobIds;
+  }
+  const { blobIds } = await runSecretBlobTransaction(erase);
+  for (const id of blobIds) {
+    await deleteRetiredSecretBlob(id);
+  }
+  return blobIds;
 }
 
 export const getIdentityBundleByUserId = cache(
@@ -463,21 +494,26 @@ function getEffectiveVerificationFromBundle(
   );
 }
 
-export const getAccountIdentity = cache(async function getAccountIdentity(
-  userId: string
+export async function loadAccountIdentity(
+  userId: string,
+  executor: DbExecutor = db
 ): Promise<AccountIdentity> {
-  const [bundle, groupedCredentials] = await Promise.all([
-    loadIdentityBundleByUserId(userId),
-    getVerificationsByUserId(userId),
+  const [snapshot, groupedCredentials] = await Promise.all([
+    executor
+      .select({
+        bundle: identityBundles,
+        verificationExpiresAt: identityVerificationExpiry,
+      })
+      .from(identityBundles)
+      .leftJoin(
+        identityVerifications,
+        eq(identityVerifications.id, identityBundles.effectiveVerificationId)
+      )
+      .where(eq(identityBundles.userId, userId))
+      .get(),
+    getVerificationsByUserId(userId, executor),
   ]);
-
-  if (!bundle && groupedCredentials.length === 0) {
-    return {
-      bundle: null,
-      effectiveVerification: null,
-      groupedCredentials: [],
-    };
-  }
+  const bundle = snapshot?.bundle ?? null;
 
   return {
     bundle,
@@ -486,8 +522,11 @@ export const getAccountIdentity = cache(async function getAccountIdentity(
       groupedCredentials
     ),
     groupedCredentials,
+    verificationExpiresAt: snapshot?.verificationExpiresAt ?? null,
   };
-});
+}
+
+export const getAccountIdentity = cache(loadAccountIdentity);
 
 export async function getIdentityDraftById(
   draftId: string
@@ -643,8 +682,11 @@ export async function updateIdentityVerificationJobStatus(args: {
     .run();
 }
 
-export async function clearIdentityBundleFheKey(userId: string): Promise<void> {
-  await db
+export async function clearVaultFheRegistration(
+  userId: string,
+  tx: Pick<typeof db, "delete" | "update">
+): Promise<void> {
+  await tx
     .update(identityBundles)
     .set({
       fheKeyId: null,
@@ -652,6 +694,15 @@ export async function clearIdentityBundleFheKey(userId: string): Promise<void> {
       fheError: null,
     })
     .where(eq(identityBundles.userId, userId))
+    .run();
+  await tx
+    .delete(encryptedAttributes)
+    .where(
+      and(
+        eq(encryptedAttributes.userId, userId),
+        eq(encryptedAttributes.source, "web2_tfhe")
+      )
+    )
     .run();
 }
 
@@ -694,21 +745,32 @@ export async function upsertIdentityBundle(
     .run();
 }
 
-export async function updateIdentityBundleFheStatus(args: {
-  userId: string;
-  fheStatus: FheStatus | null;
-  fheError?: string | null;
-  fheKeyId?: string | null;
-}): Promise<void> {
-  await db
+export async function updateIdentityBundleFheStatus(
+  args: {
+    userId: string;
+    fheStatus: FheStatus | null;
+    fheError?: string | null;
+    fheKeyId: string | null;
+  },
+  executor: DbExecutor = db
+): Promise<boolean> {
+  const updated = await executor
     .update(identityBundles)
     .set({
       fheStatus: args.fheStatus ?? null,
       fheError: args.fheError ?? null,
-      fheKeyId: args.fheKeyId,
     })
-    .where(eq(identityBundles.userId, args.userId))
-    .run();
+    .where(
+      and(
+        eq(identityBundles.userId, args.userId),
+        args.fheKeyId === null
+          ? isNull(identityBundles.fheKeyId)
+          : eq(identityBundles.fheKeyId, args.fheKeyId)
+      )
+    )
+    .returning({ userId: identityBundles.userId })
+    .get();
+  return Boolean(updated);
 }
 
 export async function updateIdentityBundleAttestationState(args: {
@@ -820,6 +882,63 @@ async function markSupersededVerifications(
     .run();
 }
 
+async function resolveVerificationDeadline(
+  verification: IdentityVerification | null,
+  executor: DbExecutor
+): Promise<string | null> {
+  if (!verification?.verifiedAt) {
+    return null;
+  }
+  const identityDeadline = resolveVerificationExpiry(verification);
+  if (verification.method === "nfc_chip") {
+    const { verificationEvidence } = identityVerificationSessions;
+    const session = await executor
+      .select({ verificationEvidence })
+      .from(identityVerificationSessions)
+      .where(
+        and(
+          eq(identityVerificationSessions.userId, verification.userId),
+          eq(identityVerificationSessions.verificationId, verification.id),
+          isNotNull(identityVerificationSessions.consumedAt),
+          // A vault recovery session cannot change the identity's deadline.
+          eq(
+            sql<string>`json_extract(${verificationEvidence}, '$.verifiedAt')`,
+            verification.verifiedAt
+          )
+        )
+      )
+      .orderBy(asc(identityVerificationSessions.consumedAt))
+      .get();
+    return session?.verificationEvidence?.expiresAt ?? identityDeadline;
+  }
+
+  const proofRows = await executor
+    .select({
+      createdAt: proofArtifacts.createdAt,
+      policyVersion: proofArtifacts.policyVersion,
+      proofSessionId: proofArtifacts.proofSessionId,
+      proofType: proofArtifacts.proofType,
+      verificationEvidence: proofArtifacts.verificationEvidence,
+    })
+    .from(proofArtifacts)
+    .where(
+      and(
+        eq(proofArtifacts.verificationId, verification.id),
+        eq(proofArtifacts.verified, true)
+      )
+    )
+    .all();
+  // New ZK proofs cannot extend the lifetime of the underlying OCR checks.
+  let deadline = identityDeadline;
+  for (const proof of selectLatestCompleteOcrProofRows(proofRows)) {
+    const expiresAt = proof.verificationEvidence?.expiresAt;
+    if (expiresAt && deadline && expiresAt < deadline) {
+      deadline = expiresAt;
+    }
+  }
+  return deadline;
+}
+
 export async function reconcileIdentityBundle(
   userId: string,
   executor: DbExecutor = db
@@ -870,9 +989,10 @@ export async function reconcileIdentityBundle(
     nextEffectiveVerificationId,
   });
   const nextLastVerifiedAt = effectiveVerification?.verifiedAt ?? null;
-  const nextVerificationExpiresAt = effectiveVerification?.verifiedAt
-    ? computeFreshnessDeadline(effectiveVerification.verifiedAt)
-    : null;
+  const nextVerificationExpiresAt = await resolveVerificationDeadline(
+    effectiveVerification,
+    executor
+  );
   const shouldRefreshFreshnessCheck =
     (bundle?.effectiveVerificationId ?? null) !== nextEffectiveVerificationId ||
     (bundle?.lastVerifiedAt ?? null) !== nextLastVerifiedAt ||
@@ -986,9 +1106,10 @@ export async function reconcileIdentityBundle(
  */
 export async function isNullifierUsedByOtherUser(
   chipNullifier: string,
-  userId: string
+  userId: string,
+  executor: DbExecutor = db
 ): Promise<boolean> {
-  const row = await db
+  const row = await executor
     .select({ id: identityVerifications.id })
     .from(identityVerifications)
     .where(
@@ -1058,16 +1179,7 @@ export async function revokeIdentity(
     // gates on bundle validity). Auditors can still read the row by
     // `revokedAt`; the unique-active index releases the provider slot for
     // a future re-attach.
-    await tx
-      .update(humanityCredentials)
-      .set({ revokedAt: now, updatedAt: now })
-      .where(
-        and(
-          eq(humanityCredentials.userId, userId),
-          isNull(humanityCredentials.revokedAt)
-        )
-      )
-      .run();
+    await retireHumanityCredentials(userId, now, tx);
 
     // Step 3: Clear selected credential state on the identity bundle
     let shouldRecordRevocation = false;

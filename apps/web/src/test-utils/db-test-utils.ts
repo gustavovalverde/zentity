@@ -9,6 +9,11 @@ import { createAuthenticationContext } from "@/lib/auth/auth-context";
 import { parseStoredStringArray } from "@/lib/db/adapter-compat";
 import { db } from "@/lib/db/connection";
 import {
+  createVerification,
+  upsertIdentityBundle,
+} from "@/lib/db/queries/identity";
+import { insertSignedClaim } from "@/lib/db/queries/privacy";
+import {
   accounts,
   authenticationContexts,
   passkeys,
@@ -24,6 +29,7 @@ import {
 import {
   attestationEvidence,
   blockchainAttestations,
+  finalizedNetworkHeads,
   humanityChallenges,
   humanityCredentials,
   identityBundles,
@@ -33,6 +39,8 @@ import {
   identityVerificationDrafts,
   identityVerificationJobs,
   identityVerifications,
+  registrarMintReservations,
+  registrarTransactions,
 } from "@/lib/db/schema/identity";
 import {
   firstPartyAuthSessions,
@@ -45,13 +53,18 @@ import {
   pairwiseSubjects,
 } from "@/lib/db/schema/oauth-provider";
 import {
+  oidc4vciApprovals,
+  oidc4vciCredentialQuotas,
+  oidc4vciCredentialSpends,
+  oidc4vciGrantSelections,
   oidc4vciIssuedCredentials,
   oidc4vciOffers,
 } from "@/lib/db/schema/oidc-credentials";
 import {
-  credentialBindingCommitments,
   encryptedAttributes,
   encryptedSecrets,
+  fheKeyRetirements,
+  pendingSecretUploads,
   proofArtifacts,
   secretWrappers,
   signedClaims,
@@ -60,6 +73,42 @@ import {
   zkChallenges,
 } from "@/lib/db/schema/privacy";
 import { revokedTokens } from "@/lib/db/schema/revoked-tokens";
+import { materializeVerificationChecks } from "@/lib/identity/verification/materialize";
+
+export async function seedTestChipEvidence(
+  userId: string,
+  expiresAt = new Date(Date.now() + 2 * 24 * 60 * 60 * 1000).toISOString()
+) {
+  const verifiedAt = new Date().toISOString();
+  const verificationId = crypto.randomUUID();
+  await createVerification({
+    id: verificationId,
+    userId,
+    method: "nfc_chip",
+    status: "verified",
+    chipNullifier: "test-wallet-chip",
+    nationalityCommitment: "test-wallet-nationality",
+    verifiedAt,
+  });
+  await insertSignedClaim({
+    id: crypto.randomUUID(),
+    userId,
+    verificationId,
+    claimType: "chip_verification",
+    claimPayload: "{}",
+    signature: "test-signature",
+    issuedAt: verifiedAt,
+  });
+  await upsertIdentityBundle({
+    userId,
+    effectiveVerificationId: verificationId,
+    fheKeyId: "test-key",
+    validityStatus: "verified",
+    verificationExpiresAt: expiresAt,
+  });
+  await materializeVerificationChecks(userId, verificationId);
+  return { expiresAt, verificationId };
+}
 
 interface CreateUserInput {
   createdAt?: Date;
@@ -77,13 +126,17 @@ export async function resetDatabase(): Promise<void> {
   await db.transaction(async (tx) => {
     await tx.delete(attestationEvidence).run();
     await tx.delete(blockchainAttestations).run();
+    await tx.delete(registrarTransactions).run();
+    await tx.delete(registrarMintReservations).run();
+    await tx.delete(finalizedNetworkHeads).run();
     await tx.delete(humanityChallenges).run();
     await tx.delete(humanityCredentials).run();
     await tx.delete(signedClaims).run();
     await tx.delete(encryptedAttributes).run();
-    await tx.delete(credentialBindingCommitments).run();
     await tx.delete(secretWrappers).run();
     await tx.delete(encryptedSecrets).run();
+    await tx.delete(fheKeyRetirements).run();
+    await tx.delete(pendingSecretUploads).run();
     await tx.delete(verificationChecks).run();
     await tx.delete(proofArtifacts).run();
     await tx.delete(identityVerificationJobs).run();
@@ -93,6 +146,10 @@ export async function resetDatabase(): Promise<void> {
     await tx.delete(identityValiditySourceCursors).run();
     await tx.delete(identityVerifications).run();
     await tx.delete(identityBundles).run();
+    await tx.delete(oidc4vciApprovals).run();
+    await tx.delete(oidc4vciCredentialQuotas).run();
+    await tx.delete(oidc4vciCredentialSpends).run();
+    await tx.delete(oidc4vciGrantSelections).run();
     await tx.delete(oidc4vciIssuedCredentials).run();
     await tx.delete(oidc4vciOffers).run();
     await tx.delete(zkChallenges).run();

@@ -12,10 +12,9 @@ import {
   getLatestEncryptedAttributeByUserAndType,
   getLatestSignedClaimByUserTypeAndVerification,
   getProofSessionById,
-  insertEncryptedAttribute,
   insertProofArtifact,
   insertSignedClaim,
-  updateEncryptedSecretMetadata,
+  upsertEncryptedAttribute,
   upsertSecretWrapper,
 } from "@/lib/db/queries/privacy";
 import {
@@ -25,6 +24,8 @@ import {
 } from "@/lib/db/schema/privacy";
 import { getCiphertextHmacKey } from "@/lib/privacy/primitives/derived-keys";
 import { encodeAad } from "@/lib/privacy/primitives/symmetric";
+import { computeSecretBlobRef } from "@/lib/privacy/secrets/storage.server";
+import { recordProofVerification } from "@/lib/privacy/zk/verification-evidence";
 import { createTestUser, resetDatabase } from "@/test-utils/db-test-utils";
 
 function expectedHash(
@@ -76,7 +77,7 @@ describe("crypto queries", () => {
     );
     expect(latestClaim?.claimPayload).toBe('{"result":2}');
 
-    await insertEncryptedAttribute({
+    await upsertEncryptedAttribute({
       id: crypto.randomUUID(),
       userId,
       source: "web2_tfhe",
@@ -105,7 +106,7 @@ describe("crypto queries", () => {
     const userId = await createTestUser();
     const id = crypto.randomUUID();
 
-    await insertEncryptedAttribute({
+    await upsertEncryptedAttribute({
       id,
       userId,
       source: "web2_tfhe",
@@ -130,7 +131,7 @@ describe("crypto queries", () => {
     const userId = await createTestUser();
     const id = crypto.randomUUID();
 
-    await insertEncryptedAttribute({
+    await upsertEncryptedAttribute({
       id,
       userId,
       source: "web2_tfhe",
@@ -188,6 +189,37 @@ describe("crypto queries", () => {
     });
   });
 
+  it("round-trips the verifier and circuit revision of a stored Noir proof", async () => {
+    const userId = await createTestUser();
+    const verificationEvidence = recordProofVerification(
+      { library: "@aztec-foundation/bb.js", version: "6.0.0" },
+      [
+        {
+          circuitId: "ultrahonk:key",
+          circuitVersion: "bytecode",
+          verificationKeyHash: "key",
+          proofHash: "proof",
+          publicInputsHash: "public-inputs",
+        },
+      ]
+    );
+    await insertProofArtifact({
+      id: "verified-proof",
+      userId,
+      verified: true,
+      proofType: "doc_validity",
+      proofSystem: "noir_ultrahonk",
+      proofHash: "proof",
+      verificationEvidence,
+    });
+    const artifact = await db
+      .select()
+      .from(proofArtifacts)
+      .where(eq(proofArtifacts.id, "verified-proof"))
+      .get();
+    expect(artifact?.verificationEvidence).toEqual(verificationEvidence);
+  });
+
   it("returns the wrapper row from an upsert, inserted or updated", async () => {
     const userId = await createTestUser();
     await db
@@ -196,7 +228,9 @@ describe("crypto queries", () => {
         id: "secret-1",
         userId,
         secretType: "VAULT",
-        encryptedBlob: "blob",
+        blobRef: computeSecretBlobRef("secret-1"),
+        blobHash: "0".repeat(64),
+        blobSize: 1,
       })
       .run();
 
@@ -226,34 +260,6 @@ describe("crypto queries", () => {
     });
   });
 
-  it("returns the secret with parsed metadata after a metadata update", async () => {
-    const userId = await createTestUser();
-    await db
-      .insert(encryptedSecrets)
-      .values({
-        id: "secret-1",
-        userId,
-        secretType: "PROFILE",
-        encryptedBlob: "blob",
-      })
-      .run();
-
-    const updated = await updateEncryptedSecretMetadata({
-      userId,
-      secretType: "PROFILE",
-      metadata: { version: 2 },
-    });
-    expect(updated).toMatchObject({ id: "secret-1", metadata: { version: 2 } });
-
-    await expect(
-      updateEncryptedSecretMetadata({
-        userId,
-        secretType: "MISSING",
-        metadata: null,
-      })
-    ).resolves.toBeNull();
-  });
-
   it("deletes vault secrets inside a caller transaction as a savepoint", async () => {
     const userId = await createTestUser();
     await db
@@ -262,14 +268,16 @@ describe("crypto queries", () => {
         id: "secret-1",
         userId,
         secretType: "VAULT",
-        encryptedBlob: "blob",
+        blobRef: computeSecretBlobRef("secret-1"),
+        blobHash: "0".repeat(64),
+        blobSize: 1,
       })
       .run();
 
     await expect(
       db.transaction(async (tx) => {
-        const deleted = await deleteVaultSecrets(userId, tx);
-        expect(deleted).toEqual(["secret-1"]);
+        const deleted = await deleteVaultSecrets([userId], tx);
+        expect(deleted).toEqual({ blobIds: ["secret-1"], hadSecrets: true });
         tx.rollback();
       })
     ).rejects.toThrow();
@@ -277,7 +285,10 @@ describe("crypto queries", () => {
       await getEncryptedSecretByUserAndType(userId, "VAULT")
     ).not.toBeNull();
 
-    await expect(deleteVaultSecrets(userId)).resolves.toEqual(["secret-1"]);
+    await expect(deleteVaultSecrets([userId])).resolves.toEqual({
+      blobIds: ["secret-1"],
+      hadSecrets: true,
+    });
     expect(await getEncryptedSecretByUserAndType(userId, "VAULT")).toBeNull();
   });
 });

@@ -12,228 +12,62 @@ function bytesToFieldHex(bytes: Uint8Array): string {
   return `0x${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
 }
 
+const DOCUMENT_HASH = "0xdeadbeef1234567890abcdef";
+
+function deriveFromVault(vaultKey: Uint8Array, userId = "user-123") {
+  return deriveBindingSecret({
+    authMode: AuthMode.VAULT,
+    vaultKey,
+    userId,
+    documentHash: DOCUMENT_HASH,
+  });
+}
+
 describe("binding-secret", () => {
-  describe("HKDF vectors", () => {
-    const documentHash = "0xdeadbeef1234567890abcdef";
-
-    it("matches independent HKDF-SHA256 vectors for every auth mode", async () => {
-      const passkey = await deriveBindingSecret({
-        authMode: AuthMode.PASSKEY,
-        prfOutput: new Uint8Array(32).fill(42),
-        userId: "user-123",
-        documentHash,
-      });
-      expect(bytesToFieldHex(passkey.bindingSecret)).toBe(
-        "0x6084eef8614526e0690ae0f7a5f64f9de73fbbbdb18e6edfdac3d234802e64a6"
-      );
-
-      const opaque = await deriveBindingSecret({
-        authMode: AuthMode.OPAQUE,
-        exportKey: new Uint8Array(64).fill(9),
-        userId: "user-123",
-        documentHash,
-      });
-      expect(bytesToFieldHex(opaque.bindingSecret)).toBe(
-        "0x0456334b2211e8c7be72e2f5930a40017cded32ff8d15ea8fca6f9e4ed85d325"
-      );
-
-      const wallet = await deriveBindingSecret({
-        authMode: AuthMode.WALLET,
-        signatureBytes: new Uint8Array(65).fill(7),
-        userId: "user-123",
-        documentHash,
-      });
-      expect(bytesToFieldHex(wallet.bindingSecret)).toBe(
-        "0x9767f73afbf7d4303de036c6ea1dfde466d5b374183db7ecbaa21153d5450dae"
-      );
-    });
+  it("matches an independent HKDF-SHA256 vector", async () => {
+    // HKDF-SHA256(ikm = 32 × 0x2a, salt = "user-123",
+    // info = "zentity-binding-vault-v1"), computed outside this codebase.
+    const result = await deriveFromVault(new Uint8Array(32).fill(42));
+    expect(bytesToFieldHex(result.bindingSecret)).toBe(
+      "0xa96eaf43c81225e2fd42b07b9ab471c890a68d606149c4ab0c7cbc6e19bb33ee"
+    );
   });
 
-  describe("deriveBindingSecret", () => {
-    const mockUserId = "user-123";
-    const mockDocumentHash = "0xdeadbeef1234567890abcdef";
+  it("derives the same secret from the same vault key", async () => {
+    const vaultKey = crypto.getRandomValues(new Uint8Array(32));
 
-    describe("passkey binding", () => {
-      it("derives binding secret from PRF output", async () => {
-        const prfOutput = crypto.getRandomValues(new Uint8Array(32));
+    const first = await deriveFromVault(vaultKey);
+    const second = await deriveFromVault(vaultKey);
 
-        const result = await deriveBindingSecret({
-          authMode: AuthMode.PASSKEY,
-          prfOutput,
-          userId: mockUserId,
-          documentHash: mockDocumentHash,
-        });
+    expect(first.bindingSecret).toEqual(second.bindingSecret);
+    expect(first.bindingSecret).toHaveLength(32);
+    expect(first.userIdHash).toHaveLength(32);
+    expect(bytesToFieldHex(first.documentHashBytes)).toBe(DOCUMENT_HASH);
+  });
 
-        expect(result.bindingSecret).toHaveLength(32);
-        expect(result.userIdHash).toHaveLength(32);
-      });
+  it("separates vault keys and users", async () => {
+    const vaultKey = crypto.getRandomValues(new Uint8Array(32));
+    const otherVaultKey = crypto.getRandomValues(new Uint8Array(32));
 
-      it("produces deterministic output for same input", async () => {
-        const prfOutput = new Uint8Array(32).fill(42);
+    const secrets = await Promise.all([
+      deriveFromVault(vaultKey, "user-123"),
+      deriveFromVault(otherVaultKey, "user-123"),
+      deriveFromVault(vaultKey, "user-456"),
+    ]);
 
-        const result1 = await deriveBindingSecret({
-          authMode: AuthMode.PASSKEY,
-          prfOutput,
-          userId: mockUserId,
-          documentHash: mockDocumentHash,
-        });
+    expect(
+      new Set(secrets.map((s) => bytesToFieldHex(s.bindingSecret))).size
+    ).toBe(3);
+    expect(secrets[0]?.userIdHash).not.toEqual(secrets[2]?.userIdHash);
+  });
 
-        const result2 = await deriveBindingSecret({
-          authMode: AuthMode.PASSKEY,
-          prfOutput,
-          userId: mockUserId,
-          documentHash: mockDocumentHash,
-        });
-
-        expect(bytesToFieldHex(result1.bindingSecret)).toBe(
-          bytesToFieldHex(result2.bindingSecret)
-        );
-        expect(bytesToFieldHex(result1.userIdHash)).toBe(
-          bytesToFieldHex(result2.userIdHash)
-        );
-      });
-
-      it("produces different output for different PRF", async () => {
-        const prfOutput1 = new Uint8Array(32).fill(1);
-        const prfOutput2 = new Uint8Array(32).fill(2);
-
-        const result1 = await deriveBindingSecret({
-          authMode: AuthMode.PASSKEY,
-          prfOutput: prfOutput1,
-          userId: mockUserId,
-          documentHash: mockDocumentHash,
-        });
-
-        const result2 = await deriveBindingSecret({
-          authMode: AuthMode.PASSKEY,
-          prfOutput: prfOutput2,
-          userId: mockUserId,
-          documentHash: mockDocumentHash,
-        });
-
-        expect(bytesToFieldHex(result1.bindingSecret)).not.toBe(
-          bytesToFieldHex(result2.bindingSecret)
-        );
-      });
-    });
-
-    describe("OPAQUE binding", () => {
-      it("derives binding secret from export key", async () => {
-        const exportKey = crypto.getRandomValues(new Uint8Array(64));
-
-        const result = await deriveBindingSecret({
-          authMode: AuthMode.OPAQUE,
-          exportKey,
-          userId: mockUserId,
-          documentHash: mockDocumentHash,
-        });
-
-        expect(result.bindingSecret).toHaveLength(32);
-        expect(result.userIdHash).toHaveLength(32);
-      });
-
-      it("produces deterministic output for same input", async () => {
-        const exportKey = new Uint8Array(64).fill(99);
-
-        const result1 = await deriveBindingSecret({
-          authMode: AuthMode.OPAQUE,
-          exportKey,
-          userId: mockUserId,
-          documentHash: mockDocumentHash,
-        });
-
-        const result2 = await deriveBindingSecret({
-          authMode: AuthMode.OPAQUE,
-          exportKey,
-          userId: mockUserId,
-          documentHash: mockDocumentHash,
-        });
-
-        expect(bytesToFieldHex(result1.bindingSecret)).toBe(
-          bytesToFieldHex(result2.bindingSecret)
-        );
-      });
-    });
-
-    describe("wallet binding", () => {
-      it("derives binding secret from signature", async () => {
-        const signatureBytes = crypto.getRandomValues(new Uint8Array(65));
-
-        const result = await deriveBindingSecret({
-          authMode: AuthMode.WALLET,
-          signatureBytes,
-          userId: mockUserId,
-          documentHash: mockDocumentHash,
-        });
-
-        expect(result.bindingSecret).toHaveLength(32);
-        expect(result.userIdHash).toHaveLength(32);
-      });
-
-      it("produces different output for different users with same signature", async () => {
-        const signatureBytes = new Uint8Array(65).fill(77);
-
-        const result1 = await deriveBindingSecret({
-          authMode: AuthMode.WALLET,
-          signatureBytes,
-          userId: "user-1",
-          documentHash: mockDocumentHash,
-        });
-
-        const result2 = await deriveBindingSecret({
-          authMode: AuthMode.WALLET,
-          signatureBytes,
-          userId: "user-2",
-          documentHash: mockDocumentHash,
-        });
-
-        // Binding secrets should differ (userId is in HKDF salt)
-        expect(bytesToFieldHex(result1.bindingSecret)).not.toBe(
-          bytesToFieldHex(result2.bindingSecret)
-        );
-        // User ID hashes should also differ
-        expect(bytesToFieldHex(result1.userIdHash)).not.toBe(
-          bytesToFieldHex(result2.userIdHash)
-        );
-      });
-    });
-
-    describe("cross-auth-mode isolation", () => {
-      it("produces different secrets for same material with different auth modes", async () => {
-        // Use same byte pattern for all modes to verify domain separation
-        const material = new Uint8Array(64).fill(55);
-
-        const passkeyResult = await deriveBindingSecret({
-          authMode: AuthMode.PASSKEY,
-          prfOutput: material.slice(0, 32),
-          userId: mockUserId,
-          documentHash: mockDocumentHash,
-        });
-
-        const opaqueResult = await deriveBindingSecret({
-          authMode: AuthMode.OPAQUE,
-          exportKey: material,
-          userId: mockUserId,
-          documentHash: mockDocumentHash,
-        });
-
-        const walletResult = await deriveBindingSecret({
-          authMode: AuthMode.WALLET,
-          signatureBytes: material.slice(0, 65),
-          userId: mockUserId,
-          documentHash: mockDocumentHash,
-        });
-
-        // All binding secrets should be different due to different HKDF info strings
-        const secrets = [
-          bytesToFieldHex(passkeyResult.bindingSecret),
-          bytesToFieldHex(opaqueResult.bindingSecret),
-          bytesToFieldHex(walletResult.bindingSecret),
-        ];
-
-        expect(new Set(secrets).size).toBe(3);
-      });
-    });
+  it("refuses anything but a 32-byte vault key, such as a signature", async () => {
+    await expect(deriveFromVault(new Uint8Array(65).fill(7))).rejects.toThrow(
+      "Vault key must be 32 bytes."
+    );
+    await expect(deriveFromVault(new Uint8Array(64).fill(9))).rejects.toThrow(
+      "Vault key must be 32 bytes."
+    );
   });
 
   describe("prepareBindingProofInputs", () => {

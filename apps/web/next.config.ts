@@ -26,6 +26,9 @@ const nextConfig: NextConfig = {
   },
 
   experimental: {
+    testProxy:
+      process.env.NODE_ENV === "development" &&
+      process.env.E2E_OIDC_JOURNEY === "true",
     // Required for large tRPC payloads (e.g., encrypted secrets) when using proxy.ts
     proxyClientMaxBodySize: "100mb",
     // Allow local workspace packages linked outside apps/web

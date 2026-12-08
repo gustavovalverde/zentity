@@ -1,11 +1,10 @@
 import type { Session } from "@/lib/auth/auth-config";
 
 import { makeSignature } from "better-auth/crypto";
-import { eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { env } from "@/env";
-import { BUILT_IN_WALLET_CLIENT_ID } from "@/lib/auth/oidc/wallet-dcr";
+import { auth } from "@/lib/auth/auth-config";
 import { db } from "@/lib/db/connection";
 import { oauthClients } from "@/lib/db/schema/oauth-provider";
 import { credentialsRouter } from "@/lib/trpc/routers/credentials";
@@ -50,7 +49,8 @@ async function insertWallet(
       ),
       redirectUris: JSON.stringify(["https://wallet.example/cb"]),
       scopes: JSON.stringify(["openid"]),
-      tokenEndpointAuthMethod: values.tokenEndpointAuthMethod ?? "none",
+      tokenEndpointAuthMethod:
+        values.tokenEndpointAuthMethod ?? "client_secret_post",
       skipConsent: true,
       subjectType: "pairwise",
       sectorIdentifier: "wallet.example",
@@ -66,12 +66,13 @@ function preAuthorizedCode(offer: Record<string, unknown>): string {
   return grants[PRE_AUTHORIZED_GRANT_TYPE]?.["pre-authorized_code"] ?? "";
 }
 
-async function redeem(code: string, clientId?: string) {
+async function redeem(code: string, clientId?: string, clientSecret?: string) {
   return postTokenWithDpop(
     {
       grant_type: PRE_AUTHORIZED_GRANT_TYPE,
       "pre-authorized_code": code,
       ...(clientId ? { client_id: clientId } : {}),
+      ...(clientSecret ? { client_secret: clientSecret } : {}),
     },
     await createTestDpopKeyPair()
   );
@@ -79,12 +80,13 @@ async function redeem(code: string, clientId?: string) {
 
 describe("credentials.createOffer", () => {
   let userId: string;
+  let cookie: string;
   beforeEach(async () => {
     await resetDatabase();
     userId = await createTestUser();
     const { token, sessionId } = await createTestSession(userId);
     const signature = await makeSignature(token, env.BETTER_AUTH_SECRET);
-    const cookie = `better-auth.session_token=${token}.${signature}`;
+    cookie = `better-auth.session_token=${token}.${signature}`;
     caller = credentialsRouter.createCaller({
       authContext: null,
       flowId: null,
@@ -102,26 +104,50 @@ describe("credentials.createOffer", () => {
 
   let caller: ReturnType<typeof credentialsRouter.createCaller>;
 
-  it("offers the credential to the built-in wallet by default", async () => {
-    const { offer, offerUri } = await caller.createOffer({});
+  async function registerWallet() {
+    const response = await auth.handler(
+      new Request("http://localhost:3000/api/auth/oauth2/create-client", {
+        method: "POST",
+        headers: {
+          cookie,
+          origin: "http://localhost:3000",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          redirect_uris: ["https://wallet.example/cb"],
+          token_endpoint_auth_method: "client_secret_post",
+          grant_types: [PRE_AUTHORIZED_GRANT_TYPE],
+        }),
+      })
+    );
+    if (!response.ok) {
+      throw new Error(`Wallet registration returned ${response.status}`);
+    }
+    return (await response.json()) as {
+      client_id: string;
+      client_secret: string;
+    };
+  }
 
-    expect(offerUri).toMatch(OFFER_URI_PATTERN);
-    const code = preAuthorizedCode(offer);
-    expect((await redeem(code, BUILT_IN_WALLET_CLIENT_ID)).status).toBe(200);
-  });
-
-  it("offers the credential to a registered wallet the user names", async () => {
-    await insertWallet(REGISTERED_WALLET_ID);
-
-    const { offer } = await caller.createOffer({
-      walletClientId: ` ${REGISTERED_WALLET_ID} `,
+  it("binds the offer to the registered wallet the user names", async () => {
+    const wallet = await registerWallet();
+    const otherWallet = await registerWallet();
+    const { offer, offerUri } = await caller.createOffer({
+      walletClientId: ` ${wallet.client_id} `,
     });
+    expect(offerUri).toMatch(OFFER_URI_PATTERN);
 
     const code = preAuthorizedCode(offer);
-    const builtIn = await redeem(code, BUILT_IN_WALLET_CLIENT_ID);
-    expect(builtIn.status).toBe(400);
-    expect(builtIn.json.error).toBe("invalid_grant");
-    expect((await redeem(code, REGISTERED_WALLET_ID)).status).toBe(200);
+    const wrongWallet = await redeem(
+      code,
+      otherWallet.client_id,
+      otherWallet.client_secret
+    );
+    expect(wrongWallet.status).toBe(400);
+    expect(wrongWallet.json.error).toBe("invalid_grant");
+    expect(
+      (await redeem(code, wallet.client_id, wallet.client_secret)).status
+    ).toBe(200);
   });
 
   it("lets a confidential registered wallet redeem only after it authenticates", async () => {
@@ -145,6 +171,10 @@ describe("credentials.createOffer", () => {
     ["an unknown client", async () => undefined],
     ["a disabled client", () => insertWallet("wallet-x", { disabled: true })],
     [
+      "a public client",
+      () => insertWallet("wallet-x", { tokenEndpointAuthMethod: "none" }),
+    ],
+    [
       "a client without the pre-authorized code grant",
       () => insertWallet("wallet-x", { grantTypes: ["authorization_code"] }),
     ],
@@ -157,12 +187,5 @@ describe("credentials.createOffer", () => {
       code: "BAD_REQUEST",
       message: "No wallet with this client ID can receive credentials.",
     });
-    expect(
-      await db
-        .select({ id: oauthClients.id })
-        .from(oauthClients)
-        .where(eq(oauthClients.clientId, BUILT_IN_WALLET_CLIENT_ID))
-        .all()
-    ).toEqual([]);
   });
 });

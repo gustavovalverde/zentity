@@ -1,25 +1,13 @@
-import type { BrowserContext, Page } from "@playwright/test";
+import type { BrowserContext } from "@playwright/test";
 import type { Dappwright } from "@tenkeylabs/dappwright";
 
 const POLL_INTERVAL_MS = 100;
-// The wallet's own tabs. A page on these paths without a query string is not a prompt.
 const WALLET_HOME_PATHS = new Set(["/home.html", "/index.html"]);
 
 function walletBase(url: string) {
   // `URL.origin` is opaque for chrome-extension: URLs, so build it by hand.
   const { host, protocol } = new URL(url);
   return `${protocol}//${host}`;
-}
-
-function isPrompt(candidate: Page, walletPage: Page, walletOrigin: string) {
-  if (candidate === walletPage || candidate.isClosed()) {
-    return false;
-  }
-  const url = new URL(candidate.url());
-  return (
-    `${url.protocol}//${url.host}` === walletOrigin &&
-    (!WALLET_HOME_PATHS.has(url.pathname) || url.search !== "")
-  );
 }
 
 /**
@@ -34,9 +22,8 @@ export async function approveAttestationPrompts(wallet: Dappwright) {
 }
 
 /**
- * Confirms a transaction only when MetaMask opens a prompt for it. dappwright's
- * own `confirmTransaction` waits two minutes for a popup, which is too long for
- * actions that sometimes complete without a wallet transaction.
+ * MetaMask can open a transaction confirmation on the extension's home route
+ * with a hash. Look for its controls instead of relying on the popup URL.
  */
 export async function confirmTransactionIfPrompted(
   wallet: Dappwright,
@@ -46,12 +33,27 @@ export async function confirmTransactionIfPrompted(
   const walletOrigin = walletBase(wallet.page.url());
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const popup = context
-      .pages()
-      .find((candidate) => isPrompt(candidate, wallet.page, walletOrigin));
-    if (popup) {
-      await wallet.confirmTransaction();
-      return true;
+    for (const candidate of context.pages()) {
+      if (
+        candidate.isClosed() ||
+        walletBase(candidate.url()) !== walletOrigin
+      ) {
+        continue;
+      }
+      const url = new URL(candidate.url());
+      const isPopup =
+        candidate !== wallet.page &&
+        (!WALLET_HOME_PATHS.has(url.pathname) || url.search !== "");
+      const isTransactionRequest =
+        isPopup ||
+        (await candidate
+          .getByText("Transaction request", { exact: true })
+          .isVisible());
+      const confirm = candidate.getByTestId("confirm-footer-button");
+      if (isTransactionRequest && (await confirm.isVisible())) {
+        await confirm.click({ timeout: Math.max(1, deadline - Date.now()) });
+        return true;
+      }
     }
     await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
   }

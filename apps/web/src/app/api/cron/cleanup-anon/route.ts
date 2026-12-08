@@ -1,6 +1,7 @@
 import { constantTimeEqual } from "better-auth/crypto";
 
 import { env } from "@/env";
+import { runAuthWriteTransaction } from "@/lib/auth/auth-config";
 import { deleteExpiredPairwiseProofOnlyConsents } from "@/lib/auth/oidc/disclosure/consent-cleanup";
 import { deleteExpiredAnonymousUsers } from "@/lib/db/queries/auth";
 import { logError } from "@/lib/logging/error-logger";
@@ -32,7 +33,10 @@ export async function POST(req: Request): Promise<Response> {
   }
 
   try {
-    const deleted = await deleteExpiredAnonymousUsers(ANON_TTL_MS);
+    const deleted = await deleteExpiredAnonymousUsers(
+      ANON_TTL_MS,
+      runAuthWriteTransaction
+    );
     const deletedPairwiseConsents =
       await deleteExpiredPairwiseProofOnlyConsents();
     logger.info(

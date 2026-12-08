@@ -89,7 +89,7 @@ pub fn get_test_keys() -> (ClientKey, CompressedPublicKey, String) {
             let server_key: CompressedServerKey =
                 fhe_service::crypto::decode_tfhe_binary(&material.server_key_bytes).unwrap();
             fhe_service::crypto::get_key_store()
-                .register_key(public_key.clone(), server_key)
+                .register_key(uuid::Uuid::new_v4(), public_key.clone(), server_key)
                 .expect("Failed to register test keys")
         })
         .clone();

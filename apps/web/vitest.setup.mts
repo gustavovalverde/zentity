@@ -27,6 +27,8 @@ if (
   await ready;
   process.env.OPAQUE_SERVER_SETUP = opaqueServer.createSetup();
 }
+process.env.FHE_RESERVATION_SECRET ||=
+  "test-fhe-reservation-secret-minimum-32-chars";
 process.env.DEDUP_HMAC_SECRET ||= "test-dedup-hmac-secret-minimum-32-chars";
 process.env.HUMANITY_HMAC_SECRET ||=
   "test-humanity-hmac-secret-minimum-32-chars";

@@ -6,8 +6,17 @@
  * every suite run starts from an empty schema with no stale rows.
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, unlinkSync } from "node:fs";
-import { dirname } from "node:path";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  unlinkSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+
+let testBlobDir: string | undefined;
 
 const TEST_DB_PATH = "./.data/test.db";
 const TEST_DB_URL = `file:${TEST_DB_PATH}`;
@@ -34,6 +43,8 @@ export function setup(): void {
       stdio: "inherit",
       timeout: 60_000,
     });
+    testBlobDir = mkdtempSync(join(tmpdir(), "zentity-test-secret-blobs-"));
+    process.env.SECRET_BLOB_DIR = testBlobDir;
     console.log("Test database schema initialized.");
   } catch (error) {
     console.error("Failed to initialize test database:", error);
@@ -42,5 +53,8 @@ export function setup(): void {
 }
 
 export function teardown(): void {
+  if (testBlobDir) {
+    rmSync(testBlobDir, { recursive: true, force: true });
+  }
   // DB file is left for debugging. Deleted on next setup().
 }

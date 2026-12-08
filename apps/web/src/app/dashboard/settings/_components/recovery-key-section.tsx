@@ -7,7 +7,10 @@ import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { toast } from "sonner";
 
-import { RecoveryKeySetup } from "@/components/recovery-key-setup";
+import {
+  addRecoveryKey,
+  RecoveryKeySetup,
+} from "@/components/recovery-key-setup";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import {
   AlertDialog,
@@ -37,7 +40,6 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import { useVaultKeyPrompt } from "@/components/vault-unlock";
 import { asyncHandler, reportRejection } from "@/lib/async-handler";
-import { withPasskeyConfirmation } from "@/lib/auth/passkey/client";
 import { formatDate } from "@/lib/date-format";
 import { RECOVERY_KEY_CREDENTIAL_ID } from "@/lib/privacy/secrets/catalog";
 import {
@@ -75,9 +77,11 @@ export function RecoveryKeySection({
   const remove = async () => {
     setBusy(true);
     try {
-      await withPasskeyConfirmation(() =>
-        removeVaultCredential(RECOVERY_KEY_CREDENTIAL_ID)
-      );
+      const request = await requestVaultKey();
+      if (request.status !== "unlocked") {
+        return;
+      }
+      await removeVaultCredential(RECOVERY_KEY_CREDENTIAL_ID, request.vaultKey);
       toast.success("Recovery key removed");
       router.refresh();
     } catch (err) {
@@ -114,10 +118,9 @@ export function RecoveryKeySection({
               <Alert variant="warning">
                 <TriangleAlert />
                 <AlertDescription>
-                  This recovery key still opens your encrypted data, but it
-                  can't confirm an account recovery: it was used for one, or it
-                  was saved before keys could. Replace it to use it if you lose
-                  your passkey.
+                  This recovery key still opens your encrypted data, but it has
+                  already confirmed an account recovery. Replace it to use it
+                  again if you lose your passkey.
                 </AlertDescription>
               </Alert>
             ) : null}
@@ -176,7 +179,7 @@ export function RecoveryKeySection({
                 router.refresh();
               }}
               replacing={Boolean(recoveryKey)}
-              vaultKey={setupKey}
+              save={(key) => addRecoveryKey(setupKey, key)}
             />
           ) : null}
         </DialogContent>
@@ -188,7 +191,8 @@ export function RecoveryKeySection({
             <AlertDialogTitle>Remove your recovery key?</AlertDialogTitle>
             <AlertDialogDescription>
               The saved words will stop working. You'll only be able to open
-              your encrypted data with your passkeys, password, or wallet.
+              your encrypted data with a passkey or password that already opens
+              your vault.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

@@ -1,7 +1,7 @@
 import type { VerificationReadModel } from "@/lib/identity/verification/read-model";
 
 import { APIError } from "better-auth/api";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   findPairwiseClient: vi.fn(),
@@ -15,7 +15,10 @@ vi.mock("@/lib/auth/oidc/jwt-signer", () => ({
   signJwt: mocks.signJwt,
 }));
 
-vi.mock("@/lib/identity/verification/read-model", () => ({
+vi.mock("@/lib/identity/verification/read-model", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("@/lib/identity/verification/read-model")
+  >()),
   getVerificationReadModel: mocks.getVerificationReadModel,
 }));
 
@@ -137,7 +140,7 @@ function makeVerifiedModel(
       fheKeyId: "fhe-1",
       policyVersion: null,
       attestationExpiresAt: null,
-      verificationExpiresAt: null,
+      verificationExpiresAt: new Date(Date.now() + 3_600_000).toISOString(),
       updatedAt: null,
       validityStatus: "verified",
     },
@@ -167,6 +170,10 @@ describe("POST /api/auth/oauth2/proof-of-human", () => {
         subjectType: "pairwise",
       })
     );
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
   it("returns a PoH JWT with orthogonal axes for a verified user", async () => {
@@ -211,6 +218,70 @@ describe("POST /api/auth/oauth2/proof-of-human", () => {
 
     expect(response.headers.get("cache-control")).toBe("no-store");
   });
+
+  it("issues only humanity claims when the identity is stale", async () => {
+    setupVerifiedUser();
+    const model = makeVerifiedModel();
+    mocks.getVerificationReadModel.mockResolvedValue({
+      ...model,
+      bundle: {
+        ...model.bundle,
+        validityStatus: "stale",
+        verificationExpiresAt: "2000-01-01T00:00:00.000Z",
+      },
+      compliance: {
+        ...model.compliance,
+        identity: { ...model.compliance.identity, verified: false },
+        humanity: { proven: true },
+      },
+    });
+
+    const response = await POST(makeDpopRequest());
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ expires_in: 300 });
+    expect(mocks.signJwt.mock.calls[0]?.[0]).toMatchObject({
+      poh: {
+        identity: { verified: false, strength: "none" },
+        humanity: { proven: true },
+      },
+    });
+  });
+
+  it.each([
+    [true, "documentary_full"],
+    [false, "documentary"],
+  ] as const)(
+    "caps client identity evidence for verified=%s and strength=%s",
+    async (verified, strength) => {
+      const now = new Date("2026-12-06T14:00:00.000Z");
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(now);
+      setupVerifiedUser();
+      const model = makeVerifiedModel();
+      mocks.getVerificationReadModel.mockResolvedValue({
+        ...model,
+        bundle: {
+          ...model.bundle,
+          verificationExpiresAt: new Date(now.getTime() + 10_875).toISOString(),
+        },
+        compliance: {
+          ...model.compliance,
+          identity: { ...model.compliance.identity, verified, strength },
+          humanity: { proven: true },
+        },
+      });
+
+      const response = await POST(makeDpopRequest());
+
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ expires_in: 10 });
+      expect(mocks.signJwt.mock.calls[0]?.[0]).toMatchObject({
+        exp: Math.floor(now.getTime() / 1000) + 10,
+        poh: { identity: { verified, strength } },
+      });
+    }
+  );
 
   it("returns 401 for missing authorization header", async () => {
     rejectMissingToken();

@@ -379,6 +379,28 @@ describe("/api/x402/access", () => {
       );
     });
 
+    it("refuses a humanity-only token for a resource that requires identity", async () => {
+      mocks.acquirePohToken.mockResolvedValue({
+        token: await mockPohToken({
+          audience: CLIENT_ID,
+          confirmationJkt: "sign-in-jkt",
+          issuer: ISSUER,
+          subject: "user-123",
+          identityVerified: false,
+          identityStrength: "none",
+          humanityProven: true,
+        }),
+      });
+
+      const response = await POST(postRequest());
+
+      expect(response.status).toBe(403);
+      expect((await response.json()).error).toBe(
+        "insufficient_identity_strength"
+      );
+      expect(mocks.verifyViaFacilitator).not.toHaveBeenCalled();
+    });
+
     // R12: a token for another demo-rp user is refused.
     it("refuses a token issued to another user of this deployment", async () => {
       mocks.acquirePohToken.mockResolvedValue({

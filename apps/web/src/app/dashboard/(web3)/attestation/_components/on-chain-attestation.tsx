@@ -13,6 +13,7 @@ import {
   ATTR,
   CONSENT_TYPES,
   getAttestPermitDomain,
+  getConsentRevision,
   identityRegistryAbi,
 } from "@zentity/contracts";
 import {
@@ -26,10 +27,10 @@ import {
   Wallet,
 } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
-import { serializeSignature } from "viem";
 import {
   useChainId,
-  useReadContract,
+  usePublicClient,
+  useSignMessage,
   useSignTypedData,
   useSwitchChain,
   useWriteContract,
@@ -67,39 +68,16 @@ import {
 import { Label } from "@/components/ui/label";
 import { Spinner } from "@/components/ui/spinner";
 import { asyncHandler, reportRejection } from "@/lib/async-handler";
+import { authClient } from "@/lib/auth/auth-client";
+import { withPasskeyConfirmation } from "@/lib/auth/passkey/client";
 import { toContractSignature } from "@/lib/blockchain/attestation/signature";
-import {
-  resolveAttestationConsentRevision,
-  resolveOnChainAttestationViewState,
-} from "@/lib/blockchain/attestation/view";
-import { useConfidentialChain } from "@/lib/blockchain/confidential/chain";
+import { resolveOnChainAttestationViewState } from "@/lib/blockchain/attestation/view";
 import { getConfidentialGasOverride } from "@/lib/blockchain/confidential/gas-overrides";
 import { getUserFriendlyError } from "@/lib/blockchain/tx-errors";
 import { cn } from "@/lib/cn";
 import { useTRPC } from "@/lib/trpc/client";
 
 import { ComplianceAccessCard } from "./compliance-access-card";
-
-interface NetworkStatus {
-  attestation: {
-    id: string;
-    status: "pending" | "submitted" | "confirmed" | "failed" | "revoked";
-    txHash: string | null;
-    blockNumber: number | null;
-    confirmedAt: string | null;
-    errorMessage: string | null;
-    explorerUrl?: string;
-    walletAddress: string;
-  } | null;
-  chainId: number;
-  complianceRules?: string | null;
-  explorer?: string;
-  features: string[];
-  id: string;
-  identityRegistry?: string | null;
-  name: string;
-  type: "confidential" | "evm";
-}
 
 interface OnChainAttestationProps {
   isVerified: boolean;
@@ -152,19 +130,53 @@ export function OnChainAttestation({
     | `0x${string}`
     | undefined;
 
-  const { encryptIdentityAttributesForAttestation } = useConfidentialChain();
   const { mutateAsync: writeContractAsync } = useWriteContract();
-  const { data: currentRevision } = useReadContract({
-    address: registryAddress,
-    abi: identityRegistryAbi,
-    functionName: "revisions",
-    args: address ? [address as `0x${string}`] : undefined,
-    query: { enabled: Boolean(registryAddress && address) },
+  const publicClient = usePublicClient({
+    chainId: selectedNetworkData?.chainId,
   });
   const { mutateAsync: signTypedDataAsync } = useSignTypedData();
 
-  const isSubmitting =
-    createPermitMutation.isPending || recordSubmissionMutation.isPending;
+  const { mutateAsync: signMessageAsync } = useSignMessage();
+  const [isAuthorizingWallet, setIsAuthorizingWallet] = useState(false);
+  const walletStatus = useQuery(
+    trpc.attestation.walletStatus.queryOptions(
+      { address: address ?? "" },
+      { enabled: Boolean(address && isConnected && isVerified) }
+    )
+  );
+  const { refetch: refetchWalletStatus } = walletStatus;
+  const linked = walletStatus.data?.linked;
+  const walletAction = linked ? "Confirm wallet" : "Link wallet";
+  const handleWalletAuthorization = useCallback(async () => {
+    if (!address || linked === undefined) {
+      return;
+    }
+    setClientError(null);
+    setIsAuthorizingWallet(true);
+    try {
+      const params = {
+        address,
+        chainId: activeChainId,
+        signMessage: (message: string) =>
+          signMessageAsync({ account: address as `0x${string}`, message }),
+      };
+      if (linked) {
+        await authClient.siwe.verifyWallet(params);
+      } else {
+        await withPasskeyConfirmation(() => authClient.siwe.linkWallet(params));
+      }
+      await authClient.getSession({ query: { disableCookieCache: true } });
+      await refetchWalletStatus();
+    } catch (error) {
+      setClientError(
+        error instanceof Error ? error.message : "Wallet confirmation failed"
+      );
+    } finally {
+      setIsAuthorizingWallet(false);
+    }
+  }, [address, activeChainId, linked, signMessageAsync, refetchWalletStatus]);
+
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
   // Refresh attestation status mutation
   const {
@@ -183,9 +195,8 @@ export function OnChainAttestation({
   // The refresh mutation checks the actual blockchain and updates the DB
   useEffect(() => {
     const pendingNetworkIds =
-      networks
-        ?.filter((n) => n.attestation?.status === "submitted")
-        .map((n) => n.id) ?? [];
+      networks?.filter((n) => n.hasSubmittedAttestations).map((n) => n.id) ??
+      [];
     if (pendingNetworkIds.length === 0) {
       return;
     }
@@ -275,7 +286,13 @@ export function OnChainAttestation({
 
   const handleSubmit = useCallback(async () => {
     if (
-      !(selectedNetwork && address && registryAddress && selectedNetworkData)
+      !(
+        selectedNetwork &&
+        address &&
+        registryAddress &&
+        selectedNetworkData &&
+        publicClient
+      )
     ) {
       return;
     }
@@ -289,37 +306,32 @@ export function OnChainAttestation({
       return;
     }
 
+    setIsSubmitting(true);
     try {
-      const attributeMask = ATTR.ALL; // 0x0F — all 4 attributes
+      const attributeMask = ATTR.ALL;
 
-      // 1. Server signs the EIP-712 permit
-      const result = await createPermitMutation.mutateAsync({
-        networkId: selectedNetwork,
-        walletAddress: address,
-      });
-
-      if ("status" in result && result.status === "confirmed") {
-        return;
-      }
-
-      if (!("permit" in result && "identityData" in result)) {
-        return;
-      }
-      const { permit, identityData } = result;
-
-      // 2. User signs consent receipt
-      const targetRevision = resolveAttestationConsentRevision({
-        walletAddress: address,
-        attestedWalletAddress:
-          selectedNetworkData.attestation?.walletAddress ?? null,
-        currentRevision: currentRevision ?? 0n,
-        status: selectedNetworkData.attestation?.status ?? null,
-        needsReAttestation,
-      });
-      const consentDomain = {
-        ...getAttestPermitDomain(selectedNetworkData.chainId, registryAddress),
-        verifyingContract: registryAddress,
+      const block = await publicClient.getBlock();
+      const contract = {
+        address: registryAddress,
+        abi: identityRegistryAbi,
+        args: [address as `0x${string}`] as const,
+        blockHash: block.hash,
+        requireCanonical: true,
       };
+      const [revision, attestationId] = await Promise.all([
+        publicClient.readContract({ ...contract, functionName: "revisions" }),
+        publicClient.readContract({
+          ...contract,
+          functionName: "currentAttestationId",
+        }),
+      ]);
+      const targetRevision = BigInt(
+        getConsentRevision(revision, attestationId !== 0n)
+      );
+      const consentDomain = getAttestPermitDomain(
+        selectedNetworkData.chainId,
+        registryAddress
+      );
       const consentDeadline = Math.floor(Date.now() / 1000) + 3600;
 
       const consentSig = await signTypedDataAsync({
@@ -335,22 +347,26 @@ export function OnChainAttestation({
         },
       });
 
+      const result = await createPermitMutation.mutateAsync({
+        networkId: selectedNetwork,
+        walletAddress: address,
+        consent: {
+          attributeMask,
+          deadline: consentDeadline,
+          signature: consentSig,
+        },
+      });
+      if (!("permit" in result)) {
+        return;
+      }
+      const { permit, encryptedAttributes } = result;
+
       const {
         r: consentR,
         s: consentS,
         v: consentV,
       } = toContractSignature(consentSig);
 
-      // 3. Client-side confidential encryption
-      const encryptedAttributes = await encryptIdentityAttributesForAttestation(
-        {
-          attributes: identityData,
-          registryAddress,
-          userAddress: address as `0x${string}`,
-        }
-      );
-
-      // 4. Submit attestWithPermit from user's wallet
       const txHash = await writeContractAsync({
         chainId: selectedNetworkData.chainId,
         address: registryAddress,
@@ -358,11 +374,8 @@ export function OnChainAttestation({
         functionName: "attestWithPermit",
         args: [
           {
-            birthYearOffset: permit.birthYearOffset,
-            countryCode: permit.countryCode,
-            complianceLevel: permit.complianceLevel,
-            isBlacklisted: permit.isBlacklisted,
             proofSetHash: permit.proofSetHash as `0x${string}`,
+            consentDigest: permit.consentDigest,
             policyVersion: permit.policyVersion,
             deadline: BigInt(permit.deadline),
             v: permit.v,
@@ -382,13 +395,8 @@ export function OnChainAttestation({
         ),
       });
 
-      // 5. Record tx on server
       await recordSubmissionMutation.mutateAsync({
-        consentReceipt: serializeSignature({
-          r: consentR,
-          s: consentS,
-          v: BigInt(consentV),
-        }),
+        issuanceId: result.issuanceId,
         networkId: selectedNetwork,
         txHash,
       });
@@ -396,6 +404,8 @@ export function OnChainAttestation({
       const message =
         error instanceof Error ? error.message : "Attestation failed";
       setClientError(message);
+    } finally {
+      setIsSubmitting(false);
     }
   }, [
     selectedNetwork,
@@ -403,11 +413,9 @@ export function OnChainAttestation({
     activeChainId,
     registryAddress,
     selectedNetworkData,
-    currentRevision,
-    needsReAttestation,
+    publicClient,
     createPermitMutation,
     signTypedDataAsync,
-    encryptIdentityAttributesForAttestation,
     writeContractAsync,
     recordSubmissionMutation,
   ]);
@@ -520,10 +528,36 @@ export function OnChainAttestation({
               onRefresh={asyncHandler(handleRefresh)}
               onSubmit={asyncHandler(handleSubmit)}
               selectedNetwork={selectedNetwork}
-              selectedNetworkData={
-                selectedNetworkData as NetworkStatus | undefined
-              }
+              selectedNetworkData={selectedNetworkData}
               showComplianceCard={showComplianceCard}
+              walletAuthorization={
+                walletStatus.data?.linked &&
+                walletStatus.data.canSubmit ? null : (
+                  <div className="space-y-2">
+                    {clientError ? (
+                      <Alert variant="destructive">
+                        <AlertDescription>{clientError}</AlertDescription>
+                      </Alert>
+                    ) : null}
+                    {walletStatus.isError ? (
+                      <Button
+                        onClick={asyncHandler(async () => {
+                          await refetchWalletStatus();
+                        })}
+                      >
+                        Retry wallet check
+                      </Button>
+                    ) : (
+                      <Button
+                        disabled={!walletStatus.data || isAuthorizingWallet}
+                        onClick={asyncHandler(handleWalletAuthorization)}
+                      >
+                        {walletStatus.data ? walletAction : "Checking wallet…"}
+                      </Button>
+                    )}
+                  </div>
+                )
+              }
             />
           </CardContent>
         </CollapsibleContent>
@@ -539,8 +573,17 @@ const STATUS_VARIANT: Record<
   pending: "warning",
   submitted: "info",
   confirmed: "success",
-  failed: "destructive",
   revoked: "warning",
+  superseded: "warning",
+  revocation_pending: "warning",
+  evidence_expired: "warning",
+  evidence_inactive: "warning",
+};
+
+const STATUS_LABEL: Partial<Record<string, string>> = {
+  revocation_pending: "Revocation pending",
+  evidence_expired: "Verification evidence expired",
+  evidence_inactive: "Verification evidence no longer current",
 };
 
 // Network type from tRPC may have slightly different status typing
@@ -551,13 +594,19 @@ interface ApiNetworkStatus {
       | "pending"
       | "submitted"
       | "confirmed"
-      | "failed"
+      | "expired"
+      | "evidence_expired"
+      | "evidence_inactive"
       | "revoked"
       | "revocation_pending"
+      | "superseded"
       | null;
     txHash: string | null;
+    submissionHash: string | null;
+    submissionExplorerUrl?: string;
     blockNumber: number | null;
     confirmedAt: string | null;
+    revokedAt: string | null;
     errorMessage: string | null;
     explorerUrl?: string;
     walletAddress: string;
@@ -569,6 +618,10 @@ interface ApiNetworkStatus {
   id: string;
   identityRegistry?: string | null;
   name: string;
+  openPermit?: {
+    submissionHash: string | null;
+    submissionExplorerUrl?: string;
+  } | null;
   type: "confidential" | "evm";
 }
 
@@ -590,8 +643,9 @@ interface AttestationContentBodyProps {
   onRefresh: () => void;
   onSubmit: () => void;
   selectedNetwork: string | null;
-  selectedNetworkData: NetworkStatus | undefined;
+  selectedNetworkData: ApiNetworkStatus | undefined;
   showComplianceCard: boolean;
+  walletAuthorization: React.ReactNode;
 }
 
 /**
@@ -615,6 +669,7 @@ const AttestationContentBody = memo(function AttestationContentBody({
   complianceGranted,
   complianceTxHash,
   complianceExplorerUrl,
+  walletAuthorization,
   invalidateComplianceAccess,
   isCheckingOnChain,
   needsReAttestation,
@@ -678,19 +733,23 @@ const AttestationContentBody = memo(function AttestationContentBody({
         </div>
       </fieldset>
 
-      {selectedNetworkData && address ? (
-        <NetworkActions
-          attestedWalletAddress={selectedNetworkData.attestation?.walletAddress}
-          error={error}
-          isRefreshing={isRefreshing}
-          isSubmitting={isSubmitting}
-          needsReAttestation={needsReAttestation}
-          network={selectedNetworkData}
-          onRefresh={onRefresh}
-          onSubmit={onSubmit}
-          walletAddress={address}
-        />
-      ) : null}
+      {selectedNetworkData &&
+        address &&
+        (walletAuthorization ?? (
+          <NetworkActions
+            attestedWalletAddress={
+              selectedNetworkData.attestation?.walletAddress
+            }
+            error={error}
+            isRefreshing={isRefreshing}
+            isSubmitting={isSubmitting}
+            needsReAttestation={needsReAttestation}
+            network={selectedNetworkData}
+            onRefresh={onRefresh}
+            onSubmit={onSubmit}
+            walletAddress={address}
+          />
+        ))}
 
       {needsReAttestation ? (
         <Alert variant="warning">
@@ -732,9 +791,8 @@ const AttestationContentBody = memo(function AttestationContentBody({
         <Alert variant="info">
           <Lock className="h-4 w-4" />
           <AlertDescription className="text-xs">
-            <strong>Encrypted Attestation.</strong> Your identity data is
-            encrypted before being stored on-chain. Only authorized smart
-            contracts can verify your claims; the data itself is never exposed.
+            Your on-chain attestation contains your encrypted compliance level
+            and blacklist status.
           </AlertDescription>
         </Alert>
       )}
@@ -750,7 +808,11 @@ function getStatusIcon(status: string | undefined) {
   if (status === "confirmed") {
     return <CheckCircle className="h-3 w-3" />;
   }
-  if (status === "failed") {
+  if (
+    status === "expired" ||
+    status === "evidence_expired" ||
+    status === "evidence_inactive"
+  ) {
     return <AlertTriangle className="h-3 w-3" />;
   }
   if (status) {
@@ -769,6 +831,7 @@ const NetworkCard = memo(function NetworkCard({
   onSelect: () => void;
 }>) {
   const status = network.attestation?.status ?? undefined;
+  const statusLabel = status && (STATUS_LABEL[status] ?? status);
   const statusIcon = getStatusIcon(status);
 
   return (
@@ -797,7 +860,7 @@ const NetworkCard = memo(function NetworkCard({
       {network.attestation && status ? (
         <Badge className="shrink-0" variant={STATUS_VARIANT[status]}>
           {statusIcon}
-          <span className="ml-1 capitalize">{status}</span>
+          <span className="ml-1 capitalize">{statusLabel}</span>
         </Badge>
       ) : null}
     </button>
@@ -819,7 +882,7 @@ const NetworkActions = memo(function NetworkActions({
   error,
   needsReAttestation,
 }: Readonly<{
-  network: NetworkStatus;
+  network: ApiNetworkStatus;
   walletAddress: string;
   attestedWalletAddress?: string | undefined;
   onSubmit: () => void;
@@ -858,6 +921,27 @@ const NetworkActions = memo(function NetworkActions({
     </Alert>
   ) : null;
 
+  if (attestation?.status === "revocation_pending") {
+    return (
+      <Alert variant="warning">
+        <Spinner className="size-5" />
+        <AlertTitle>Attestation Revocation Pending</AlertTitle>
+      </Alert>
+    );
+  }
+
+  if (attestation?.status === "evidence_expired") {
+    return (
+      <Alert variant="warning">
+        <AlertTriangle className="size-5" />
+        <AlertTitle>Verification evidence expired</AlertTitle>
+        <AlertDescription>
+          Verify your identity again to create a current attestation.
+        </AlertDescription>
+      </Alert>
+    );
+  }
+
   // Already confirmed
   if (attestation?.status === "confirmed") {
     return (
@@ -882,6 +966,27 @@ const NetworkActions = memo(function NetworkActions({
             ) : null}
           </AlertDescription>
         </Alert>
+
+        {network.openPermit?.submissionHash ? (
+          <Alert variant="info">
+            <AlertTitle>New submission waiting for finality</AlertTitle>
+            <AlertDescription>
+              <span className="font-mono break-all">
+                {network.openPermit.submissionHash}
+              </span>
+              {network.openPermit.submissionExplorerUrl ? (
+                <a
+                  className="underline"
+                  href={network.openPermit.submissionExplorerUrl}
+                  rel="noopener noreferrer"
+                  target="_blank"
+                >
+                  View reported transaction
+                </a>
+              ) : null}
+            </AlertDescription>
+          </Alert>
+        ) : null}
 
         {/* Wallet display with Change option */}
         {attestedWalletAddress ? (
@@ -957,20 +1062,31 @@ const NetworkActions = memo(function NetworkActions({
   }
 
   // Submitted - waiting for confirmation
-  if (attestation?.status === "submitted") {
+  if (
+    attestation?.status === "submitted" ||
+    attestation?.status === "pending"
+  ) {
     return (
       <div className="space-y-3">
         <Alert variant="info">
           <Spinner className="size-5" />
-          <AlertTitle>Transaction Pending</AlertTitle>
+          <AlertTitle>
+            {attestation.submissionHash
+              ? "Submitted, waiting for finality"
+              : "Attestation permit open"}
+          </AlertTitle>
           <AlertDescription>
-            Your attestation is being confirmed on {network.name}
+            {attestation.submissionHash
+              ? `Waiting for finality on ${network.name}.`
+              : "Your wallet hasn’t sent the transaction yet."}
           </AlertDescription>
         </Alert>
-        {attestation.txHash ? (
+        {attestation.submissionHash ? (
           <div className="rounded-lg border bg-muted/50 p-2 font-mono text-xs">
-            <span className="text-muted-foreground">TX: </span>
-            <span className="break-all">{attestation.txHash}</span>
+            <span className="text-muted-foreground">
+              Reported transaction:{" "}
+            </span>
+            <span className="break-all">{attestation.submissionHash}</span>
           </div>
         ) : null}
         <div className="flex gap-2">
@@ -987,14 +1103,14 @@ const NetworkActions = memo(function NetworkActions({
             )}
             Check Status
           </Button>
-          {attestation.explorerUrl ? (
+          {attestation.submissionExplorerUrl ? (
             <Button asChild size="sm" variant="outline">
               <a
-                href={attestation.explorerUrl}
+                href={attestation.submissionExplorerUrl}
                 rel="noopener noreferrer"
                 target="_blank"
               >
-                View on Explorer
+                View reported transaction
                 <ExternalLink className="ml-2 h-3 w-3" />
               </a>
             </Button>
@@ -1005,14 +1121,14 @@ const NetworkActions = memo(function NetworkActions({
   }
 
   // Failed - show error and retry option
-  if (attestation?.status === "failed") {
+  if (attestation?.status === "expired") {
     return (
       <div className="space-y-3">
         {chainMismatchNotice}
 
         <Alert variant="destructive">
           <AlertTriangle className="h-5 w-5" />
-          <AlertTitle>Attestation Failed</AlertTitle>
+          <AlertTitle>Attestation Permit Expired</AlertTitle>
           {attestation.errorMessage ? (
             <AlertDescription>
               {getUserFriendlyError(attestation.errorMessage)}

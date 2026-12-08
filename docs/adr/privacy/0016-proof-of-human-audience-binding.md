@@ -39,7 +39,7 @@ A merchant-mode token states only the predicate the merchant needs: `poh.identit
 
 ### Lifetime and single use
 
-A client-mode token lives 300 seconds. A merchant-mode token lives until the earliest of 300 seconds, the requirement's `maxTimeoutSeconds`, and the CIBA token's expiry. Each carries a 128-bit random `jti`.
+A client-mode token lives up to 300 seconds. A merchant-mode token also respects the requirement's `maxTimeoutSeconds` and the CIBA token's expiry. In both modes, a token that asserts identity strength expires by the current evidence deadline, rounded down to whole seconds. The client can still receive a humanity-only token after its identity expires. Each token carries a 128-bit random `jti`.
 
 One `x402_purchase` approval mints one token. The mint first re-checks the user's identity strength (read only), then runs `UPDATE ciba_approval SET poh_minted_at, poh_jti WHERE reference_id = ? AND poh_minted_at IS NULL`; zero rows is `401 invalid_token`, the same answer as a strength that dropped after approval, so the agent cannot tell the two apart.
 
@@ -76,3 +76,7 @@ The approval surfaces present an x402 request as a Proof-of-Human for a named me
 * x402 presentation: [Web3 Architecture](<../../(architecture)/web3-architecture.md>)
 * PACT §6.6, "Merchant-bound approvals": [PACT](<../../(specs)/pact-v0.1-draft.md>)
 * Code authority: `apps/web/src/lib/auth/oidc/proof-of-human.ts`, `packages/sdk/src/x402.ts`, `packages/sdk/src/rp/proof-of-human.ts`
+
+## Revision history
+
+* 2026-12-06. Gate client-mode identity claims on current evidence and cap both modes at the evidence deadline when they assert identity strength.

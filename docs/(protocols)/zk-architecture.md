@@ -38,16 +38,20 @@ The verifier learns only the boolean outcome (e.g., "over 18"), never the underl
 
 ### Identity Binding Circuit
 
-The `identity_binding` circuit provides replay protection by cryptographically binding proofs to a specific user identity. It works across all four authentication modes:
+The `identity_binding` circuit provides replay protection by cryptographically binding proofs to a specific user identity. The binding secret comes from the vault key, the random DEK of the vault root:
 
-| Auth Mode | Binding Secret Source | Privacy Level |
-|-----------|----------------------|---------------|
-| **Passkey** | PRF output (32 bytes) | Highest – device-bound, non-extractable |
-| **OPAQUE** | Export key (64 bytes) | High – password-derived, deterministic |
-| **Wallet** | EIP-712 signature (65 bytes) | Medium – wallet address stored for association |
-| **Wallet + BBS+** | BBS+ credential proof hash | Highest – unlinkable presentations, wallet address hidden |
+```text
+binding_secret = HKDF-SHA256(ikm = vault key, salt = user ID, info = "zentity-binding-vault-v1")
+```
 
-The circuit is auth-mode agnostic: it accepts a generic `binding_secret` as a private input. The application layer handles per-mode derivation using HKDF with domain separation strings (e.g., `zentity-binding-wallet-bbs-v1`) to prevent cross-use attacks.
+| Binding Secret Source | Unlocked By | Notes |
+|-----------------------|-------------|-------|
+| **Vault key** (32 bytes) | Passkey PRF, OPAQUE export key, or recovery key | One commitment per vault, whichever credential opened it |
+| **Wallet + BBS+** | BBS+ credential proof hash | Unlinkable presentations, wallet address hidden |
+
+Every credential that opens the vault unwraps the same vault key, so each one proves the same base commitment. The derivation accepts only a 32-byte vault key. A wallet signature is never a binding secret, because a wallet signs the user in but does not open the vault.
+
+The circuit is auth-mode agnostic: it accepts a generic `binding_secret` as a private input. The application layer derives it with HKDF and a domain separation string distinct from every KEK derivation, which prevents cross-use attacks.
 
 > **ZK vs FHE encoding:** Nationality codes in ZK circuits use weighted-sum encoding (`char1×65536 + char2×256 + char3`) via `getCountryWeightedSum()` from `@zkpassport/utils`. FHE encryption uses a separate encoding for homomorphic operations. See [Nationality Proofs](zk-nationality-proofs.md) for details.
 
@@ -65,19 +69,12 @@ binding_commitment = Poseidon2(binding_secret, user_id_hash, document_hash, msg_
 
 The circuit returns `pub bool` (`is_bound`), which is `true` when both commitments match; otherwise the circuit panics via `assert`. This is a return value, not a public input.
 
-`base_commitment` is a circuit-level term. At the application boundary it is stored as a **credential binding commitment** in `credential_binding_commitments`, not on `secret_wrappers`. This separation is intentional: `secret_wrappers` prove that a DEK can be unwrapped by a credential, while `credential_binding_commitments` prove that an identity-binding commitment was registered after a fresh matching credential ceremony. The server accepts a credential binding commitment only through `credentialBindings.register`, and only when all of these conditions hold:
-
-- the current authentication context matches the credential kind (`passkey`, `opaque`, or wallet-backed `eip712`)
-- that authentication context is fresh
-- the referenced secret is an FHE key secret owned by the same user
-- the same credential already has a matching FHE secret wrapper
-
-Developers should not add identity-binding fields back to secret wrappers. That would mix encryption custody with proof admission and would reintroduce a broad "authenticated user can claim any commitment" footgun.
+The server stores `base_commitment` on the vault root as its binding commitment. It records the value in the same transaction as the first wrapper. Every credential able to open the vault derives the same binding secret, and later wrapper changes keep the commitment fixed. The verifier compares the proof's public commitment with that one value.
 
 This ensures that:
 
-- Same user + same document + same auth secret + same caller/audience context = same commitment (deterministic)
-- Different auth modes produce different commitments (domain separation)
+- Same user + same document + same vault key + same caller/audience context = same commitment (deterministic)
+- Different vault keys or users produce different commitments
 - Proofs cannot be replayed across users, documents, callers, or relying-party audiences
 
 ### Mandatory Enforcement
@@ -89,10 +86,10 @@ Identity binding is mandatory; the proof generation pipeline requires a binding 
 
 ### Credential Material Lifecycle During Verification
 
-Binding requires the user's raw credential material (PRF output, OPAQUE export key, or wallet signature). This material follows a specific lifecycle:
+Binding requires the vault key, which the browser unwraps with the user's credential material (PRF output, OPAQUE export key, or recovery key). This material follows a specific lifecycle:
 
 1. **Cached at FHE enrollment**: when the user enrolls FHE keys (verification preflight), the credential material is stored in an in-memory cache.
-2. **Consumed at proof generation**: the binding context resolver reads the cache to derive the binding secret via HKDF.
+2. **Consumed at proof generation**: the binding context resolver reads the cache, unwraps the vault key, and derives the binding secret via HKDF.
 3. **Cleared after proof storage**: the cache is cleared after all proofs are stored, regardless of success or failure.
 4. **TTL safety net**: if cleanup doesn't run (e.g., tab crash), the cache auto-expires.
 
@@ -104,7 +101,7 @@ If the cache is expired when proofs are generated (user was idle, page refreshed
 |-----------|----------|-----|
 | **Passkey** | Automatic; WebAuthn PRF is re-prompted directly | User taps/scans biometric |
 | **OPAQUE** | Re-auth dialog; user enters password to re-derive export key | Modal with password input |
-| **Wallet** | Re-auth dialog; user signs EIP-712 typed data | Modal with "Sign with Wallet" button |
+| **Recovery key** | Re-auth dialog; user enters the 24 words | Modal with recovery key input |
 
 The re-auth dialog blocks proof generation until credential material is available. There is no fallback path that skips binding.
 
@@ -116,6 +113,30 @@ The re-auth dialog blocks proof generation until credential material is availabl
 - **Verifier metadata** stores circuit/version identifiers for audit.
 
 See [Tamper Model](<../(architecture)/tamper-model.md>) for integrity rules and [Attestation & Privacy Architecture](<../(architecture)/attestation-privacy-architecture.md>) for data classification.
+
+### Verification evidence and retirement
+
+A stored Noir proof carries a `verification_evidence` record in `proof_artifacts`. A successful NFC chip session carries one record for its entire proof set in `identity_verification_sessions`, linked to the identity by `verification_id`.
+
+Version 2 records store SHA-256 digests of the proof bytes and, separately, the ordered public inputs encoded as 32-byte big-endian fields. The verifier hashes the arguments it passes to Barretenberg or to the Solidity verifier. Artifact hashes still serve the attestation evidence pack. Version 1 entries retain their original digest semantics.
+
+Each record identifies the proof system, the server verification time in UTC, the evidence expiry, and the verifier that accepted the proof. The circuit and key identifiers depend on the verification path.
+
+| Path | Circuit and key | Verifier |
+|------|-----------------|----------|
+| Browser Noir | The circuit ID is `ultrahonk:<key SHA-256>`. The circuit revision is the SHA-256 of the compiled artifact's base64 bytecode string. | Installed `@aztec-foundation/bb.js` version |
+| ZKPassport with bb.js | Registry circuit name, manifest release, and SHA-256 of the verification key bytes used | Installed `@aztec/bb.js` or `@aztec-foundation/bb.js` version |
+| ZKPassport `outer_evm` | Manifest release and the key hash shared by the named manifest entry and the Solidity verifier. The key hash is a lowercase `0x`-prefixed 32-byte value from the manifest. The circuit ID is `outer_evm:<key hash>`. | Chain ID, wrapper contract address, and canonical block hash used for the call |
+
+ZKPassport proof sets must claim the release that the registry manifest resolves. The registry validates each packaged Barretenberg key against its manifest entry, and the Solidity call uses the key hash from the corresponding entry.
+
+Evidence expires 365 days after the server verifies the proof. A chip identity uses the expiry of its original accepted session. An OCR identity uses the earliest deadline among the selected complete proof set and the document verification itself. Legacy bundles without a deadline use the verification date plus 365 days. The deadline must be an ISO UTC timestamp with milliseconds and a valid calendar date. A legacy verification timestamp may omit the milliseconds. A verified bundle is stale when both dates are missing or the applicable date is invalid. At the deadline, current document claims and assurance cease, the Base mirror writer and MCP compliance tool report tier 0, and RP validity reads report `stale`. Active humanity credentials retain their own validity.
+
+A stale transition or a replacement verification revokes the user's previously issued OID4VCI credentials in the status list in the same transaction. The status-list token and its HTTP cache lifetime are 300 seconds. The issuer checks the evidence deadline against the database clock when binding the status entry, caps the signed credential's `exp` at that deadline, and checks expiry again after signing. The signed expiry applies as soon as the deadline arrives, including before the next status-list refresh or validity sweep.
+
+A fresh chip read after expiry creates a new verification and preserves the previous proof evidence as history. Chip nullifier deduplication continues to apply across accounts. A fresh read to recover the vault while an identity is current records evidence on its own session and keeps the original identity deadline.
+
+Before replacing a verifier, identify affected verification IDs in both tables by verifier, circuit revision, and key hash. For older EVM evidence, normalize the recorded key hash to lowercase `0x`-prefixed 32-byte hex before comparing it. Recheck retained Noir proof bytes and public inputs with a trusted compatible verifier. For NFC sessions, request a new chip read when the original disclosures and request context are needed. If a verifier or key loses trust, revoke each affected current identity through the existing admin revocation flow and require fresh proof before restoring it. Apply the same rule to legacy records with missing provenance. Preserve historical timestamps and evidence when replacing a verification.
 
 ## Performance & UX Notes
 
@@ -146,21 +167,19 @@ BN254_FR_MODULUS = 0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f00
 
 | Source | Size | Risk |
 |--------|------|------|
-| Passkey PRF output | 32 bytes (256 bits) | ⚠️ Can exceed modulus |
-| OPAQUE export key | 64 bytes (512 bits) | ⚠️ Must reduce |
-| Wallet signature | 65 bytes (520 bits) | ⚠️ Must reduce |
+| Binding secret (HKDF of the vault key) | 32 bytes (256 bits) | ⚠️ Can exceed modulus |
 | SHA-256 hash | 32 bytes (256 bits) | ⚠️ Can exceed modulus |
 | Poseidon2 output | ~254 bits | ✓ Always valid |
 
 ### Hash-to-Field Mapping
 
-Direct modular reduction of 256-bit cryptographic outputs introduces small statistical bias. For cryptographic inputs (SHA-256 hashes, PRF outputs, wallet signatures), HKDF-based hash-to-field is used:
+Direct modular reduction of 256-bit cryptographic outputs introduces small statistical bias. For cryptographic inputs (SHA-256 hashes and derived binding secrets), HKDF-based hash-to-field is used:
 
 1. HKDF-Extract+Expand (SHA-256) with domain-separated info string
 2. Expand to 512 bits
 3. Reduce modulo the BN254 field modulus
 
-This technique applies to identity binding fields (binding secrets and user ID hashes from passkey, OPAQUE, or wallet credentials), document hashes (SHA-256 outputs before circuit use), and any 32-byte cryptographic output used as a circuit input. Values that are already valid field elements require only canonical formatting.
+This technique applies to identity binding fields (binding secrets derived from the vault key, and user ID hashes), document hashes (SHA-256 outputs before circuit use), and any 32-byte cryptographic output used as a circuit input. Values that are already valid field elements require only canonical formatting.
 
 ## ZKPassport NFC Chip Verification
 

@@ -20,22 +20,22 @@ describe("credential-cache", () => {
 
   it("wipes previous binding material when replaced", () => {
     const firstExportKey = new Uint8Array(64).fill(9);
-    const secondSignature = new Uint8Array(65).fill(7);
+    const secondRecoveryKey = new Uint8Array(32).fill(7);
 
     setCachedBindingMaterial({
       mode: "opaque",
       exportKey: firstExportKey,
     });
     setCachedBindingMaterial({
-      mode: "wallet",
-      signatureBytes: secondSignature,
+      mode: "recovery_key",
+      recoveryKey: secondRecoveryKey,
     });
 
     expect(Array.from(firstExportKey).every((value) => value === 0)).toBe(true);
     expect(getCachedBindingMaterial()).toMatchObject({
-      mode: "wallet",
+      mode: "recovery_key",
     });
-    expect(Array.from(secondSignature).every((value) => value === 7)).toBe(
+    expect(Array.from(secondRecoveryKey).every((value) => value === 7)).toBe(
       true
     );
   });
@@ -58,15 +58,15 @@ describe("credential-cache", () => {
   });
 
   it("expires and wipes cached material via ttl fallback", () => {
-    const signatureBytes = new Uint8Array(65).fill(4);
+    const recoveryKey = new Uint8Array(32).fill(4);
     setCachedBindingMaterial({
-      mode: "wallet",
-      signatureBytes,
+      mode: "recovery_key",
+      recoveryKey,
     });
 
     vi.advanceTimersByTime(600_000);
 
     expect(getCachedBindingMaterial()).toBeNull();
-    expect(Array.from(signatureBytes).every((value) => value === 0)).toBe(true);
+    expect(Array.from(recoveryKey).every((value) => value === 0)).toBe(true);
   });
 });

@@ -5,6 +5,7 @@ import type { IdentityFields } from "./registry";
 
 import { createHash } from "node:crypto";
 
+import { queueAfterTransactionHook } from "@better-auth/core/context";
 import { eq, lt } from "drizzle-orm";
 
 import { computeOAuthRequestKey } from "@/lib/auth/oidc/oauth-request";
@@ -589,20 +590,22 @@ export async function touchReleaseContext(
   releaseId: string,
   expiresAt: number
 ): Promise<void> {
-  await db
-    .update(oidcReleaseContexts)
-    .set({
-      expiresAt: new Date(expiresAt),
-      updatedAt: new Date(),
-    })
-    .where(eq(oidcReleaseContexts.releaseId, releaseId))
-    .run();
+  await queueAfterTransactionHook(async () => {
+    await db
+      .update(oidcReleaseContexts)
+      .set({
+        expiresAt: new Date(expiresAt),
+        updatedAt: new Date(),
+      })
+      .where(eq(oidcReleaseContexts.releaseId, releaseId))
+      .run();
+  });
 }
 
 export async function loadReleaseContext(
   releaseId: string
 ): Promise<ReleaseContext | null> {
-  await cleanupExpiredReleaseContexts();
+  await queueAfterTransactionHook(cleanupExpiredReleaseContexts);
   return toReleaseContext(
     await db
       .select({

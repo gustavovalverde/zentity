@@ -26,6 +26,7 @@ import {
   getBarretenberg,
   poseidon2Hash,
 } from "@/lib/privacy/primitives/barretenberg";
+import { normalizeFieldHex } from "@/lib/privacy/zk/hash-to-field";
 import { readInstalledVersion } from "@/lib/privacy/zk/version-check";
 import ageCircuit from "@/noir-circuits/age_verification/artifacts/age_verification.json" with {
   type: "json",
@@ -42,6 +43,11 @@ import identityBindingCircuit from "@/noir-circuits/identity_binding/artifacts/i
 import nationalityCircuit from "@/noir-circuits/nationality_membership/artifacts/nationality_membership.json" with {
   type: "json",
 };
+
+import {
+  hashVerifierInputs,
+  recordProofVerification,
+} from "../verification-evidence";
 
 const CIRCUITS = {
   age_verification: ageCircuit,
@@ -62,9 +68,11 @@ interface NoirVerifyInput {
 
 interface NoirVerifyResult {
   bbVersion: string | null;
+  bytecodeHash: string | null;
   circuitHash: string | null;
   circuitId: string | null;
   circuitType: ProofType;
+  evidence?: ReturnType<typeof recordProofVerification>;
   isValid: boolean;
   noirVersion: string | null;
   reason?: string;
@@ -403,7 +411,9 @@ export async function verifyNoirProof(
   const bbVersion = getBbJsVersion();
 
   try {
-    const publicInputs = input.publicInputs.map(normalizePublicInput);
+    const publicInputs = input.publicInputs.map((value) =>
+      normalizeFieldHex(normalizePublicInput(value))
+    );
     const proofBytes = Buffer.from(input.proof, "base64");
     const vkResult = await getCircuitVerificationKey(input.circuitType);
 
@@ -421,31 +431,29 @@ export async function verifyNoirProof(
         noirVersion: identity.noirVersion,
         circuitHash: identity.circuitHash,
         circuitId: identity.circuitId,
+        bytecodeHash: identity.bytecodeHash,
         verificationKeyHash: identity.verificationKeyHash,
         verificationKeyPoseidonHash: identity.verificationKeyPoseidonHash,
         bbVersion,
       };
     }
 
+    const verifierInput = {
+      proof: new Uint8Array(proofBytes),
+      publicInputs,
+      verificationKey: Buffer.from(vkResult.verificationKey, "base64"),
+    };
     let isValid: boolean;
     try {
       const verifier = await getVerifierBackend();
-      isValid = await verifier.verifyProof({
-        proof: new Uint8Array(proofBytes),
-        publicInputs,
-        verificationKey: Buffer.from(vkResult.verificationKey, "base64"),
-      });
+      isValid = await verifier.verifyProof(verifierInput);
     } catch (error) {
       if (!isInvalidCrsError(error)) {
         throw error;
       }
       clearCrsCache("invalid CRS identity");
       const verifier = await getVerifierBackend();
-      isValid = await verifier.verifyProof({
-        proof: new Uint8Array(proofBytes),
-        publicInputs,
-        verificationKey: Buffer.from(vkResult.verificationKey, "base64"),
-      });
+      isValid = await verifier.verifyProof(verifierInput);
     }
 
     const verificationTimeMs = performance.now() - start;
@@ -454,13 +462,33 @@ export async function verifyNoirProof(
       result: "ok",
     });
 
+    const evidence =
+      isValid && bbVersion && identity.circuitId && identity.bytecodeHash
+        ? recordProofVerification(
+            { library: "@aztec-foundation/bb.js", version: bbVersion },
+            [
+              {
+                circuitId: identity.circuitId,
+                circuitVersion: identity.bytecodeHash,
+                verificationKeyHash: vkResult.verificationKeyHash,
+                ...hashVerifierInputs(
+                  verifierInput.proof,
+                  verifierInput.publicInputs
+                ),
+              },
+            ]
+          )
+        : undefined;
+
     return {
+      ...(evidence && { evidence }),
       isValid,
       verificationTimeMs,
       circuitType: input.circuitType,
       noirVersion: identity.noirVersion,
       circuitHash: identity.circuitHash,
       circuitId: identity.circuitId,
+      bytecodeHash: identity.bytecodeHash,
       verificationKeyHash: identity.verificationKeyHash,
       verificationKeyPoseidonHash: identity.verificationKeyPoseidonHash,
       bbVersion,

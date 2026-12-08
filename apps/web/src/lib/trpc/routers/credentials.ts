@@ -15,10 +15,7 @@ import {
   buildProofClaims,
   PROOF_DISCLOSURE_KEYS,
 } from "@/lib/auth/oidc/disclosure/claims";
-import {
-  canRedeemCredentialOffers,
-  ensureWalletClientExists,
-} from "@/lib/auth/oidc/wallet-dcr";
+import { canRedeemCredentialOffers } from "@/lib/auth/oidc/wallet-dcr";
 import { getComplianceStatus } from "@/lib/identity/verification/read-model";
 
 import { protectedProcedure, router } from "../server";
@@ -57,16 +54,10 @@ export const credentialsRouter = router({
   /**
    * Create a credential offer for the authenticated user.
    * Returns an OIDC4VCI credential offer URI for wallet scanning. The offer
-   * is bound to one wallet client: the built-in one, or a registered wallet
-   * the user names.
+   * is bound to the registered wallet client the user names.
    */
   createOffer: protectedProcedure
-    .input(
-      z
-        .object({ walletClientId: z.string().trim().min(1).max(255) })
-        .partial()
-        .optional()
-    )
+    .input(z.object({ walletClientId: z.string().trim().min(1).max(255) }))
     .mutation(async ({ ctx, input }) => {
       // Verify user has completed identity verification
       const status = await getComplianceStatus(ctx.userId);
@@ -78,19 +69,13 @@ export const credentialsRouter = router({
         });
       }
 
-      const requestedClientId = input?.walletClientId;
-      if (
-        requestedClientId &&
-        !(await canRedeemCredentialOffers(requestedClientId))
-      ) {
+      const { walletClientId } = input;
+      if (!(await canRedeemCredentialOffers(walletClientId))) {
         throw new TRPCError({
           code: "BAD_REQUEST",
           message: "No wallet with this client ID can receive credentials.",
         });
       }
-      const walletClientId =
-        requestedClientId ?? (await ensureWalletClientExists());
-
       let responseData: {
         credential_offer?: Record<string, unknown>;
         credential_offer_uri?: string;

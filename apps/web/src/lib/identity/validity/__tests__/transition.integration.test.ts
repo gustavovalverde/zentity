@@ -62,6 +62,7 @@ describe("recordValidityTransition atomicity", () => {
         revokedBy: null,
         revokedReason: null,
         validityStatus: "verified",
+        verificationExpiresAt: new Date(Date.now() + 60_000).toISOString(),
       },
     });
 

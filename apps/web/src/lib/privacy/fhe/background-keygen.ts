@@ -4,19 +4,13 @@ import type { FheKeygenResult } from "./keygen-client";
 
 import { recordClientMetric } from "@/lib/observability/client-metrics";
 
-interface BackgroundKeygenResult {
-  keyId: string;
-  publicKeyFingerprint: string;
-  storedKeys: FheKeygenResult["storedKeys"];
-}
-
 type BackgroundState = "idle" | "running" | "done" | "error";
 
-let bgPromise: Promise<BackgroundKeygenResult | null> | null = null;
-let bgResult: BackgroundKeygenResult | null = null;
+let bgPromise: Promise<FheKeygenResult | null> | null = null;
+let bgResult: FheKeygenResult | null = null;
 let bgState: BackgroundState = "idle";
 
-async function runBackgroundKeygen(): Promise<BackgroundKeygenResult | null> {
+async function runBackgroundKeygen(): Promise<FheKeygenResult | null> {
   const start = performance.now();
   try {
     const { prewarmTfheWorker, generateFheKeyMaterialInWorker } = await import(
@@ -24,16 +18,7 @@ async function runBackgroundKeygen(): Promise<BackgroundKeygenResult | null> {
     );
     prewarmTfheWorker();
 
-    const keygen = await generateFheKeyMaterialInWorker();
-    const { registerFheKeys } = await import("./key-store");
-    const keyId = await registerFheKeys(keygen.storedKeys);
-
-    const result: BackgroundKeygenResult = {
-      storedKeys: keygen.storedKeys,
-      keyId,
-      publicKeyFingerprint: keygen.publicKeyFingerprint,
-    };
-
+    const result = await generateFheKeyMaterialInWorker();
     bgResult = result;
     bgState = "done";
 
@@ -56,7 +41,7 @@ async function runBackgroundKeygen(): Promise<BackgroundKeygenResult | null> {
 }
 
 /**
- * Start background FHE key generation and registration.
+ * Generate FHE keys locally. Enrollment registers them after securing the vault.
  * Idempotent — calling multiple times has no effect.
  */
 export function startBackgroundKeygen(): void {
@@ -74,7 +59,7 @@ export function startBackgroundKeygen(): void {
  * If background keygen is in-flight, briefly awaits (5s timeout)
  * before returning null to avoid duplicate keygen.
  */
-export async function getPreGeneratedKeys(): Promise<BackgroundKeygenResult | null> {
+export async function getPreGeneratedKeys(): Promise<FheKeygenResult | null> {
   if (bgResult) {
     const result = bgResult;
     bgResult = null;

@@ -1,12 +1,24 @@
 import { existsSync, rmSync } from "node:fs";
 import path from "node:path";
+import { urlToHttpOptions } from "node:url";
 
 import { bootstrapDevServer } from "./dev-server";
+import { resolveJourneyEnvironment } from "./journey-env";
 
 const webRoot = process.cwd();
+const journey = process.env.E2E_OIDC_JOURNEY === "true";
+const journeyEnv = journey
+  ? resolveJourneyEnvironment(process.env, webRoot)
+  : undefined;
+if (journeyEnv) {
+  process.env.E2E_DATABASE_PATH = journeyEnv.dbPath;
+  process.env.E2E_TURSO_DATABASE_URL = journeyEnv.dbUrl;
+  process.env.TURSO_DATABASE_URL = journeyEnv.dbUrl;
+}
 const shouldResetDb =
   process.env.E2E_RESET_DB === "true" || process.env.E2E_OIDC_ONLY === "true";
-const fallbackDbPath = path.join(webRoot, "e2e", ".data", "e2e.db");
+const fallbackDbPath =
+  journeyEnv?.dbPath ?? path.join(webRoot, "e2e", ".data", "e2e.db");
 
 function resetNextArtifacts() {
   const nextDir = path.join(webRoot, ".next");
@@ -16,8 +28,21 @@ function resetNextArtifacts() {
 }
 
 bootstrapDevServer({
+  hostname: journey
+    ? (urlToHttpOptions(
+        new URL(process.env.PLAYWRIGHT_TEST_BASE_URL ?? "http://localhost")
+      ).hostname ?? undefined)
+    : undefined,
   env: {
     ...process.env,
+    ...(journey && {
+      TRUSTED_ORIGINS: [
+        process.env.TRUSTED_ORIGINS,
+        "https://journey-rp.example.test",
+      ]
+        .filter(Boolean)
+        .join(","),
+    }),
     NEXT_PUBLIC_ENABLE_HARDHAT: "false",
     NEXT_PUBLIC_ENABLE_CONFIDENTIAL_CHAIN: "false",
     NEXT_PUBLIC_APPKIT_ENABLE_WALLETCONNECT: "false",

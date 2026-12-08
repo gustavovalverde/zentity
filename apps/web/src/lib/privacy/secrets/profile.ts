@@ -10,6 +10,8 @@
 import type { ApprovalAssertion } from "@/lib/auth/passkey/prf";
 import type { EnrollmentCredential, EnvelopeFormat } from "./catalog";
 
+import { TRPCClientError } from "@trpc/client";
+
 import { parseBirthYearFromDob } from "@/lib/identity/verification/birth-year";
 
 import { SECRET_TYPES } from "./catalog";
@@ -228,9 +230,7 @@ async function getProfileSecretBundle() {
 
 async function hasUsableProfileSecret(): Promise<boolean> {
   const bundle = await getProfileSecretBundle();
-  if (
-    !(bundle?.secret?.id && bundle.secret.blobRef && bundle.wrappers?.length)
-  ) {
+  if (!(bundle.secret && bundle.wrappers.length)) {
     return false;
   }
 
@@ -304,31 +304,40 @@ export async function storeProfileSecret(params: {
 
   const plaintext = new TextEncoder().encode(JSON.stringify(profile));
 
-  await storeSecretWithCredential({
-    secretType: SECRET_TYPES.PROFILE,
-    plaintext,
-    credential: params.credential,
-    envelopeFormat: PROFILE_ENVELOPE_FORMAT,
-  });
+  const save = () =>
+    storeSecretWithCredential({
+      secretType: SECRET_TYPES.PROFILE,
+      plaintext,
+      credential: params.credential,
+      envelopeFormat: PROFILE_ENVELOPE_FORMAT,
+    });
+  try {
+    await save();
+  } catch (error) {
+    if (
+      !(error instanceof TRPCClientError && error.data?.code === "CONFLICT")
+    ) {
+      throw error;
+    }
+    if (await hasUsableProfileSecret()) {
+      return;
+    }
+    await save();
+  }
 
   await assertProfileSecretStored();
   cacheProfile(profile);
 }
 
 /**
- * Get stored profile using explicit credential material (wallet or OPAQUE).
- * Unlike `getStoredProfile` which auto-prompts passkey or throws,
- * this accepts credential material directly.
+ * Get stored profile using explicit credential material (password or
+ * recovery key). Unlike `getStoredProfile` which auto-prompts passkey or
+ * throws, this accepts credential material directly.
  */
 export async function getStoredProfileWithCredential(
   credential:
     | { type: "opaque"; exportKey: Uint8Array }
-    | {
-        type: "wallet";
-        address: string;
-        chainId: number;
-        signatureBytes: Uint8Array;
-      }
+    | { type: "recovery_key"; recoveryKey: Uint8Array }
 ): Promise<ProfileSecretPayload | null> {
   const cachedProfile = getCachedProfile();
   if (cachedProfile) {

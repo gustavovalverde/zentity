@@ -1,5 +1,8 @@
-import { sql } from "drizzle-orm";
+import type { ProofVerificationEvidence } from "../../privacy/zk/verification-evidence";
+
+import { type SQLWrapper, sql } from "drizzle-orm";
 import {
+  check,
   foreignKey,
   index,
   integer,
@@ -57,9 +60,6 @@ export type ValidityEventKind = (typeof validityEventKindEnum)[number];
 export const validityDeliveryTargetEnum = [
   "oidc4vci_credential_status",
   "ciba_request_cancellation",
-  "blockchain_attestation_revocation",
-  "mirror_compliance_write",
-  "mirror_revocation_write",
   "rp_validity_notice",
 ] as const;
 
@@ -307,6 +307,7 @@ export const identityValiditySourceCursors = sqliteTable(
     cursor: text("cursor"),
     lastSeenBlockNumber: integer("last_seen_block_number"),
     lastSeenBlockHash: text("last_seen_block_hash"),
+    scanFailedAt: text("scan_failed_at"),
     createdAt: text("created_at").notNull().default(isoTimestampNow),
     updatedAt: text("updated_at")
       .notNull()
@@ -445,6 +446,9 @@ export const identityVerificationSessions = sqliteTable(
     proofScope: text("proof_scope").notNull(),
     proofBinding: text("proof_binding").notNull(),
     queryHash: text("query_hash").notNull(),
+    verificationEvidence: text("verification_evidence", {
+      mode: "json",
+    }).$type<ProofVerificationEvidence>(),
     createdAt: integer("created_at").notNull(),
     expiresAt: integer("expires_at").notNull(),
     consumedAt: integer("consumed_at"),
@@ -591,10 +595,6 @@ export const attestationEvidence = sqliteTable(
     policyVersion: text("policy_version"),
     policyHash: text("policy_hash"),
     proofSetHash: text("proof_set_hash"),
-    consentReceipt: text("consent_receipt"),
-    consentScope: text("consent_scope"),
-    consentedAt: text("consented_at"),
-    consentRpId: text("consent_rp_id"),
     createdAt: text("created_at").notNull().default(isoTimestampNow),
     updatedAt: text("updated_at")
       .notNull()
@@ -611,16 +611,116 @@ export const attestationEvidence = sqliteTable(
   ]
 );
 
-export type AttestationStatus =
-  | "pending"
-  | "submitted"
-  | "confirmed"
-  | "failed"
-  | "revoked"
-  | "revocation_pending";
+export const liveIssuanceStatuses = ["pending", "confirmed"] as const;
+
+export function attestationDisplayOrder(
+  status: SQLWrapper,
+  chainAttestationId: SQLWrapper
+) {
+  return [
+    sql`case ${status} when 'confirmed' then 0 when 'pending' then 1 else 2 end`,
+    sql`case when ${status} = 'confirmed' then length(${chainAttestationId}) end desc`,
+    sql`case when ${status} = 'confirmed' then ${chainAttestationId} end desc`,
+  ];
+}
 
 export const blockchainAttestations = sqliteTable(
   "blockchain_attestations",
+  {
+    id: text("id")
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    userId: text("user_id").references(() => users.id, { onDelete: "cascade" }),
+    walletAddress: text("wallet_address").notNull(),
+    networkId: text("network_id").notNull(),
+    chainId: integer("chain_id").notNull(),
+    registryAddress: text("registry_address"),
+    status: text("status", {
+      enum: [...liveIssuanceStatuses, "expired", "revoked", "superseded"],
+    })
+      .notNull()
+      .default("pending"),
+    version: integer("version").notNull().default(0),
+    revocationRequestedAt: text("revocation_requested_at"),
+    issuedCommitment: text("issued_commitment"),
+    issuedVerificationId: text("issued_verification_id"),
+    permitNonce: text("permit_nonce"),
+    permitHash: text("permit_hash"),
+    permitDeadline: integer("permit_deadline"),
+    chainAttestationId: text("chain_attestation_id"),
+    submissionHash: text("submission_hash"),
+    mirrorGeneration: text("mirror_generation"),
+    consentReceipt: text("consent_receipt"),
+    consentScope: text("consent_scope"),
+    confirmingBlockHash: text("confirming_block_hash"),
+    txHash: text("tx_hash"),
+    blockNumber: integer("block_number"),
+    createdAt: text("created_at").notNull().default(isoTimestampNow),
+    updatedAt: text("updated_at")
+      .notNull()
+      .default(isoTimestampNow)
+      .$onUpdate(() => isoTimestampNow),
+    confirmedAt: text("confirmed_at"),
+    revokedAt: text("revoked_at"),
+  },
+  (table) => [
+    check(
+      "attestation_status",
+      sql`${table.status} in ('pending', 'confirmed', 'expired', 'revoked', 'superseded')`
+    ),
+    check(
+      "attestation_receipt_binding",
+      sql`(${table.userId} is null or (${table.chainAttestationId} is null) = (${table.txHash} is null))
+        and (${table.status} != 'confirmed' or (
+          ${table.blockNumber} is not null and ${table.chainAttestationId} is not null and ${table.registryAddress} is not null
+          and (
+            (${table.userId} is null and ${table.revocationRequestedAt} is not null)
+            or (
+              ${table.userId} is not null and ${table.txHash} is not null and ${table.confirmingBlockHash} is not null
+              and ${table.permitNonce} is not null and ${table.issuedCommitment} is not null
+              and ${table.issuedVerificationId} is not null and ${table.permitDeadline} is not null
+              and ${table.permitHash} is not null
+              and ${table.consentReceipt} is not null and ${table.consentScope} is not null
+            )
+          )
+        ))`
+    ),
+    uniqueIndex("idx_attestations_permit").on(table.permitHash),
+    index("idx_attestations_user_status").on(table.userId, table.status),
+    index("idx_attestations_user_issuance").on(table.userId, table.id),
+    index("idx_attestations_user_network_status_issuance").on(
+      table.userId,
+      table.networkId,
+      table.status,
+      table.id
+    ),
+    index("idx_attestations_network").on(table.networkId),
+    index("idx_attestations_status").on(table.status),
+    index("idx_attestations_display_order").on(
+      table.userId,
+      table.networkId,
+      ...attestationDisplayOrder(table.status, table.chainAttestationId),
+      sql`${table.createdAt} desc`,
+      sql`${table.id} desc`
+    ),
+    index("idx_attestations_registry_wallet").on(
+      table.networkId,
+      table.chainId,
+      table.registryAddress,
+      sql`lower(${table.walletAddress})`,
+      table.issuedCommitment,
+      table.chainAttestationId
+    ),
+  ]
+);
+
+export const finalizedNetworkHeads = sqliteTable("finalized_network_heads", {
+  chainId: integer("chain_id").primaryKey(),
+  blockNumber: integer("block_number").notNull(),
+});
+
+export const registrarMintReservations = sqliteTable(
+  "registrar_mint_reservations",
   {
     id: text("id")
       .primaryKey()
@@ -631,36 +731,78 @@ export const blockchainAttestations = sqliteTable(
     walletAddress: text("wallet_address").notNull(),
     networkId: text("network_id").notNull(),
     chainId: integer("chain_id").notNull(),
+    tokenAddress: text("token_address").notNull().$type<`0x${string}`>(),
+    amount: text("amount").notNull(),
     status: text("status", {
-      enum: [
-        "pending",
-        "submitted",
-        "confirmed",
-        "failed",
-        "revoked",
-        "revocation_pending",
-      ],
-    }).default("pending"),
-    txHash: text("tx_hash"),
-    blockNumber: integer("block_number"),
-    createdAt: text("created_at").notNull().default(isoTimestampNow),
-    updatedAt: text("updated_at")
+      enum: ["pending", "succeeded", "failed"],
+    })
       .notNull()
-      .default(isoTimestampNow)
-      .$onUpdate(() => isoTimestampNow),
-    confirmedAt: text("confirmed_at"),
-    revokedAt: text("revoked_at"),
-    errorMessage: text("error_message"),
-    retryCount: integer("retry_count").notNull().default(0),
+      .default("pending"),
+    minedHash: text("mined_hash").$type<`0x${string}`>(),
+    failureReason: text("failure_reason"),
+    retryAfter: integer("retry_after"),
+    createdAt: text("created_at").notNull().default(isoTimestampNow),
   },
   (table) => [
-    index("idx_attestations_user_id").on(table.userId),
-    index("idx_attestations_network").on(table.networkId),
-    index("idx_attestations_status").on(table.status),
-    uniqueIndex("blockchain_attestations_user_network_unique").on(
-      table.userId,
-      table.networkId
+    uniqueIndex("registrar_mint_open_user")
+      .on(table.userId)
+      .where(sql`${table.status} = 'pending'`),
+    index("registrar_mint_user_created").on(table.userId, table.createdAt),
+    check(
+      "registrar_mint_status",
+      sql`${table.status} in ('pending', 'succeeded', 'failed')`
     ),
+  ]
+);
+
+export interface RegistrarVariant {
+  feeSetAtBlock: number;
+  hash: `0x${string}`;
+  lastRetryAtBlock?: number;
+  signedTransaction: `0x${string}`;
+  status: "signed" | "accepted" | "rejected";
+}
+
+export const registrarTransactions = sqliteTable(
+  "registrar_transactions",
+  {
+    id: text("id")
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    chainId: integer("chain_id").notNull(),
+    registrar: text("registrar").notNull(),
+    walletAddress: text("wallet_address").notNull(),
+    nonce: integer("nonce").notNull(),
+    revision: integer("revision").notNull().default(0),
+    variants: text("variants", { mode: "json" })
+      .$type<RegistrarVariant[]>()
+      .notNull(),
+    recoveryRetryAfter: integer("recovery_retry_after"),
+    settledAt: text("settled_at"),
+    settlementOutcome: text("settlement_outcome", {
+      enum: ["success", "reverted", "externally_consumed"],
+    }),
+    mintReservationId: text("mint_reservation_id").references(
+      () => registrarMintReservations.id,
+      { onDelete: "set null" }
+    ),
+    mirrorIssuanceId: text("mirror_issuance_id").references(
+      () => blockchainAttestations.id,
+      { onDelete: "set null" }
+    ),
+    mirrorSourceHeights: text("mirror_source_heights", { mode: "json" }).$type<
+      { chainId: number; height: number }[]
+    >(),
+  },
+  (table) => [
+    uniqueIndex("registrar_transactions_signer_nonce").on(
+      table.chainId,
+      table.registrar,
+      table.nonce
+    ),
+    uniqueIndex("registrar_transactions_chain_wallet")
+      .on(table.chainId, table.walletAddress)
+      .where(sql`${table.settledAt} is null`),
   ]
 );
 

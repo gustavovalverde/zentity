@@ -37,11 +37,11 @@ import {
 import {
   closeProofSession,
   createProofSession,
-  getActiveCredentialBindingCommitments,
   getLatestSignedClaimByUserTypeAndVerification,
   getProofHashesByUserVerificationAndSession,
   getProofSessionById,
   getProofTypesByUserVerificationAndSession,
+  getVaultBindingCommitment,
   insertProofArtifact,
 } from "@/lib/db/queries/privacy";
 import { resolveAudience } from "@/lib/http/url-safety";
@@ -121,7 +121,11 @@ const U32_MAX = BigInt(0xff_ff_ff_ff);
 const REQUIRED_SESSION_PROOFS = Object.values(ProofType);
 
 type NoirVerificationResult = Awaited<ReturnType<typeof verifyNoirProof>>;
-type ProofVerificationResult = NoirVerificationResult & { reason?: string };
+interface CheckedProof {
+  nonceHex: string;
+  result: Omit<NoirVerificationResult, "evidence">;
+  verificationEvidence: NoirVerificationResult["evidence"];
+}
 
 // ---------------------------------------------------------------------------
 // Health
@@ -442,15 +446,9 @@ function assertResultBit(
   publicInputs: string[],
   resultIndex: number,
   failureReason: string,
-  failure: (
-    reason: string,
-    ms?: number
-  ) => {
-    result: ProofVerificationResult;
-    nonceHex: string;
-  },
+  failure: (reason: string, ms?: number) => CheckedProof,
   verificationTimeMs: number
-): { result: ProofVerificationResult; nonceHex: string } | null {
+): CheckedProof | null {
   const resultInput = publicInputs[resultIndex];
   if (resultInput === undefined) {
     return failure(
@@ -473,7 +471,7 @@ async function verifyProofInternal(args: {
   verificationId: string | null;
   msgSender: string;
   audience: string;
-}): Promise<{ result: ProofVerificationResult; nonceHex: string }> {
+}): Promise<CheckedProof> {
   const circuitType = args.circuitType;
   const circuitSpec = PROOF_TYPE_SPECS[circuitType];
   const circuitMeta = getCircuitMetadata(circuitType);
@@ -504,11 +502,13 @@ async function verifyProofInternal(args: {
       noirVersion: circuitMeta.noirVersion,
       circuitHash: circuitMeta.circuitHash,
       circuitId: null,
+      bytecodeHash: null,
       verificationKeyHash: null,
       verificationKeyPoseidonHash: null,
       bbVersion,
     },
     nonceHex,
+    verificationEvidence: undefined,
   });
 
   const requiresClaimHash = circuitType !== "identity_binding";
@@ -582,14 +582,14 @@ async function verifyProofInternal(args: {
       args.publicInputs[audienceIndex]
     );
 
-    const [expectedMsgSenderHash, expectedAudienceHash, storedCommitmentHexes] =
+    const [expectedMsgSenderHash, expectedAudienceHash, storedCommitment] =
       await Promise.all([
         hashContextToField(
           args.msgSender,
           HASH_TO_FIELD_INFO.IDENTITY_MSG_SENDER
         ),
         hashContextToField(args.audience, HASH_TO_FIELD_INFO.IDENTITY_AUDIENCE),
-        getActiveCredentialBindingCommitments(args.userId),
+        getVaultBindingCommitment(args.userId),
       ]);
 
     if (providedMsgSenderHash !== expectedMsgSenderHash) {
@@ -605,20 +605,18 @@ async function verifyProofInternal(args: {
       });
     }
 
-    const storedCommitments = storedCommitmentHexes.map((hex) => BigInt(hex));
-
-    if (storedCommitments.length === 0) {
+    if (!storedCommitment) {
       throw new TRPCError({
         code: "BAD_REQUEST",
-        message: "No registered credentials found for identity binding",
+        message: "No vault binding found",
       });
     }
 
-    if (!storedCommitments.includes(providedBaseCommitment)) {
+    if (BigInt(storedCommitment) !== providedBaseCommitment) {
       throw new TRPCError({
         code: "BAD_REQUEST",
         message:
-          "Identity binding failed: Base commitment does not match any registered credential.",
+          "Identity binding failed: Base commitment does not match the saved vault.",
       });
     }
   }
@@ -748,22 +746,27 @@ async function verifyProofInternal(args: {
     }
   }
 
-  const verificationResult = await withSpan(
-    "zk.verify_noir_proof",
-    {
-      "zk.circuit_type": circuitType,
-      "zk.public_inputs_count": args.publicInputs.length,
-    },
-    () =>
-      verifyNoirProof({
-        proof: args.proof,
-        publicInputs: args.publicInputs,
-        circuitType,
-      })
-  );
+  const { evidence: verificationEvidence, ...verificationResult } =
+    await withSpan(
+      "zk.verify_noir_proof",
+      {
+        "zk.circuit_type": circuitType,
+        "zk.public_inputs_count": args.publicInputs.length,
+      },
+      () =>
+        verifyNoirProof({
+          proof: args.proof,
+          publicInputs: args.publicInputs,
+          circuitType,
+        })
+    );
 
   if (!verificationResult.isValid) {
-    return { result: verificationResult, nonceHex };
+    return {
+      result: verificationResult,
+      nonceHex,
+      verificationEvidence: undefined,
+    };
   }
 
   const resultFailureReasons: Partial<
@@ -790,7 +793,7 @@ async function verifyProofInternal(args: {
     }
   }
 
-  return { result: verificationResult, nonceHex };
+  return { result: verificationResult, nonceHex, verificationEvidence };
 }
 
 // ---------------------------------------------------------------------------
@@ -1008,15 +1011,16 @@ const storeProofProcedure = protectedProcedure
       }
     }
 
-    const { result, nonceHex } = await verifyProofInternal({
-      userId: ctx.userId,
-      circuitType: input.circuitType,
-      proof: input.proof,
-      publicInputs: input.publicSignals,
-      verificationId,
-      msgSender: ctx.userId,
-      audience: resolveAudience(ctx.req),
-    });
+    const { result, nonceHex, verificationEvidence } =
+      await verifyProofInternal({
+        userId: ctx.userId,
+        circuitType: input.circuitType,
+        proof: input.proof,
+        publicInputs: input.publicSignals,
+        verificationId,
+        msgSender: ctx.userId,
+        audience: resolveAudience(ctx.req),
+      });
 
     if (!result.isValid) {
       throw new TRPCError({
@@ -1024,6 +1028,18 @@ const storeProofProcedure = protectedProcedure
         message: result.reason || "Proof verification failed",
       });
     }
+
+    if (!verificationEvidence) {
+      throw new TRPCError({
+        code: "INTERNAL_SERVER_ERROR",
+        message: "Missing verifier provenance for the verified proof",
+      });
+    }
+    const proofHash = computeProofHash({
+      proof: input.proof,
+      publicInputs: input.publicSignals,
+      policyVersion: POLICY_VERSION,
+    });
 
     const challenge = await consumeChallenge(nonceHex, input.circuitType, {
       userId: ctx.userId,
@@ -1039,12 +1055,6 @@ const storeProofProcedure = protectedProcedure
     }
 
     const proofId = crypto.randomUUID();
-    const proofHash = computeProofHash({
-      proof: input.proof,
-      publicInputs: input.publicSignals,
-      policyVersion: POLICY_VERSION,
-    });
-
     await db.transaction(async (tx) => {
       await withSpan(
         "db.insert_proof_artifact",
@@ -1060,6 +1070,7 @@ const storeProofProcedure = protectedProcedure
               proofType: input.circuitType,
               proofHash,
               proofPayload: input.proof,
+              verificationEvidence,
               publicInputs: JSON.stringify(input.publicSignals),
               generationTimeMs: input.generationTimeMs,
               nonce: nonceHex,

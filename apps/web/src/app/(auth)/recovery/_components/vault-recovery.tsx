@@ -12,7 +12,10 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useId, useState } from "react";
 
-import { RecoveryKeySetup } from "@/components/recovery-key-setup";
+import {
+  addRecoveryKey,
+  RecoveryKeySetup,
+} from "@/components/recovery-key-setup";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -41,7 +44,6 @@ import {
   type VaultKey,
   verifyVaultCredential,
 } from "@/lib/privacy/secrets/vault";
-import { registerCredentialBinding } from "@/lib/privacy/zk/binding-context";
 import { trpc } from "@/lib/trpc/client";
 
 type PasskeyMaterial = Extract<VaultCredentialMaterial, { type: "passkey" }>;
@@ -78,35 +80,15 @@ function unlockMethodsFor(
   return methods;
 }
 
-async function bindCredential(
-  vaultKey: VaultKey,
-  material: VaultCredentialMaterial
-) {
-  if (material.type === "passkey") {
-    await registerCredentialBinding({
-      secretId: vaultKey.secretId,
-      credential: {
-        type: "passkey",
-        context: { userId: vaultKey.userId, ...material },
-      },
-    });
-  } else if (material.type === "opaque") {
-    await registerCredentialBinding({
-      secretId: vaultKey.secretId,
-      credential: {
-        type: "opaque",
-        context: { userId: vaultKey.userId, exportKey: material.exportKey },
-      },
-    });
-  }
-}
-
-async function retirePasskey(passkey: AccessPasskey) {
-  const result = await removePasskey({
-    id: passkey.id,
-    credentialId: passkey.credentialId,
-    opensVault: passkey.connected,
-  });
+async function retirePasskey(passkey: AccessPasskey, vaultKey: VaultKey) {
+  const result = await removePasskey(
+    {
+      id: passkey.id,
+      credentialId: passkey.credentialId,
+      opensVault: passkey.connected,
+    },
+    vaultKey
+  );
   if (result.error) {
     throw new Error(result.error.message || "Couldn't remove that passkey.");
   }
@@ -130,11 +112,13 @@ export function VaultRecovery({
   openedVault,
   offerRecoveryKey = false,
   passkeyInUse = false,
+  resetRequested = false,
 }: Readonly<{
   newPasskey?: PasskeyMaterial | undefined;
   openedVault?: VaultKey | null | undefined;
   offerRecoveryKey?: boolean;
   passkeyInUse?: boolean;
+  resetRequested?: boolean;
 }>) {
   const lostPasskey = newPasskey !== undefined;
   const assumeLost = lostPasskey && !passkeyInUse;
@@ -163,8 +147,15 @@ export function VaultRecovery({
         return;
       }
 
-      await addVaultCredential(vaultKey, newPasskey);
-      await bindCredential(vaultKey, newPasskey).catch(reportRejection);
+      if (
+        !currentAccess?.passkeys.some(
+          (passkey) =>
+            passkey.credentialId === newPasskey.credentialId &&
+            passkey.connected
+        )
+      ) {
+        await addVaultCredential(vaultKey, newPasskey);
+      }
 
       const candidates = (currentAccess?.passkeys ?? []).filter(
         (passkey) =>
@@ -173,7 +164,7 @@ export function VaultRecovery({
       );
       const [onlyCandidate] = candidates;
       if (assumeLost && candidates.length === 1 && onlyCandidate) {
-        await retirePasskey(onlyCandidate);
+        await retirePasskey(onlyCandidate, vaultKey);
       } else if (candidates.length > 0) {
         setPhase({ name: "remove_lost", candidates, vaultKey });
         return;
@@ -192,6 +183,10 @@ export function VaultRecovery({
           return;
         }
         setAccess(result);
+        if (resetRequested && result) {
+          setPhase({ name: "fresh_start" });
+          return;
+        }
         const needsConnecting =
           lostPasskey ||
           (result !== null &&
@@ -200,6 +195,8 @@ export function VaultRecovery({
         if (!(result && needsConnecting)) {
           if (lostPasskey) {
             setPhase({ name: "no_vault" });
+          } else if (result && !result.unlockingCount) {
+            setPhase({ name: "fresh_start" });
           } else {
             redirectTo("/dashboard");
           }
@@ -224,7 +221,7 @@ export function VaultRecovery({
     return () => {
       active = false;
     };
-  }, [assumeLost, connectNewPasskey, lostPasskey, openedVault]);
+  }, [assumeLost, connectNewPasskey, lostPasskey, openedVault, resetRequested]);
 
   const lostCandidates = (unlockedWith: string | null): AccessPasskey[] =>
     (access?.passkeys ?? []).filter(
@@ -240,7 +237,12 @@ export function VaultRecovery({
     setBusy(true);
     setError(null);
     try {
-      await withPasskeyConfirmation(() => trpc.secrets.resetVault.mutate());
+      const confirmed = access
+        ? { rootId: access.secretId, expectedVersion: access.wrapperVersion }
+        : { rootId: null, expectedVersion: null };
+      await withPasskeyConfirmation(() =>
+        trpc.secrets.resetVault.mutate(confirmed)
+      );
       const [onlyCandidate, ...others] = lostCandidates(null);
       if (assumeLost && onlyCandidate && others.length === 0) {
         await deletePasskey(onlyCandidate.id);
@@ -332,7 +334,7 @@ export function VaultRecovery({
               ? finish(newPasskey, "your new passkey", vaultKey)
               : Promise.resolve()
           }
-          onRemove={retirePasskey}
+          onRemove={(passkey) => retirePasskey(passkey, vaultKey)}
         />
       );
     }
@@ -344,8 +346,7 @@ export function VaultRecovery({
             <LockKeyhole />
             <AlertTitle>Your encrypted data can't be opened</AlertTitle>
             <AlertDescription>
-              Your account is back, but your encryption keys and verified
-              profile were locked with a sign-in method you no longer have.
+              Your encryption keys and verified profile are still locked.
               Zentity can't open them for you.
             </AlertDescription>
           </Alert>
@@ -403,7 +404,7 @@ export function VaultRecovery({
               onCancel={() => setPhase({ ...phase, vaultKey: null })}
               onSaved={() => setPhase({ ...phase, vaultKey: null })}
               replacing
-              vaultKey={vaultKey}
+              save={(key) => addRecoveryKey(vaultKey, key)}
             />
           </div>
         );
@@ -471,7 +472,7 @@ function ConnectCredentials({
     try {
       const material = await resolve();
       await addVaultCredential(vaultKey, material);
-      await bindCredential(vaultKey, material).catch(reportRejection);
+
       setConnected((prev) => ({
         ids: [...prev.ids, id],
         last: { material, label },
@@ -489,7 +490,11 @@ function ConnectCredentials({
       if (!result.data || result.error) {
         throw new Error("That password is incorrect.");
       }
-      return { type: "opaque", exportKey: result.data.exportKey };
+      return {
+        type: "opaque",
+        exportKey: result.data.exportKey,
+        credentialVersion: result.data.credentialVersion,
+      };
     });
 
   const connectPasskey = (passkey: AccessPasskey) =>

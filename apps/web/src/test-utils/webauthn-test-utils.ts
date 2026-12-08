@@ -72,7 +72,7 @@ export interface TestAttestationOptions {
 /** The JSON a browser posts for a WebAuthn registration. */
 export interface TestAttestationResponse {
   authenticatorAttachment: "platform";
-  clientExtensionResults: Record<string, never>;
+  clientExtensionResults: { prf?: { enabled: boolean } };
   id: string;
   rawId: string;
   response: {
@@ -108,8 +108,10 @@ export class TestAuthenticator {
   private readonly privateKey: crypto.KeyObject;
   private readonly publicJwk: JsonWebKey;
   private counter = 0;
+  private readonly prfKey: Buffer | undefined;
 
-  constructor() {
+  constructor({ prf = false } = {}) {
+    this.prfKey = prf ? crypto.randomBytes(32) : undefined;
     const { privateKey, publicKey } = crypto.generateKeyPairSync("ec", {
       namedCurve: "P-256",
     });
@@ -117,6 +119,20 @@ export class TestAuthenticator {
     this.publicJwk = publicKey.export({ format: "jwk" });
     this.credentialId = base64Url(crypto.randomBytes(16));
     this.passkeyId = crypto.randomUUID();
+  }
+
+  evaluatePrf(salt: Uint8Array): Uint8Array {
+    if (!this.prfKey) {
+      throw new Error("This authenticator has no PRF support.");
+    }
+    const input = crypto
+      .createHash("sha256")
+      .update("WebAuthn PRF\0")
+      .update(salt)
+      .digest();
+    return new Uint8Array(
+      crypto.createHmac("sha256", this.prfKey).update(input).digest()
+    );
   }
 
   /** Stores the passkey the way the passkey plugin stores a registration. */
@@ -185,7 +201,7 @@ export class TestAuthenticator {
       rawId: this.credentialId,
       type: "public-key",
       authenticatorAttachment: "platform",
-      clientExtensionResults: {},
+      clientExtensionResults: this.prfKey ? { prf: { enabled: true } } : {},
       response: {
         attestationObject: base64Url(attestationObject),
         clientDataJSON: base64Url(clientDataJSON),

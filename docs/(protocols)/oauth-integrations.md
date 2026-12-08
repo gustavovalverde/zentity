@@ -21,7 +21,7 @@ The endpoints below cluster by lifecycle stage: discovery, authorization, token 
 
 | Endpoint | Standard | Purpose |
 | --- | --- | --- |
-| `POST /api/auth/oauth2/par` | RFC 9126 | Pushed Authorization Request (optional) |
+| `POST /api/auth/oauth2/par` | RFC 9126 | Pushed Authorization Request (required for credential authorization) |
 | `GET` or `POST /api/auth/oauth2/authorize` | OAuth 2.1 | Authorization request (interactive; query string or form-encoded body) |
 | `POST /api/auth/oauth2/bc-authorize` | OIDC CIBA | Backchannel authorization (headless) |
 | `POST /api/auth/oauth2/consent` | OAuth 2.1 | User consent submission |
@@ -131,7 +131,7 @@ sequenceDiagram
 
 **Grant type**: `authorization_code`
 
-PAR is optional: a client may push its authorization request to the PAR endpoint and pass the returned `request_uri` (60-second TTL) to the authorize endpoint, or send the request parameters directly, in the query string of a GET or the form-encoded body of a POST. Zentity applies the same `acr_values` step-up check to both.
+For ordinary OAuth flows, a client may push its authorization request to the PAR endpoint and pass the returned `request_uri` (60-second TTL) to the authorize endpoint, or send the request parameters directly, in the query string of a GET or the form-encoded body of a POST. Zentity applies the same `acr_values` step-up check to both. Wallets must push credential authorization requests.
 
 ### First-Party Challenge (headless, no redirect)
 
@@ -464,7 +464,7 @@ The `ath` claim is only included when presenting the access token at a resource 
 | --- | --- | --- |
 | Access token for a Zentity endpoint (`userinfo`, the app's APIs) | Opaque (random string) | n/a |
 | Access token for a resource server outside Zentity (the MCP server, the agent wallet) or the OID4VCI credential endpoint | JWT, `typ: at+jwt` | EdDSA |
-| ID token | JWT | RS256 |
+| ID token | JWT | RS256 by default, ML-DSA-65 by client registration |
 | Token type | `"DPoP"` | n/a |
 
 Opaque access tokens keep the user and the DPoP binding server-side. A JWT access token names at most one audience outside Zentity: a request for two such resources is refused with `invalid_target`, at the authorization, PAR, challenge, backchannel, and token endpoints alike. For a pairwise client, the token's `sub` is pairwise for that client and audience together, so the MCP server, the agent wallet, and the client's own ID tokens each see a different value for the same user (see [Pairwise subject identifiers](#pairwise-subject-identifiers)). The OAuth provider makes the subject pairwise under `accessTokenSubject: "pairwise"` and adds `ba_sub`, the user id encrypted with a key only the provider holds; Zentity's signer then replaces the provider's client-level `sub` with the audience's value. A token whose audiences are all Zentity-hosted, such as one for the OID4VCI credential endpoint, keeps the client-level value. UserInfo, `/oauth2/introspect`, and Zentity's own endpoints that validate a JWT access token read the user from `ba_sub`, so UserInfo still answers with the ID-token `sub`. The ciphertext is randomized per token, so it does not link a user across clients or audiences.
@@ -481,13 +481,16 @@ A revoked JWT access token still verifies against the JWKS, so a resource server
 
 | Algorithm | Usage | Notes |
 | --- | --- | --- |
-| RS256 | ID tokens | OIDC Discovery 1.0 mandates RS256 support |
+| RS256 | ID tokens, back-channel logout tokens, and verifiable credentials | 3072-bit RSA |
+| ML-DSA-65 | ID tokens and back-channel logout tokens for opted-in clients | Available with `PQ_SIGNING_ENABLED=true` |
 | ES256 | DPoP proofs | Client-side only |
 | EdDSA | Access token JWTs (internal) | Compact 64-byte signatures |
 
-ID tokens are always RS256: the OAuth provider computes `at_hash` for its configured algorithm, so `id_token_signed_response_alg` is not honored.
+For JWT access tokens, a resource can pin RS256 or EdDSA with `signingAlgorithm`. An unsupported pin fails signing. EdDSA is the default when the resource has no pin.
 
-Signing keys are managed by the Better Auth `jwt` plugin. Each algorithm's key is generated on first use, signs for 90 days, and is then replaced on the next signature. A replaced key stays in the JWKS for 365 days, the lifetime of an SD-JWT VC, so every token and credential it signed remains verifiable. Administrators can rotate a key early with the `admin.rotateSigningKey` tRPC mutation and delete keys past the grace period with `admin.cleanupExpiredKeys`.
+Clients use RS256 by default. When discovery includes ML-DSA-65 in `id_token_signing_alg_values_supported`, add `"id_token_signed_response_alg": "ML-DSA-65"` to your registration to select it for ID tokens from sign-in and refresh, and for back-channel logout tokens. Use the shared `jwks_uri` to select the signing key by `kid`. For an ML-DSA-65 ID token, verify `at_hash` as the base64url-encoded first 32 bytes of a 64-byte SHAKE256 digest of the access token, as specified in OpenID Connect Token Hash Algorithms draft 00. Access token and credential signing retain their classical algorithms.
+
+Signing keys are managed by the Better Auth `jwt` plugin. With post-quantum signing enabled, Zentity provisions both ID token signing keys at startup. Other keys are generated on first use. Each key signs for 90 days and is then replaced when needed. A replaced key stays in the JWKS for 365 days, the lifetime of an SD-JWT VC, so every token and credential it signed remains verifiable. Administrators can rotate a key early with the `admin.rotateSigningKey` tRPC mutation and delete keys past the grace period with `admin.cleanupExpiredKeys`.
 
 ### Client registration
 
@@ -570,7 +573,7 @@ Vault-gated PII, delivered exclusively via the userinfo endpoint with exact disc
 | Scope | Purpose |
 | --- | --- |
 | `compliance:read` | Read attestation and compliance status |
-| `identity_verification` | Pre-authorization for credential issuance (OIDC4VCI) |
+| `identity_verification` | Authorizes the Zentity Identity Credential (OIDC4VCI) |
 | `agent:host.register` | Register an agent host |
 | `agent:session.register` | Register an agent session |
 | `agent:session.revoke` | Revoke an agent session |
@@ -596,7 +599,7 @@ Consent page:
 
 ### Identity PII delivery pipeline
 
-Identity scopes require a special pipeline because the server stores no plaintext PII. During verification, the user's PII is encrypted with their credential (passkey PRF, OPAQUE export key, or wallet signature) and stored as a profile secret, an opaque blob the server cannot decrypt.
+Identity scopes require a special pipeline because the server stores no plaintext PII. During verification, the user's PII is encrypted under their vault key, which a passkey PRF, OPAQUE export key, or recovery key unlocks, and stored as a profile secret, an opaque blob the server cannot decrypt.
 
 ```mermaid
 sequenceDiagram
@@ -607,8 +610,8 @@ sequenceDiagram
   participant RP as Relying Party
 
   User->>Consent: Approve identity.* scopes
-  Consent->>User: Credential prompt (passkey / password / wallet)
-  User->>Consent: Authenticate
+  Consent->>User: Vault unlock prompt (passkey / password / recovery key)
+  User->>Consent: Confirm vault credential
   Consent->>Secret: Decrypt with credential material
   Secret-->>Consent: Plaintext PII
   Consent->>AS: Stage claims (ephemeral, 5min TTL)
@@ -680,7 +683,7 @@ An agent gets a merchant-mode token from the CIBA access token of an `x402_purch
 - `aud` is the origin of the approved `resource_url`.
 - `sub` is the pairwise value of the user for the sector `T(c, M)`: the agent client's sector, a space, and the merchant origin. It is stable for one client and merchant, differs across merchants and across clients, and never equals a subject any client receives, including a client registered at the merchant's host. It is pairwise even for a client with a public subject type, because the merchant is not that client. `act` appears only when a verified Agent-Assertion bound the request, with the agent session's pairwise value in the same sector.
 - `poh` states only that the user's identity meets the merchant's minimum. The token carries no `client_id`, `azp`, `ba_sub`, item, `resource_description`, identity flags, humanity axis, or PII.
-- `exp` is the earliest of 300 seconds, the requirement's `maxTimeoutSeconds`, and the CIBA token's expiry.
+- `exp` is the earliest of 300 seconds after minting, the requirement's `maxTimeoutSeconds` after minting, the CIBA token's expiry, and the identity evidence deadline.
 - One approval mints one token. The mint sets `ciba_approval.poh_minted_at` only while it is null, so a second or concurrent mint gets `401 invalid_token`. The mint checks the user's identity strength again first; a user below the minimum also gets `401 invalid_token`, and the approval stays unspent.
 
 The agent presents the token to the merchant as `Authorization: DPoP <poh>` with a DPoP proof by the same key, never inside the x402 payment payload. The merchant's checks are in [Web3 Architecture](<../(architecture)/web3-architecture.md>).
@@ -725,7 +728,7 @@ A client-mode token is for the client that holds it. A client checks `aud` again
 - The caller presents a DPoP-bound access token with the `poh` scope and a DPoP proof with a server nonce. The PoH token carries the same key in `cnf.jkt`.
 - The response is `{ "token", "token_type": "DPoP", "expires_in" }` with `Cache-Control: no-store` and the next `DPoP-Nonce`.
 - A token without `poh` gets `403 insufficient_scope`. A bad, inactive, or used token, or an approval that is no longer usable, gets `401 invalid_token`.
-- Client mode returns `403 not_verified` only when **both** axes are empty (`identity.verified=false && humanity.proven=false`). Client-mode tokens live 300 seconds and are not single use at Zentity.
+- Client mode returns `403 not_verified` when current identity verification and active humanity evidence are both absent. A user with active humanity evidence and expired identity evidence receives `identity.verified=false` and `identity.strength="none"`. Client-mode tokens live up to 300 seconds. Tokens that assert identity strength expire by the evidence deadline. The issuer permits repeated presentation of client-mode tokens within their lifetime.
 
 ## Humanity credentials
 
@@ -789,26 +792,36 @@ Zentity acts as a Verifiable Credential Issuer following the OIDC4VCI specificat
 
 **Credential endpoint**: `POST /api/auth/oidc4vci/credential` (DPoP required, with a server-provided nonce)
 
-**Supported format**: `dc+sd-jwt` (SD-JWT VC), credential type `zentity_identity`
+**Supported format**: `dc+sd-jwt` (SD-JWT VC), configuration and scope `identity_verification` with VCT `urn:credential:identity-verification:v1`
 
-**Flow:**
+**Pre-authorized code flow**
 
 1. User completes identity verification
-2. Server creates credential offer with pre-authorized code
+2. Server creates an offer for the registered wallet client
 3. Wallet scans QR or follows deep link
-4. Wallet exchanges code for DPoP-bound access token
+4. Wallet authenticates to exchange the code for a DPoP-bound JWT
 5. Wallet requests a fresh `c_nonce` from `POST /api/auth/oidc4vci/nonce`. The token response carries no `c_nonce`.
 6. Wallet requests the credential by `credential_configuration_id` or `credential_identifier`, with a holder key proof in `proofs.jwt` bound to that nonce
 
 The credential endpoint answers `{ "credentials": [{ "credential": "<SD-JWT VC>" }] }`. Draft-era requests that send `format` or a singular `proof` are rejected with `invalid_credential_request`.
 
-**Wallet clients**: an offer is bound to one wallet client, and a caller that identifies itself as another client cannot redeem its pre-authorized code. A confidential wallet, one registered with a client secret or a private key, must authenticate to redeem it, and a request that names no client answers `invalid_client`. For a public client, including the built-in `zentity-wallet`, the pre-authorized code is a bearer secret: anyone who holds the offer can redeem it with that client id, or with none through anonymous access (OID4VCI 1.0 §6.1), so the offer's QR code and link must stay private until the wallet redeems them. A wallet without a registration of its own redeems as the built-in public client `zentity-wallet`. A wallet registered through dynamic registration, `/oauth2/create-client`, or a Client ID Metadata Document receives credentials from offers created for its own client id. The dashboard's offer (Credentials, Get Credential) names the built-in client unless the user enters a registered wallet's client id under "Use a registered wallet"; that client must be enabled and registered for the pre-authorized code grant. Every wallet client is pairwise, including `zentity-wallet`, whose sector is `client/zentity-wallet`. Its pairwise subject is therefore shared by every wallet app that redeems on that client id, but it appears only in access tokens, never in a credential.
+**Wallet registration** requires a client authentication method such as a secret, a private key, or configured wallet attestation. Start a pre-authorized offer by entering the registered wallet's client ID in the dashboard. Register the pre-authorized code grant and allow `openid` for that client. The wallet must authenticate as the named client to redeem the offer.
 
-**Access tokens**: the credential and deferred endpoints validate the access token through the OAuth provider, which reads the user from the token's encrypted `ba_sub` claim rather than its pairwise `sub`. They refuse with `401 invalid_token` a token whose client is disabled, whose `jti` was revoked, whose `ba_sub` does not decrypt, or that names no user. A pre-authorized code token has no session and no grant id, so signing out does not revoke it; it expires after one hour. A missing token gets `401 invalid_request`, and a missing or stale DPoP nonce gets `401 use_dpop_nonce` with a `DPoP-Nonce` header. DPoP proofs must use ES256.
+**Authorization-code flow** uses PAR with PKCE. The wallet requests the dedicated `identity_verification` scope or an `openid_credential` authorization detail. Include the issuer in the detail's `locations`. The user sees the configurations and claims at fresh consent. The wallet can narrow the approved selection at code redemption. Refresh preserves the approved selection and rejects new authorization details. For an ordinary MCP host, sending an authorization request directly with PKCE remains supported.
 
-**Credential contents**: the SD-JWT VC carries `iss`, `vct`, `iat`, `exp`, `status`, and the holder's public key as `cnf.jwk`. It carries no `sub`: holder binding is `cnf.jwk`, and a subject would let every verifier that receives the credential link its holder. The status list index is drawn at random from a list of 131,072 entries (HAIP 1.0 §6.1), and the status list always publishes every entry. Once random draws stop finding free indices in a list, at around three quarters full, credentials go to a new list (`default-2`, then `default-3`), so the list a credential names reveals roughly when it was issued. A user holds at most 100 valid credentials of one configuration: a credential counts until it is revoked or a year after its issuance, and a request beyond the limit answers `credential_request_denied`. Zentity stores the status entry of each credential it issues, not the credential itself.
+**Grant storage** uses `oidc4vci_grant_selection` for encrypted authorization-code selections keyed by a digest of the provider's `grant_id`. `oidc4vci_approval` holds one-time codes and approvals, including pre-authorized selections bound to their access token and deferred transactions. A unique `oidc4vci_credential_spend` row records each published grant/configuration pair in the publication transaction. Refresh keeps the same spend. Keep spend records after credential expiry and status changes. Deployments can purge selections by `created_at` or configure `grantSelectionRetentionSeconds` for cleanup during code redemption. If cleanup removes a live grant's selection, the wallet needs fresh authorization.
 
-**Deferred issuance**: When verification is pending, the issuer answers 202 with a `transaction_id` and a polling `interval`. The wallet polls `POST /api/auth/oidc4vci/credential/deferred` until ready.
+**Access tokens** for the credential audience are DPoP-bound JWTs. Keep that audience's persisted resource policy set to JWT and enable `revocableJwtAccessTokens`. Provider revocation markers live in the verification store. Use `verification.storeInDatabase: true` if you add secondary storage. The OAuth provider verifies activity, user, audience, and sender binding on every credential request and deferred poll. A sessionless pre-authorized token has no refresh path and can outlive a session change or password reset. The provider can revoke it directly. With OAuth Provider beta.12, deleting consent leaves authorization-code JWTs without a refresh token active until expiry. Each grant still allows one publication per approved configuration.
+
+**Credential contents**: the SD-JWT VC carries `iss`, `vct`, `iat`, `exp`, `status`, and the holder's public key as `cnf.jwk`. It carries no `sub`: holder binding is `cnf.jwk`, and a subject would let every verifier that receives the credential link its holder. The status list index is drawn at random from a list of 131,072 entries (HAIP 1.0 §6.1), and the status list always publishes every entry. Once random draws stop finding free indices in a list, at around three quarters full, credentials go to a new list (`default-2`, then `default-3`), so the list a credential names reveals roughly when it was issued. A user holds at most 100 valid credentials of one configuration: the quota counts published credentials during their signed validity window, and a request beyond the limit answers `credential_request_denied`. Zentity stores the status entry of each credential it issues, not the credential itself.
+
+Before signing, the issuer records which proof of humanity supports the claims. It returns `credential_request_denied` if that evidence has changed or is unavailable when it records the dependency. Detaching or revoking the evidence invalidates the dependent credential's status entry. The validity sweep marks status entries for expired humanity evidence as revoked. A credential whose claims have the same values without proof of humanity stays valid when that evidence is removed or expires.
+
+For immediate and deferred issuance, the issuer caps the normal one-year `exp` at the start of the UTC day of the earliest evidence deadline. The cap covers document verification and any proof of humanity that supports the claims. Rounding hides the exact deadline and can close issuance up to one day early. The issuer returns `credential_request_denied` and removes the provisional status entry if the cap has been reached at signing or the database clock has reached the signed `exp` at the post-signing check. Verifiers enforce `exp` even when they have a cached status list.
+
+Credentials issued before dependency tracking have an unknown humanity dependency. When the user's proof of humanity is detached or expires, the issuer revokes these status entries if they were allocated between attachment and loss of that proof, inclusive. Identity revocation also revokes unknown entries in the same transaction when it removes the user's humanity evidence. Wallets can request a new credential if the user still meets the issuance requirements.
+
+**Deferred issuance**: When deferral is configured, the issuer can answer 202 with a `transaction_id` and a polling `interval`. The wallet polls `POST /api/auth/oidc4vci/credential/deferred` using that interval. If elapsed time makes the issuer unable to confirm freshness from its latest database clock reading, a deferred poll answers 202 `issuance_pending` with the same transaction ID. An immediate request can become deferred or, when deferral is unavailable, answer 503 with `Retry-After`.
 
 Credentials contain only derived claims (e.g., `verified`, `verification_level`, `age_verified`), never raw PII.
 
@@ -981,8 +994,8 @@ Zentity supports OIDC Back-Channel Logout for notifying RPs when a user session 
 
 | Feature | Standard | Status |
 | --- | --- | --- |
-| DPoP | RFC 9449 | Enforced at token endpoint, with server-provided nonces on every DPoP endpoint; tRPC accepts Bearer only for tokens that are not DPoP-bound |
-| PAR | RFC 9126 | Supported (optional; credential issuance uses the pre-authorized code grant, so HAIP's PAR requirement for the authorization endpoint does not apply, and remote MCP hosts built on the MCP SDK send authorization requests without PAR) |
+| DPoP | RFC 9449 | Required for credential grants and credential endpoints. All DPoP requests use server-provided nonces. |
+| PAR | RFC 9126 | Required for credential authorization requests. Ordinary clients, including remote MCP hosts, can authorize directly. |
 | Wallet attestation | HAIP | Supported when `TRUSTED_WALLET_ISSUERS` lists trusted attestation issuers |
 | JARM | OIDC JARM | ECDH-ES P-256, 90-day key rotation (old keys retained for in-flight decryption) |
 | x5c certificate chain | RFC 5280 | Full chain validation: SHA-256 thumbprint match + validity period (leaf + CA) + CA signature via `X509Certificate.checkIssued()` |

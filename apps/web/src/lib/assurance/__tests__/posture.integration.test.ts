@@ -3,7 +3,8 @@ import type { Session } from "@/lib/auth/auth-config";
 
 import crypto from "node:crypto";
 
-import { beforeEach, describe, expect, it } from "vitest";
+import { after } from "next/server";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   getAccountAssurance,
@@ -15,23 +16,26 @@ import { createAuthenticationContext } from "@/lib/auth/auth-context";
 import { POLICY_VERSION } from "@/lib/blockchain/attestation/policy";
 import { db } from "@/lib/db/connection";
 import {
-  createBlockchainAttestation,
-  updateBlockchainAttestationConfirmed,
-} from "@/lib/db/queries/attestation";
-import {
   createVerification,
   reconcileIdentityBundle,
   upsertIdentityBundle,
 } from "@/lib/db/queries/identity";
 import {
   createProofSession,
-  insertEncryptedAttribute,
+  getEncryptedAttributeTypesByUserId,
   insertProofArtifact,
   insertSignedClaim,
+  upsertEncryptedAttribute,
 } from "@/lib/db/queries/privacy";
 import { passkeys, sessions } from "@/lib/db/schema/auth";
+import { blockchainAttestations } from "@/lib/db/schema/identity";
 import { materializeVerificationChecks } from "@/lib/identity/verification/materialize";
+import { encryptBatchFhe } from "@/lib/privacy/fhe/backend";
+import { scheduleFheEncryption } from "@/lib/privacy/fhe/encryption";
 import { createTestUser, resetDatabase } from "@/test-utils/db-test-utils";
+
+vi.mock("@/lib/privacy/fhe/backend", { spy: true });
+vi.mock("next/server", { spy: true });
 
 async function createVerifiedDocument(docId: string, userId: string) {
   await createVerification({
@@ -43,16 +47,19 @@ async function createVerifiedDocument(docId: string, userId: string) {
     status: "verified",
     verifiedAt: new Date().toISOString(),
     confidenceScore: 0.95,
+    livenessScore: 0.98,
   });
   await reconcileIdentityBundle(userId);
 }
 
 async function createBundleWithKeys(userId: string) {
+  const fheKeyId = crypto.randomUUID();
   await upsertIdentityBundle({
     userId,
-    fheKeyId: crypto.randomUUID(),
+    fheKeyId,
     fheStatus: "complete",
   });
+  return fheKeyId;
 }
 
 async function setupProofSession(
@@ -139,7 +146,7 @@ async function createSessionWithAuthContext(
 }
 
 async function seedFullyVerifiedIdentity(userId: string) {
-  await createBundleWithKeys(userId);
+  const keyId = await createBundleWithKeys(userId);
 
   const docId = crypto.randomUUID();
   await createVerifiedDocument(docId, userId);
@@ -182,17 +189,19 @@ async function seedFullyVerifiedIdentity(userId: string) {
     });
   }
 
-  await insertEncryptedAttribute({
+  await upsertEncryptedAttribute({
     id: crypto.randomUUID(),
     userId,
     source: "fhe-service",
+    keyId,
     attributeType: "birth_year_offset",
     ciphertext: crypto.randomBytes(256),
   });
-  await insertEncryptedAttribute({
+  await upsertEncryptedAttribute({
     id: crypto.randomUUID(),
     userId,
     source: "fhe-service",
+    keyId,
     attributeType: "liveness_score",
     ciphertext: crypto.randomBytes(256),
   });
@@ -312,17 +321,72 @@ describe("assurance data layer", () => {
     expect(assurance.details.hasIncompleteProofs).toBe(false);
   });
 
+  it("restores OCR assurance only after encryption under the re-enrolled key", async () => {
+    const userId = await createTestUser();
+    await seedFullyVerifiedIdentity(userId);
+    const keyId = await createBundleWithKeys(userId);
+    expect(await getAccountAssurance(userId)).toMatchObject({
+      tier: 1,
+      details: { fheComplete: false, zkProofsComplete: true },
+    });
+
+    let job: Promise<unknown> | undefined;
+    vi.mocked(after).mockImplementationOnce((task) => {
+      if (typeof task === "function") {
+        job = Promise.resolve(task());
+      }
+    });
+    const ciphertext = new Uint8Array([1, 2, 3]);
+    vi.mocked(encryptBatchFhe).mockResolvedValueOnce({
+      dobDaysCiphertext: ciphertext,
+      livenessScoreCiphertext: ciphertext,
+    });
+
+    scheduleFheEncryption({
+      userId,
+      dobDays: 33_000,
+      reason: "document_processed",
+    });
+    await job;
+
+    expect(encryptBatchFhe).toHaveBeenCalledWith(
+      expect.objectContaining({ keyId, dobDays: 33_000, livenessScore: 0.98 })
+    );
+    await expect(
+      getEncryptedAttributeTypesByUserId(userId, { keyId })
+    ).resolves.toEqual(["dob_days", "liveness_score"]);
+    expect(await getAccountAssurance(userId)).toMatchObject({
+      tier: 2,
+      details: { fheComplete: true },
+    });
+  });
+
   it("tracks on-chain attestation independently from authentication state", async () => {
     const userId = await createTestUser();
-    await createBundleWithKeys(userId);
+    const { docId } = await seedFullyVerifiedIdentity(userId);
 
-    const attestation = await createBlockchainAttestation({
-      userId,
-      walletAddress: "0x1234567890abcdef1234567890abcdef12345678",
-      networkId: "sepolia",
-      chainId: 11_155_111,
-    });
-    await updateBlockchainAttestationConfirmed(attestation.id, 12_345);
+    await db
+      .insert(blockchainAttestations)
+      .values({
+        userId,
+        walletAddress: "0x1234567890abcdef1234567890abcdef12345678",
+        networkId: "sepolia",
+        chainId: 11_155_111,
+        status: "confirmed",
+        permitHash: "0xfingerprint",
+        registryAddress: "0x0000000000000000000000000000000000000001",
+        issuedCommitment: "0xcommitment",
+        issuedVerificationId: docId,
+        permitDeadline: 1_800_000_000,
+        permitNonce: "0",
+        consentReceipt: "0xconsent",
+        consentScope: "0x0c",
+        confirmingBlockHash: "0xblock",
+        chainAttestationId: "1",
+        txHash: `0x${"a".repeat(64)}`,
+        blockNumber: 12_345,
+      })
+      .run();
 
     const assurance = await getAccountAssurance(userId);
     expect(assurance.details.onChainAttested).toBe(true);
@@ -330,7 +394,7 @@ describe("assurance data layer", () => {
 
   it("does not combine OCR proofs from different sessions", async () => {
     const userId = await createTestUser();
-    await createBundleWithKeys(userId);
+    const keyId = await createBundleWithKeys(userId);
 
     const docId = crypto.randomUUID();
     await createVerifiedDocument(docId, userId);
@@ -387,17 +451,19 @@ describe("assurance data layer", () => {
       });
     }
 
-    await insertEncryptedAttribute({
+    await upsertEncryptedAttribute({
       id: crypto.randomUUID(),
       userId,
       source: "fhe-service",
+      keyId,
       attributeType: "birth_year_offset",
       ciphertext: crypto.randomBytes(256),
     });
-    await insertEncryptedAttribute({
+    await upsertEncryptedAttribute({
       id: crypto.randomUUID(),
       userId,
       source: "fhe-service",
+      keyId,
       attributeType: "liveness_score",
       ciphertext: crypto.randomBytes(256),
     });
@@ -413,7 +479,7 @@ describe("assurance data layer", () => {
 
   it("ignores stale OCR proof sessions when deriving verification state", async () => {
     const userId = await createTestUser();
-    await createBundleWithKeys(userId);
+    const keyId = await createBundleWithKeys(userId);
 
     const docId = crypto.randomUUID();
     await createVerifiedDocument(docId, userId);
@@ -461,17 +527,19 @@ describe("assurance data layer", () => {
       });
     }
 
-    await insertEncryptedAttribute({
+    await upsertEncryptedAttribute({
       id: crypto.randomUUID(),
       userId,
       source: "fhe-service",
+      keyId,
       attributeType: "birth_year_offset",
       ciphertext: crypto.randomBytes(256),
     });
-    await insertEncryptedAttribute({
+    await upsertEncryptedAttribute({
       id: crypto.randomUUID(),
       userId,
       source: "fhe-service",
+      keyId,
       attributeType: "liveness_score",
       ciphertext: crypto.randomBytes(256),
     });

@@ -7,18 +7,42 @@ import type {
   ValidityTransitionSource,
 } from "@/lib/db/schema/identity";
 
+import { and, eq, inArray, sql } from "drizzle-orm";
+import { getAddress } from "viem";
+
 import { type DbExecutor, db } from "@/lib/db/connection";
+import {
+  type AttestationReceipt,
+  updateIssuanceBinding,
+} from "@/lib/db/queries/attestation";
+import { revokeUnsupportedHumanityCredentialStatuses } from "@/lib/db/queries/humanity";
 import {
   appendIdentityValidityEvent,
   getIdentityValiditySnapshot,
   upsertIdentityValiditySnapshot,
 } from "@/lib/db/queries/identity-validity";
+import { isoTimestampNow, walletAddresses } from "@/lib/db/schema/auth";
+import {
+  type BlockchainAttestation,
+  blockchainAttestations,
+  identityVerifications,
+} from "@/lib/db/schema/identity";
+import {
+  OIDC4VCI_REVOKED_STATUS,
+  OIDC4VCI_UNPUBLISHED_STATUSES,
+  OIDC4VCI_VALID_STATUS,
+  oidc4vciIssuedCredentials,
+} from "@/lib/db/schema/oidc-credentials";
 import { logError } from "@/lib/logging/error-logger";
 
 import {
   deliverPendingValidityDeliveries,
   scheduleValidityDeliveries,
 } from "./delivery";
+import {
+  currentVerificationStatus,
+  resolveVerificationExpiry,
+} from "./freshness-deadline";
 
 interface ValiditySnapshotInput {
   effectiveVerificationId?: string | null;
@@ -34,8 +58,10 @@ interface ValidityTransitionArgs {
   bundleSnapshot?: ValiditySnapshotInput;
   eventKind: ValidityEventKind;
   executor?: DbExecutor;
+  expectedVerification?: { id: string | null; expiresAt: string | null };
   occurredAt?: string;
   reason?: string | null;
+  registryOnly?: boolean;
   source: ValidityTransitionSource;
   sourceBlockNumber?: number | null;
   sourceEventId?: string | null;
@@ -68,14 +94,28 @@ async function writeValidityTransition(
     args.userId,
     executor
   );
+  if (
+    args.expectedVerification &&
+    (currentSnapshot?.validityStatus !== "verified" ||
+      currentSnapshot.effectiveVerificationId !==
+        args.expectedVerification.id ||
+      resolveVerificationExpiry(currentSnapshot) !==
+        args.expectedVerification.expiresAt)
+  ) {
+    return null;
+  }
   const nextSnapshot = args.bundleSnapshot ?? currentSnapshot;
 
-  if (!nextSnapshot) {
+  if (!(nextSnapshot || args.registryOnly)) {
     throw new Error(
       `Cannot apply validity transition without a bundle snapshot for user ${args.userId}`
     );
   }
 
+  const validityStatus = currentVerificationStatus(
+    nextSnapshot,
+    args.occurredAt ? Date.parse(args.occurredAt) : undefined
+  );
   const event = await appendIdentityValidityEvent(
     {
       eventKind: args.eventKind,
@@ -86,7 +126,7 @@ async function writeValidityTransition(
       sourceNetwork: args.sourceNetwork,
       triggeredBy: args.triggeredBy,
       userId: args.userId,
-      validityStatus: nextSnapshot.validityStatus,
+      validityStatus,
       verificationId: args.verificationId,
       createdAt: args.occurredAt,
     },
@@ -112,6 +152,36 @@ async function writeValidityTransition(
     );
   }
 
+  const invalidatesIssuedCredentials =
+    args.eventKind === "superseded" ||
+    (args.eventKind === "stale" && validityStatus === "stale");
+  if (event && (invalidatesIssuedCredentials || args.eventKind === "revoked")) {
+    const statuses = invalidatesIssuedCredentials
+      ? [...OIDC4VCI_UNPUBLISHED_STATUSES, OIDC4VCI_VALID_STATUS]
+      : OIDC4VCI_UNPUBLISHED_STATUSES;
+    await executor
+      .update(oidc4vciIssuedCredentials)
+      .set({
+        status: OIDC4VCI_REVOKED_STATUS,
+        revokedAt: new Date(event.createdAt),
+      })
+      .where(
+        and(
+          eq(oidc4vciIssuedCredentials.userId, args.userId),
+          inArray(oidc4vciIssuedCredentials.status, statuses)
+        )
+      )
+      .run();
+  }
+
+  if (event && args.eventKind === "revoked") {
+    await revokeUnsupportedHumanityCredentialStatuses(
+      event.createdAt,
+      executor,
+      args.userId
+    );
+  }
+
   return event;
 }
 
@@ -125,7 +195,10 @@ async function writeValidityTransition(
  * records.
  */
 export async function recordValidityTransition(
-  args: ValidityTransitionArgs & { sourceEventId?: null | undefined }
+  args: ValidityTransitionArgs & {
+    expectedVerification?: undefined;
+    sourceEventId?: null | undefined;
+  }
 ): Promise<ValidityTransitionResult>;
 export async function recordValidityTransition(
   args: ValidityTransitionArgs
@@ -137,53 +210,127 @@ export async function recordValidityTransition(
   if (!event) {
     return null;
   }
-  const deliveries = await scheduleValidityDeliveries(event.id, args.executor);
+  const deliveries = await scheduleValidityDeliveries(event.id, args.executor, {
+    ...(args.registryOnly && { registryOnly: true }),
+  });
 
   // Drain the queued deliveries in the background. Anything that fails is
   // marked retrying with attempt-count semantics; the scheduler picks it up
   // on its next tick. We don't await here so the caller (a tRPC mutation,
   // a chain-ingest pass) returns without waiting for a Base Sepolia tx
   // receipt. The .catch() makes the promise non-floating per noFloatingPromises.
-  deliverPendingValidityDeliveries({ eventId: event.id }).catch(
-    (error: unknown) => {
-      logError(error, {
-        path: "validity.transition.drain",
-        operation: event.eventKind,
-      });
-    }
-  );
+  if (!args.executor) {
+    drainValidityEvent(event.id, args.eventKind);
+  }
 
   return { event, deliveries };
 }
 
-/**
- * Records a "verified" transition for a confirmed on-chain attestation.
- * Idempotent via the (source, sourceNetwork, sourceEventId) unique index:
- * a duplicate event from a re-run (the dashboard's polling path catching
- * the same tx that chain-ingest later scans) returns false instead of
- * throwing. Returns true when a new transition was created.
- */
-export async function recordChainAttestationConfirmed(args: {
-  blockNumber?: number | null;
-  networkId: string;
-  sourceEventId: string;
-  userId: string;
-}): Promise<boolean> {
-  const snapshot = await getIdentityValiditySnapshot(args.userId);
-  if (!snapshot) {
-    return false;
-  }
-
-  const recorded = await recordValidityTransition({
-    userId: args.userId,
-    verificationId: snapshot.effectiveVerificationId ?? null,
-    eventKind: "verified",
-    source: "chain",
-    sourceEventId: args.sourceEventId,
-    sourceNetwork: args.networkId,
-    sourceBlockNumber: args.blockNumber ?? null,
-    reason: "blockchain_attestation_confirmed",
+function drainValidityEvent(eventId: string, operation: string): void {
+  deliverPendingValidityDeliveries({ eventId }).catch((error: unknown) => {
+    logError(error, { path: "validity.transition.drain", operation });
   });
+}
 
-  return recorded !== null;
+export async function recordChainAttestationConfirmed(
+  args: AttestationReceipt & {
+    attestation: BlockchainAttestation;
+  },
+  tx: DbExecutor
+) {
+  const { attestation } = args;
+  if (attestation.chainAttestationId) {
+    return { status: "unmatched", eventCreated: false } as const;
+  }
+  const bound = await updateIssuanceBinding(attestation, args, tx);
+  if (!bound) {
+    return { status: "unmatched", eventCreated: false } as const;
+  }
+  if (!(bound.userId && bound.issuedVerificationId)) {
+    await tx
+      .update(blockchainAttestations)
+      .set({
+        status: "confirmed",
+        revocationRequestedAt: bound.revocationRequestedAt ?? isoTimestampNow,
+        version: sql`${blockchainAttestations.version} + 1`,
+      })
+      .where(eq(blockchainAttestations.id, bound.id))
+      .run();
+    return { status: "revocation_pending", eventCreated: false } as const;
+  }
+  const result = await finishAttestationConfirmation(
+    bound,
+    bound.userId,
+    bound.issuedVerificationId,
+    tx
+  );
+  return { status: result.status, eventCreated: Boolean(result.event) };
+}
+
+async function finishAttestationConfirmation(
+  issued: BlockchainAttestation,
+  userId: string,
+  verificationId: string,
+  tx: DbExecutor
+) {
+  const [snapshot, verification, link] = await Promise.all([
+    getIdentityValiditySnapshot(userId, tx),
+    tx
+      .select({
+        status: identityVerifications.status,
+        userId: identityVerifications.userId,
+      })
+      .from(identityVerifications)
+      .where(eq(identityVerifications.id, verificationId))
+      .get(),
+    tx
+      .select({ id: walletAddresses.id })
+      .from(walletAddresses)
+      .where(
+        and(
+          eq(walletAddresses.userId, userId),
+          eq(walletAddresses.address, getAddress(issued.walletAddress))
+        )
+      )
+      .get(),
+  ]);
+  if (!snapshot) {
+    throw new Error(
+      `Cannot confirm attestation without a bundle snapshot for user ${userId}`
+    );
+  }
+  const shouldRevoke =
+    issued.revocationRequestedAt !== null ||
+    snapshot.validityStatus === "revoked" ||
+    verification?.status !== "verified" ||
+    verification.userId !== userId ||
+    !link;
+  const status = shouldRevoke ? "revocation_pending" : "confirmed";
+  await tx
+    .update(blockchainAttestations)
+    .set({
+      status: "confirmed",
+      confirmedAt: isoTimestampNow,
+      revocationRequestedAt: shouldRevoke
+        ? (issued.revocationRequestedAt ?? isoTimestampNow)
+        : null,
+      version: sql`${blockchainAttestations.version} + 1`,
+    })
+    .where(eq(blockchainAttestations.id, issued.id))
+    .run();
+
+  const event = await recordValidityTransition({
+    executor: tx,
+    userId,
+    verificationId,
+    eventKind: shouldRevoke ? "revoked" : "verified",
+    source: "chain",
+    sourceEventId: `${shouldRevoke ? "late-attestation" : "attestation"}:${issued.id}:${issued.confirmingBlockHash}`,
+    sourceNetwork: issued.networkId,
+    sourceBlockNumber: issued.blockNumber,
+    reason: shouldRevoke
+      ? "blockchain_attestation_no_longer_authorized"
+      : "blockchain_attestation_confirmed",
+  });
+  return { status, event } as const;
 }

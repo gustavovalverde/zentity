@@ -7,6 +7,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
+import { useVaultKeyPrompt } from "@/components/vault-unlock";
 import { reportRejection } from "@/lib/async-handler";
 import { authClient } from "@/lib/auth/auth-client";
 import { listUserPasskeys } from "@/lib/auth/passkey/client";
@@ -58,15 +59,25 @@ export function RemoveUnrecognizedPasskeys({
     );
   }, [load]);
 
+  const { dialog: vaultKeyDialog, requestVaultKey } = useVaultKeyPrompt();
+
   const remove = async (passkey: ListedPasskey) => {
     setBusy(passkey.id);
     setError(null);
     try {
-      const result = await removePasskey({
-        id: passkey.id,
-        credentialId: passkey.credentialID,
-        opensVault: connected.has(passkey.credentialID),
-      });
+      const opensVault = connected.has(passkey.credentialID);
+      const request = opensVault ? await requestVaultKey() : null;
+      if (request && request.status !== "unlocked") {
+        return;
+      }
+      const result = await removePasskey(
+        {
+          id: passkey.id,
+          credentialId: passkey.credentialID,
+          opensVault,
+        },
+        request?.vaultKey
+      );
       if (result.error) {
         throw new Error(
           result.error.message || "Couldn't remove that passkey."
@@ -100,6 +111,7 @@ export function RemoveUnrecognizedPasskeys({
 
   return (
     <div className="space-y-4">
+      {vaultKeyDialog}
       <div className="space-y-1">
         <p className="font-medium">Remove passkeys you don't recognize</p>
         <p className="text-muted-foreground text-sm">

@@ -222,7 +222,7 @@ export function SignUpForm() {
       if (submitted) {
         setSubmittedEmail(submitted);
       } else {
-        finalizeSignUp("/dashboard/settings?walletRisk=1");
+        finalizeSignUp("/dashboard");
       }
     } catch (err) {
       setError(

@@ -1,5 +1,6 @@
 "use client";
 
+import type { AuthMode } from "@/lib/auth/session";
 import type { SecurityBadgeInput } from "./_components/client-security-badges";
 
 import { AlertTriangle, ExternalLink } from "lucide-react";
@@ -84,24 +85,26 @@ export function OAuthConsentClient({
   clientId,
   clientHostname,
   clientMeta,
+  credentialConsentInvalid = false,
+  credentials = [],
   initialErrorMessage,
   isLocalApp,
   optionalScopes,
   scopeParam,
   securityBadgeInput,
   authMode,
-  wallet,
 }: Readonly<{
   clientId: string | null;
   clientHostname: string | null;
   clientMeta: ClientMeta | null;
+  credentialConsentInvalid?: boolean;
+  credentials?: { id: string; name: string; claims: string[] }[];
   initialErrorMessage?: string | null;
   isLocalApp: boolean;
   optionalScopes: string[];
   scopeParam: string;
   securityBadgeInput: SecurityBadgeInput | null;
-  authMode: "passkey" | "opaque" | "wallet" | null;
-  wallet: { address: string; chainId: number } | null;
+  authMode: AuthMode;
 }>) {
   const rawClientName = clientMeta?.name ?? clientId ?? "Unknown app";
   const clientName =
@@ -427,11 +430,24 @@ export function OAuthConsentClient({
             </div>
           ))}
 
-          {visible.length === 0 && (
-            <p className="text-muted-foreground text-sm">
-              Basic sign-in only — no additional data will be shared.
-            </p>
-          )}
+          {credentials.map((credential) => (
+            <section key={credential.id}>
+              <h2 className="mb-1 font-medium text-sm">{credential.name}</h2>
+              <ul className="list-disc space-y-1 break-words pl-5 text-muted-foreground text-sm">
+                {credential.claims.map((claim) => (
+                  <li key={claim}>{claim}</li>
+                ))}
+              </ul>
+            </section>
+          ))}
+
+          {visible.length === 0 &&
+            credentials.length === 0 &&
+            !credentialConsentInvalid && (
+              <p className="text-muted-foreground text-sm">
+                Basic sign-in only — no additional data will be shared.
+              </p>
+            )}
 
           {hasOptional && (
             <>
@@ -475,7 +491,6 @@ export function OAuthConsentClient({
             authMode={authMode}
             disabled={isSubmitting}
             vault={vault}
-            wallet={wallet}
           />
 
           {missingIdentityFields.length > 0 && (
@@ -489,6 +504,15 @@ export function OAuthConsentClient({
             </Alert>
           )}
 
+          {credentialConsentInvalid ? (
+            <Alert variant="destructive">
+              <AlertDescription>
+                This credential request is invalid or expired. Start a new
+                request from your wallet.
+              </AlertDescription>
+            </Alert>
+          ) : null}
+
           {error ? (
             <Alert variant="destructive">
               <AlertDescription>{error}</AlertDescription>
@@ -499,6 +523,7 @@ export function OAuthConsentClient({
             <div className="flex flex-col gap-2">
               <Button
                 disabled={
+                  credentialConsentInvalid ||
                   !isHydrated ||
                   isSubmitting ||
                   vault.vaultState.status !== "loaded" ||
@@ -538,7 +563,12 @@ export function OAuthConsentClient({
                   value={signedOAuthQuery}
                 />
               ) : null}
-              <Button name="accept" type="submit" value="true">
+              <Button
+                disabled={credentialConsentInvalid}
+                name="accept"
+                type="submit"
+                value="true"
+              >
                 Allow
               </Button>
               <Button

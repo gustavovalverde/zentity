@@ -5,7 +5,7 @@ import { Wallet } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useChainId, useSignMessage } from "wagmi";
 
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { asyncHandler } from "@/lib/async-handler";
@@ -71,7 +71,7 @@ export function WalletSignUpForm({
       // Step 1: Ensure anonymous session (unified sign-up path)
       await ensureAuthSession();
 
-      // Step 2: Sign-In with Ethereum, with a deterministic-signature precheck.
+      // Step 2: Sign-In with Ethereum
       const result = await authClient.signUp.siwe({
         address,
         chainId,
@@ -110,14 +110,6 @@ export function WalletSignUpForm({
           <AlertDescription>{error}</AlertDescription>
         </Alert>
       )}
-
-      <Alert variant="warning">
-        <AlertTitle>Set up a backup after wallet sign-up</AlertTitle>
-        <AlertDescription>
-          Wallet signatures can change across wallet apps or firmware updates.
-          Add a backup passkey right after account creation.
-        </AlertDescription>
-      </Alert>
 
       {isReady ? (
         <div className="space-y-4">

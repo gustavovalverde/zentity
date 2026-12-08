@@ -1,5 +1,6 @@
 import "server-only";
 
+import type { GenericEndpointContext } from "@better-auth/core";
 import type { JWKOptions, Jwk, JwtOptions } from "better-auth/plugins/jwt";
 import type { JWK } from "jose";
 
@@ -10,6 +11,10 @@ import {
   randomBytes,
 } from "node:crypto";
 
+import {
+  getCurrentAdapter,
+  tryGetCurrentAuthEndpointContext,
+} from "@better-auth/core/context";
 import { generateExportedKeyPair } from "better-auth/plugins/jwt";
 import { and, desc, eq, gt, inArray, isNull, lt, ne, or } from "drizzle-orm";
 import { importJWK, SignJWT } from "jose";
@@ -17,7 +22,7 @@ import { importJWK, SignJWT } from "jose";
 import { env } from "@/env";
 import { projectAudienceSubject } from "@/lib/auth/oidc/pairwise";
 import { db } from "@/lib/db/connection";
-import { jwks } from "@/lib/db/schema/oauth-provider";
+import { jwks, type Jwk as StoredJwk } from "@/lib/db/schema/oauth-provider";
 
 // ---------------------------------------------------------------------------
 // Envelope encryption for JWKS private keys at rest (AES-256-GCM)
@@ -94,15 +99,16 @@ function isEncryptedEnvelope(value: string): boolean {
 }
 
 // ---------------------------------------------------------------------------
-// Signing keys (RS256 / EdDSA) on the Better Auth JWT plugin's key store
+// Signing keys on the Better Auth JWT plugin's key store
 // ---------------------------------------------------------------------------
 
-type SigningAlg = "RS256" | "EdDSA";
-
 const SIGNING_KEY_CONFIGS = {
-  RS256: { alg: "RS256", modulusLength: 2048 },
+  RS256: { alg: "RS256", modulusLength: 3072 },
   EdDSA: { alg: "EdDSA", crv: "Ed25519" },
-} as const satisfies Record<SigningAlg, JWKOptions>;
+  "ML-DSA-65": { alg: "ML-DSA-65" },
+} as const satisfies Record<string, JWKOptions>;
+
+type SigningAlg = keyof typeof SIGNING_KEY_CONFIGS;
 
 const SIGNING_ALGS = Object.keys(SIGNING_KEY_CONFIGS) as SigningAlg[];
 
@@ -113,16 +119,16 @@ const KEY_ROTATION_INTERVAL_SECONDS = 90 * DAY_SECONDS;
 const KEY_GRACE_PERIOD_SECONDS = 365 * DAY_SECONDS;
 
 /**
- * The JWT plugin's key policy, which Zentity's signer applies as well. RS256
- * is the primary key because the OAuth provider computes `at_hash` for
- * `keyPairConfig.alg`. The EdDSA access-token key stays out of
- * `keyPairConfigs`, which the provider advertises as ID token algorithms.
- * Rows carry the `KEY_ENCRYPTION_KEY` envelope, so the adapter decrypts them
- * and the plugin must not decrypt again.
+ * The provider advertises the primary and additional algorithms for ID tokens.
+ * EdDSA is reserved for access tokens. The adapter decrypts each private key's
+ * `KEY_ENCRYPTION_KEY` envelope before passing the key to the plugin.
  */
 export const signingKeyOptions = {
   jwks: {
     keyPairConfig: SIGNING_KEY_CONFIGS.RS256,
+    ...(env.PQ_SIGNING_ENABLED
+      ? { keyPairConfigs: [SIGNING_KEY_CONFIGS["ML-DSA-65"]] }
+      : {}),
     disablePrivateKeyEncryption: true,
     rotationInterval: KEY_ROTATION_INTERVAL_SECONDS,
     gracePeriod: KEY_GRACE_PERIOD_SECONDS,
@@ -134,18 +140,57 @@ export const signingKeyOptions = {
 } satisfies JwtOptions;
 
 function isSigningAlg(alg: string | null | undefined): alg is SigningAlg {
-  return alg === "RS256" || alg === "EdDSA";
+  return typeof alg === "string" && Object.hasOwn(SIGNING_KEY_CONFIGS, alg);
+}
+
+export async function initializePqSigning(): Promise<void> {
+  if (!env.PQ_SIGNING_ENABLED) {
+    return;
+  }
+  try {
+    await generateExportedKeyPair({
+      jwks: { keyPairConfig: SIGNING_KEY_CONFIGS["ML-DSA-65"] },
+    });
+  } catch (cause) {
+    throw new Error(
+      "PQ_SIGNING_ENABLED=true requires ML-DSA-65 Web Crypto support (Node.js 24.7+ with OpenSSL 3.5+).",
+      { cause }
+    );
+  }
+  // RPs can cache the first JWKS they see before either client has signed in.
+  await Promise.all([getSigningKey("RS256"), getSigningKey("ML-DSA-65")]);
+}
+
+async function readSigningKeys(
+  algorithms: SigningAlg[],
+  ctx:
+    | Pick<GenericEndpointContext, "context">
+    | undefined = tryGetCurrentAuthEndpointContext()
+): Promise<StoredJwk[]> {
+  if (ctx) {
+    const adapter = await getCurrentAdapter(ctx.context.adapter);
+    return adapter.findMany<StoredJwk>({
+      model: "jwks",
+      where: [{ field: "alg", operator: "in", value: algorithms }],
+      sortBy: { field: "createdAt", direction: "desc" },
+    });
+  }
+
+  return db
+    .select()
+    .from(jwks)
+    .where(inArray(jwks.alg, algorithms))
+    .orderBy(desc(jwks.createdAt));
 }
 
 /**
  * The plugin adapter's view of the key table: signing keys only (the JARM
  * encryption key shares the table), with private keys decrypted.
  */
-export async function getJwtSigningKeys(): Promise<Jwk[]> {
-  const rows = await db
-    .select()
-    .from(jwks)
-    .where(inArray(jwks.alg, SIGNING_ALGS));
+export async function getJwtSigningKeys(
+  ctx?: GenericEndpointContext
+): Promise<Jwk[]> {
+  const rows = await readSigningKeys(SIGNING_ALGS, ctx);
 
   return rows.flatMap((row) => {
     if (!isSigningAlg(row.alg)) {
@@ -166,21 +211,28 @@ export async function getJwtSigningKeys(): Promise<Jwk[]> {
 }
 
 /** The plugin adapter's key creation path; the row is stored encrypted. */
-export async function createJwtSigningKey(key: Omit<Jwk, "id">): Promise<Jwk> {
-  const id = crypto.randomUUID();
-  await db
-    .insert(jwks)
-    .values({
-      id,
-      publicKey: key.publicKey,
-      privateKey: encryptPrivateKey(key.privateKey),
-      alg: key.alg ?? null,
-      crv: key.crv ?? null,
-      createdAt: key.createdAt,
-      expiresAt: key.expiresAt ?? null,
-    })
-    .run();
-  return { ...key, id };
+export async function createJwtSigningKey(
+  key: Omit<Jwk, "id">,
+  ctx:
+    | Pick<GenericEndpointContext, "context">
+    | undefined = tryGetCurrentAuthEndpointContext()
+): Promise<Jwk> {
+  const data = {
+    id: crypto.randomUUID(),
+    publicKey: key.publicKey,
+    privateKey: encryptPrivateKey(key.privateKey),
+    alg: key.alg ?? null,
+    crv: key.crv ?? null,
+    createdAt: key.createdAt,
+    expiresAt: key.expiresAt ?? null,
+  };
+  if (ctx) {
+    const adapter = await getCurrentAdapter(ctx.context.adapter);
+    await adapter.create({ model: "jwks", data, forceAllowId: true });
+  } else {
+    await db.insert(jwks).values(data).run();
+  }
+  return { ...key, id: data.id };
 }
 
 /**
@@ -214,18 +266,10 @@ async function mintSigningKey(alg: SigningAlg): Promise<Jwk> {
 async function getSigningKey(
   alg: SigningAlg
 ): Promise<{ kid: string; privateKey: CryptoKey | Uint8Array }> {
-  const row = await db
-    .select({ id: jwks.id, privateKey: jwks.privateKey })
-    .from(jwks)
-    .where(
-      and(
-        eq(jwks.alg, alg),
-        or(isNull(jwks.expiresAt), gt(jwks.expiresAt, new Date()))
-      )
-    )
-    .orderBy(desc(jwks.createdAt))
-    .limit(1)
-    .get();
+  const now = new Date();
+  const row = (await readSigningKeys([alg])).find(
+    ({ expiresAt }) => !expiresAt || expiresAt > now
+  );
 
   const key = row
     ? { id: row.id, privateKey: decryptPrivateKey(row.privateKey) }
@@ -244,6 +288,9 @@ async function getSigningKey(
 export async function rotateSigningKey(
   alg: SigningAlg
 ): Promise<{ newKid: string; retiredKids: string[] }> {
+  if (alg === "ML-DSA-65" && !env.PQ_SIGNING_ENABLED) {
+    throw new Error("ML-DSA-65 signing requires PQ_SIGNING_ENABLED=true");
+  }
   const newKey = await mintSigningKey(alg);
 
   const now = new Date();
@@ -321,23 +368,29 @@ async function signWithAlg(
 // JWT dispatcher
 // ---------------------------------------------------------------------------
 
-/**
- * Access tokens (payload has `scope`) are EdDSA for compact size, and a user
- * token for an audience outside Zentity gets that audience's pairwise
- * subject. Every other JWT, including ID tokens, is RS256: the OAuth provider
- * computes `at_hash` for the JWT plugin's configured algorithm and rejects a
- * mismatched signer.
- */
 export async function signJwt(
   payload: Record<string, unknown>,
-  header?: { typ?: string }
+  header?: { typ?: string },
+  signingConfig?: { signingAlgorithm?: JWKOptions["alg"] | undefined }
 ): Promise<string> {
-  if (typeof payload.scope === "string") {
-    return signWithAlg(
-      await projectAudienceSubject(payload),
-      "EdDSA",
-      header?.typ
-    );
+  const scoped = typeof payload.scope === "string";
+  const alg = signingConfig?.signingAlgorithm ?? (scoped ? "EdDSA" : "RS256");
+  if (!isSigningAlg(alg)) {
+    throw new Error(`Unsupported JWT signing algorithm: ${alg}`);
   }
-  return signWithAlg(payload, "RS256", header?.typ);
+  if (
+    alg === "ML-DSA-65" &&
+    !(
+      env.PQ_SIGNING_ENABLED &&
+      !scoped &&
+      (!header?.typ || header.typ === "JWT" || header.typ === "logout+jwt")
+    )
+  ) {
+    throw new Error("ML-DSA-65 is available for opted-in OIDC tokens only");
+  }
+  return signWithAlg(
+    scoped ? await projectAudienceSubject(payload) : payload,
+    alg,
+    header?.typ
+  );
 }

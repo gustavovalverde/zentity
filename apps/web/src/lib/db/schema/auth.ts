@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import {
+  type AnySQLiteColumn,
   index,
   integer,
   sqliteTable,
@@ -51,7 +52,10 @@ export const sessions = sqliteTable(
       () => authenticationContexts.id,
       { onDelete: "set null" }
     ),
-    impersonatedBy: text("impersonatedBy"),
+    impersonatedBy: text("impersonatedBy").references(
+      (): AnySQLiteColumn => users.id,
+      { onDelete: "cascade" }
+    ),
     userId: text("userId")
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
@@ -80,6 +84,7 @@ export const accounts = sqliteTable(
     scope: text("scope"),
     password: text("password"),
     registrationRecord: text("registrationRecord"),
+    registrationVersion: text("registrationVersion"),
     /** How the password was last set (`recovery-factors.ts`). */
     passwordSetMethod: text("passwordSetMethod"),
     createdAt: integer("createdAt", { mode: "timestamp_ms" }).notNull(),
@@ -201,6 +206,7 @@ export const authenticationContexts = sqliteTable(
       mode: "timestamp_ms",
     }).notNull(),
     sourceSessionId: text("source_session_id"),
+    walletAddress: text("wallet_address"),
     referenceType: text("reference_type"),
     referenceId: text("reference_id"),
     createdAt: integer("created_at", { mode: "timestamp_ms" })

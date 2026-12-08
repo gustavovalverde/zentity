@@ -102,6 +102,9 @@ function registrationBody(
     token_endpoint_auth_method: "client_secret_basic",
     grant_types: grantTypes,
     response_types: ["code"],
+    ...(env.PQ_SIGNING_ENABLED && scenario.dcr.idTokenSigningAlgorithm
+      ? { id_token_signed_response_alg: scenario.dcr.idTokenSigningAlgorithm }
+      : {}),
     ...(publicHttpsOrigin
       ? {
           backchannel_logout_uri: `${env.NEXT_PUBLIC_APP_URL}/api/auth/backchannel-logout`,

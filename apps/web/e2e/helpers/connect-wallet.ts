@@ -79,6 +79,10 @@ export async function connectWalletIfNeeded({
       timeout: 20_000,
     })
     .not.toHaveLength(0);
+  await waitForWalletConnectionModalToClose(page);
+}
+
+export async function waitForWalletConnectionModalToClose(page: Page) {
   // After a reconnect the modal sometimes stays on "Continue in MetaMask" even
   // though the account is connected, and it then blocks later clicks.
   const modal = page.locator("w3m-modal.open");

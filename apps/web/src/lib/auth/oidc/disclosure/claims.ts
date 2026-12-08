@@ -4,7 +4,7 @@
  *
  * - buildProofClaims / buildOidcVerifiedClaims: pull verification state into
  *   OIDC claim objects for id_token and userinfo.
- * - buildCredentialClaims: the same proof claims for an OID4VCI credential,
+ * - loadCredentialClaimsAndHumanity: proof claims for an OID4VCI credential,
  *   with day-rounded timestamps.
  * - parseClaimsParameter / filterClaimsByRequest: parse and apply the OIDC
  *   Core `claims` request parameter to selectively disclose per endpoint.
@@ -13,13 +13,28 @@
  * - computeConsentReferenceId: the keyed reference a consent is stored under.
  */
 
+import type { ResolveClaimsInput } from "@better-auth/oidc4vci";
 import type { ComplianceResult } from "@/lib/identity/verification/compliance";
+import type { VerificationReadModel } from "@/lib/identity/verification/read-model";
 
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
+
+import { z } from "zod";
 
 import { NATIONALITY_GROUP } from "@/lib/blockchain/attestation/policy";
-import { getVerificationReadModel } from "@/lib/identity/verification/read-model";
+import { db } from "@/lib/db/connection";
+import {
+  bindCredentialEvidence,
+  listActiveHumanityCredentials,
+} from "@/lib/db/queries/humanity";
+import { deriveComplianceFromChecks } from "@/lib/identity/verification/compliance";
+import {
+  getVerificationReadModel,
+  loadVerificationReadModel,
+} from "@/lib/identity/verification/read-model";
 import { encodeAad } from "@/lib/privacy/primitives/symmetric";
+
+import { floorCredentialExpiry } from "../credential-expiry";
 
 // ---------------------------------------------------------------------------
 // Proof claims construction
@@ -106,9 +121,13 @@ function mapComplianceToClaims(
 export async function buildProofClaims(
   userId: string
 ): Promise<Record<string, unknown>> {
-  const model = await getVerificationReadModel(userId);
+  return proofClaimsFromModel(await getVerificationReadModel(userId));
+}
 
-  const claims: VerificationClaims = mapComplianceToClaims(model.compliance);
+function proofClaimsFromModel(
+  model: VerificationReadModel
+): VerificationClaims {
+  const claims = mapComplianceToClaims(model.compliance);
   if (model.bundle.policyVersion) {
     claims.policy_version = model.bundle.policyVersion;
   }
@@ -144,10 +163,10 @@ function startOfUtcDay(timestamp: string): string | undefined {
  * one user, so they still link those credentials; batch issuance or leaving
  * the claims out would remove that link.
  */
-export async function buildCredentialClaims(
-  userId: string
-): Promise<Record<string, unknown>> {
-  const claims = await buildProofClaims(userId);
+function credentialClaimsFromModel(
+  model: VerificationReadModel
+): VerificationClaims {
+  const claims = proofClaimsFromModel(model);
   for (const name of CREDENTIAL_TIMESTAMP_CLAIMS) {
     const value = claims[name];
     if (typeof value !== "string") {
@@ -161,6 +180,188 @@ export async function buildCredentialClaims(
     }
   }
   return claims;
+}
+
+const credentialIssuanceContextSchema = z.object({
+  verificationId: z.string(),
+  evidenceRevision: z.string(),
+  humanityEvidence: z
+    .object({
+      id: z.string(),
+      updatedAt: z.string(),
+      expiresAt: z.iso.datetime().nullable(),
+    })
+    .nullable(),
+});
+
+function currentCredentialEvidence(model: VerificationReadModel) {
+  const { verificationId, bundle } = model;
+  if (
+    !(verificationId && bundle.verificationExpiresAt) ||
+    bundle.validityStatus !== "verified" ||
+    !model.compliance.identity.verified
+  ) {
+    return null;
+  }
+
+  const { humanity_proven: _humanity, ...documentClaims } =
+    proofClaimsFromModel(model);
+  const checks = model.checks.map((check) => {
+    if (check.checkType !== "sybil_resistant") {
+      return check;
+    }
+    if (check.source === "document_and_humanity") {
+      return {
+        ...check,
+        source: "document_signal",
+        evidenceRef: verificationId,
+      };
+    }
+    return check.source === "humanity_signal"
+      ? { ...check, evidenceRef: null }
+      : check;
+  });
+
+  const evidenceRevision = createHash("sha256")
+    .update(
+      JSON.stringify([
+        bundle.verificationExpiresAt,
+        documentClaims,
+        checks.map((check) => JSON.stringify(check)).sort(),
+        model.proofs.map((proof) => JSON.stringify(proof)).sort(),
+      ])
+    )
+    .digest("hex");
+  return {
+    expiresAt: bundle.verificationExpiresAt,
+    context: { verificationId, evidenceRevision },
+  };
+}
+
+export async function resolveCredentialClaimEvidence(
+  userId: string,
+  requestedClaims?: ResolveClaimsInput["requestedClaims"] | null
+) {
+  const { claims, model, humanityEvidence } =
+    await loadCredentialClaimsAndHumanity(userId, requestedClaims);
+  const identityEvidence = currentCredentialEvidence(model);
+  if (!identityEvidence || humanityEvidence === undefined) {
+    return { claims, issuanceContext: null };
+  }
+
+  return {
+    claims,
+    issuanceContext: { ...identityEvidence.context, humanityEvidence },
+  };
+}
+
+export async function loadCredentialClaimsAndHumanity(
+  userId: string,
+  requestedClaims?: ResolveClaimsInput["requestedClaims"] | null
+) {
+  const activeHumanity = listActiveHumanityCredentials(userId, db);
+  const model = await loadVerificationReadModel(userId, activeHumanity);
+  const claims = credentialClaimsFromModel(model);
+
+  const needsHumanity =
+    claims.humanity_proven &&
+    requestedClaimsRelyOnHumanity(model, claims, requestedClaims);
+  if (!needsHumanity) {
+    return { claims, model, humanityEvidence: null };
+  }
+
+  // Any one active provider can support the claim. Use the proof with the
+  // longest remaining validity and bind the status entry to that exact proof.
+  const humanityEvidence = (await activeHumanity).toSorted((left, right) => {
+    const leftExpiry = left.expiresAt
+      ? Date.parse(left.expiresAt)
+      : Number.POSITIVE_INFINITY;
+    const rightExpiry = right.expiresAt
+      ? Date.parse(right.expiresAt)
+      : Number.POSITIVE_INFINITY;
+    return rightExpiry - leftExpiry || left.id.localeCompare(right.id);
+  })[0];
+  if (!humanityEvidence) {
+    return { claims, model, humanityEvidence: undefined };
+  }
+
+  const { id, updatedAt, expiresAt } = humanityEvidence;
+  return {
+    claims,
+    model,
+    humanityEvidence: { id, updatedAt, expiresAt },
+  };
+}
+
+function requestedClaimsRelyOnHumanity(
+  model: VerificationReadModel,
+  claims: VerificationClaims,
+  requestedClaims?: ResolveClaimsInput["requestedClaims"] | null
+): boolean {
+  const documentCompliance = deriveComplianceFromChecks(
+    model.checks.filter(
+      (check) =>
+        check.checkType !== "sybil_resistant" ||
+        check.source !== "humanity_signal"
+    ),
+    model.compliance.identity.method,
+    model.compliance.policy.birthYearOffset,
+    false
+  );
+  const documentClaims = mapComplianceToClaims(documentCompliance);
+  return Object.entries(documentClaims).some(
+    ([name, value]) =>
+      claims[name] !== value &&
+      (!requestedClaims || requestedClaims.some((claim) => claim.name === name))
+  );
+}
+
+export async function resolveCredentialExpiry({
+  userId,
+  issuanceContext,
+  statusListId,
+  statusListIndex,
+}: {
+  userId: string;
+  issuanceContext: unknown;
+  statusListId: string;
+  statusListIndex: number;
+}): Promise<Date> {
+  const parsed = credentialIssuanceContextSchema.safeParse(issuanceContext);
+  if (!parsed.success) {
+    return new Date(0);
+  }
+
+  const context = parsed.data;
+  const evidence = currentCredentialEvidence(
+    await loadVerificationReadModel(userId)
+  );
+  if (
+    !evidence ||
+    evidence.context.verificationId !== context.verificationId ||
+    evidence.context.evidenceRevision !== context.evidenceRevision
+  ) {
+    return new Date(0);
+  }
+  const dependencyRecorded = await bindCredentialEvidence({
+    userId,
+    documentEvidence: {
+      verificationId: context.verificationId,
+      expiresAt: evidence.expiresAt,
+    },
+    humanityEvidence: context.humanityEvidence,
+    statusListId,
+    statusListIndex,
+  });
+  if (!dependencyRecorded) {
+    return new Date(0);
+  }
+
+  const expiryCap = floorCredentialExpiry(
+    evidence.expiresAt,
+    context.humanityEvidence?.expiresAt
+  );
+  return new Date(expiryCap * 1000);
 }
 
 export async function buildOidcVerifiedClaims(userId: string): Promise<{

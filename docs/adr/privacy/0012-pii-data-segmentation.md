@@ -22,7 +22,7 @@ Similarly, `country_code` was FHE-encrypted, but nationality is static — it do
 
 ### 1. Profile secret as the PII source of truth
 
-All extracted PII is stored in a credential-encrypted profile secret (`profile_v1`) immediately after document OCR. The credential material (passkey PRF, OPAQUE export key, or wallet signature) is cached from the FHE enrollment step that precedes verification.
+All extracted PII is stored in a credential-encrypted profile secret (`profile_v1`) immediately after document OCR. The credential material (passkey PRF, OPAQUE export key, or recovery key) is cached from the FHE enrollment step that precedes verification.
 
 The profile secret contains: `fullName`, `firstName`, `lastName`, `dateOfBirth`, `documentNumber`, `documentType`, `documentOrigin`, `nationality`, `nationalityCode`, `userSalt`.
 

@@ -8,8 +8,8 @@ Next.js 16 and React 19.
 This is the main web application for Zentity, providing:
 
 - **Sign-up** — 2-step wizard (email optional → account creation) with three
-  authentication methods: passkeys, OPAQUE passwords, or wallet signatures
-  (Sign-In with Ethereum)
+  authentication methods: passkeys, OPAQUE passwords, or wallets (Sign-In with
+  Ethereum)
 - **Verification preflight** — FHE key enrollment is performed when users start
   verification
 - **Dashboard verification** — Document upload + liveness + proof generation
@@ -159,7 +159,9 @@ Hardhat node on port `8545` from the contracts repository
 `web3-hardhat` project (`E2E_RUN_WEB3=true`) uses. The Hardhat FHEVM plugin requires port
 `8545` for its `localhost` network. `hardhat-workflow.spec.ts` signs and sends
 transactions through an injected Hardhat test wallet, so it needs no browser
-extension.
+extension. Start the [FHE service](../fhe/README.md#run-locally) before running
+`web3-hardhat`. The fixture registers a vault through the running web app, which
+uses `FHE_SERVICE_URL` and the shared `INTERNAL_SERVICE_TOKEN`.
 
 `metamask-hardhat.spec.ts` in the same project connects, signs, and sends a
 transaction through the real MetaMask extension against that node, and
@@ -303,7 +305,7 @@ Zentity stores privacy-preserving artifacts across multiple tables:
 - **signed_claims** — server-signed OCR/liveness/face match claims
 - **attestation_evidence** — policy_hash + proof_set_hash for audits
 - **encrypted_secrets** — passkey-wrapped secrets (FHE keys, profile data)
-- **secret_wrappers** — vault key wrappers per unlocking credential (passkey, password, wallet, recovery key) on the root secret; one vault-key wrapper on every other secret
+- **secret_wrappers** — vault key wrappers per unlocking credential (passkey, password, or recovery key) on the root secret; one vault-key wrapper on every other secret
 - **passkey** — WebAuthn credential metadata (better-auth)
 
 Important: proofs are bound to server-signed claims + document hash, but not yet

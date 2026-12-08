@@ -25,6 +25,13 @@ export const env = createEnv({
       .string()
       .default("http://localhost:3000")
       .transform((s) => s.replace(TRAILING_SLASHES, "")),
+    PQ_SIGNING_ENABLED: z
+      .stringbool({
+        truthy: ["true", "1"],
+        falsy: ["false", "0"],
+        case: "sensitive",
+      })
+      .default(false),
 
     // Derives the one DPoP key that binds every Zentity sign-in token. It
     // must outlive the stored tokens and differ from ZPAY_DPOP_KEY_SEED.
@@ -60,7 +67,8 @@ export const env = createEnv({
     DATABASE_URL: z.string().default("file:./.data/demo-rp.db"),
     DATABASE_AUTH_TOKEN: z.string().optional(),
 
-    OIDC4VCI_WALLET_CLIENT_ID: z.string().default("zentity-wallet"),
+    OIDC4VCI_WALLET_CLIENT_ID: z.string().optional(),
+    OIDC4VCI_WALLET_CLIENT_SECRET: z.string().optional(),
     VERIFIER_CERT_PATH: z.string().default(".data/certs/"),
     VERIFIER_LEAF_PEM: z.string().optional(),
     VERIFIER_CA_PEM: z.string().optional(),
@@ -89,6 +97,7 @@ export const env = createEnv({
     NODE_ENV: process.env.NODE_ENV,
     BETTER_AUTH_SECRET: process.env.BETTER_AUTH_SECRET,
     ZENTITY_URL: process.env.ZENTITY_URL,
+    PQ_SIGNING_ENABLED: process.env.PQ_SIGNING_ENABLED,
     OAUTH_DPOP_KEY_SEED: process.env.OAUTH_DPOP_KEY_SEED,
     ZPAY_URL: process.env.ZPAY_URL,
     ZPAY_PAYEE_ID: process.env.ZPAY_PAYEE_ID,
@@ -97,6 +106,7 @@ export const env = createEnv({
     DATABASE_URL: process.env.DATABASE_URL,
     DATABASE_AUTH_TOKEN: process.env.DATABASE_AUTH_TOKEN,
     OIDC4VCI_WALLET_CLIENT_ID: process.env.OIDC4VCI_WALLET_CLIENT_ID,
+    OIDC4VCI_WALLET_CLIENT_SECRET: process.env.OIDC4VCI_WALLET_CLIENT_SECRET,
     VERIFIER_CERT_PATH: process.env.VERIFIER_CERT_PATH,
     VERIFIER_LEAF_PEM: process.env.VERIFIER_LEAF_PEM,
     VERIFIER_CA_PEM: process.env.VERIFIER_CA_PEM,

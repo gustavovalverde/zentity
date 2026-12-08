@@ -374,7 +374,7 @@ export function TransparencySection({
               </h4>
               <p className="mb-2 text-muted-foreground text-xs">
                 Encrypted profile fields are stored and can only be unlocked
-                with your sign-in method (passkey, password, or wallet).
+                with your passkey, password, or recovery key.
               </p>
               <div className="flex flex-wrap gap-2">
                 {NEVER_STORED_ITEMS.map((item) => (

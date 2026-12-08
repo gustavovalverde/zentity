@@ -1,8 +1,9 @@
 import "server-only";
 
+import { queueAfterTransactionHook } from "@better-auth/core/context";
 import { and, eq } from "drizzle-orm";
 
-import { db } from "@/lib/db/connection";
+import { type DbExecutor, db } from "@/lib/db/connection";
 import { pairwiseSubjects } from "@/lib/db/schema/oauth-provider";
 
 type PairwiseSubjectType = "user";
@@ -23,7 +24,9 @@ interface ResolvePairwiseSubjectIdOptions {
 export async function upsertPairwiseSubjectIndex(
   entry: PairwiseSubjectIndexEntry
 ): Promise<void> {
-  await db.insert(pairwiseSubjects).values(entry).onConflictDoNothing().run();
+  await queueAfterTransactionHook(async () => {
+    await db.insert(pairwiseSubjects).values(entry).onConflictDoNothing().run();
+  });
 }
 
 export async function resolvePairwiseSubjectId(
@@ -47,9 +50,10 @@ export async function resolvePairwiseSubjectId(
 
 /** Removes the user's pairwise rows. */
 export async function deletePairwiseSubjectsForUser(
-  userId: string
+  userId: string,
+  executor: DbExecutor = db
 ): Promise<void> {
-  await db
+  await executor
     .delete(pairwiseSubjects)
     .where(
       and(

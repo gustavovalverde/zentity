@@ -26,6 +26,8 @@ import {
 } from "@/lib/db/schema/oauth-provider";
 import { postToPublicUrl } from "@/lib/http/outbound-post";
 
+import { currentVerificationStatus } from "./freshness-deadline";
+
 const RP_VALIDITY_EVENT_URI = "https://zentity.xyz/events/validity-change";
 const RP_NOTICE_EXPIRY_SECONDS = 5 * 60;
 const RP_NOTICE_JWT_TYP = "secevent+jwt";
@@ -222,6 +224,6 @@ export async function getRpValidityState(args: {
     eventKind: latestEvent?.eventKind ?? null,
     occurredAt: latestEvent?.createdAt ?? null,
     reason: latestEvent?.reason ?? null,
-    validityStatus: snapshot?.validityStatus ?? "pending",
+    validityStatus: currentVerificationStatus(snapshot),
   };
 }

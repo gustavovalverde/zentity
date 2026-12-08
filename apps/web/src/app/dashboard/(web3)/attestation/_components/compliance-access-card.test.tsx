@@ -86,8 +86,7 @@ describe("ComplianceAccessCard", () => {
       screen.getByRole("button", { name: "Grant Compliance Access" })
     );
 
-    // biome-ignore lint/suspicious/noBitwiseOperators: attribute bitmask is intentional in the contract call.
-    const attributeMask = ATTR.COMPLIANCE | ATTR.BLACKLIST;
+    const attributeMask = ATTR.ALL;
 
     await waitFor(() => {
       expect(wagmiMocks.writeContractAsync).toHaveBeenCalledWith(
@@ -121,8 +120,6 @@ describe("ComplianceAccessCard", () => {
 
     expect(optionValues).toEqual([
       String(Purpose.COMPLIANCE_CHECK),
-      String(Purpose.AGE_VERIFICATION),
-      String(Purpose.NATIONALITY_CHECK),
       String(Purpose.TRANSFER_GATING),
       String(Purpose.AUDIT),
     ]);

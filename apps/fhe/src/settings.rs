@@ -16,14 +16,6 @@ fn env_trim(name: &str) -> String {
     env::var(name).unwrap_or_default().trim().to_string()
 }
 
-fn env_lower(name: &str) -> String {
-    env_trim(name).to_lowercase()
-}
-
-fn is_truthy(value: &str) -> bool {
-    matches!(value.trim(), "1" | "true" | "yes")
-}
-
 #[derive(Clone, Debug)]
 pub struct Settings {
     port: u16,
@@ -31,7 +23,7 @@ pub struct Settings {
     body_limit_mb: usize,
     body_limit_bytes: usize,
     internal_token: Option<String>,
-    internal_token_required: bool,
+    reservation_secret: String,
     concurrency_limit: usize,
     cpu_concurrency_limit: usize,
     request_timeout_ms: u64,
@@ -39,22 +31,8 @@ pub struct Settings {
 
 impl Settings {
     pub fn from_env() -> Self {
-        let internal_token = env_trim("INTERNAL_SERVICE_TOKEN");
-        let internal_token = if internal_token.is_empty() {
-            None
-        } else {
-            Some(internal_token)
-        };
-
-        let node_env = env_lower("NODE_ENV");
-        let app_env = env_lower("APP_ENV");
-        let rust_env = env_lower("RUST_ENV");
-        let is_production = matches!(node_env.as_str(), "production")
-            || matches!(app_env.as_str(), "production")
-            || matches!(rust_env.as_str(), "production");
-
-        let internal_token_required =
-            is_production || is_truthy(&env_lower("INTERNAL_SERVICE_TOKEN_REQUIRED"));
+        let internal_token = env::var("INTERNAL_SERVICE_TOKEN").ok();
+        let reservation_secret = env::var("FHE_RESERVATION_SECRET").unwrap_or_default();
 
         let port = env_trim("PORT").parse::<u16>().unwrap_or(DEFAULT_PORT);
         let host = env_trim("HOST")
@@ -88,7 +66,7 @@ impl Settings {
             body_limit_mb,
             body_limit_bytes,
             internal_token,
-            internal_token_required,
+            reservation_secret,
             concurrency_limit,
             cpu_concurrency_limit,
             request_timeout_ms,
@@ -102,7 +80,7 @@ impl Settings {
             body_limit_mb: DEFAULT_BODY_LIMIT_MB,
             body_limit_bytes: DEFAULT_BODY_LIMIT_MB.saturating_mul(1024 * 1024),
             internal_token: None,
-            internal_token_required: false,
+            reservation_secret: "test-fhe-reservation-secret-distinct-from-auth".to_string(),
             concurrency_limit: 32,
             cpu_concurrency_limit: 32,
             request_timeout_ms: DEFAULT_TEST_TIMEOUT_MS,
@@ -110,10 +88,18 @@ impl Settings {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.internal_token_required && self.internal_token.is_none() {
-            return Err("INTERNAL_SERVICE_TOKEN is required in production. \
-Set INTERNAL_SERVICE_TOKEN or INTERNAL_SERVICE_TOKEN_REQUIRED=0."
-                .to_string());
+        let Some(token) = self.internal_token.as_deref() else {
+            return Err("INTERNAL_SERVICE_TOKEN is required.".to_string());
+        };
+        if token.is_empty() || token != token.trim() {
+            return Err(
+                "INTERNAL_SERVICE_TOKEN must be nonempty and have no surrounding whitespace."
+                    .to_string(),
+            );
+        }
+        let secret = &self.reservation_secret;
+        if secret.len() < 32 || secret != secret.trim() || secret == token {
+            return Err("FHE_RESERVATION_SECRET must have at least 32 bytes, have no surrounding whitespace, and differ from INTERNAL_SERVICE_TOKEN.".to_string());
         }
         Ok(())
     }
@@ -124,6 +110,10 @@ Set INTERNAL_SERVICE_TOKEN or INTERNAL_SERVICE_TOKEN_REQUIRED=0."
 
     pub fn internal_token(&self) -> Option<String> {
         self.internal_token.clone()
+    }
+
+    pub fn reservation_secret(&self) -> String {
+        self.reservation_secret.clone()
     }
 
     pub fn body_limit_bytes(&self) -> usize {
@@ -160,5 +150,29 @@ Set INTERNAL_SERVICE_TOKEN or INTERNAL_SERVICE_TOKEN_REQUIRED=0."
 
     pub fn request_timeout(&self) -> Duration {
         Duration::from_millis(self.request_timeout_ms)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Settings;
+
+    #[test]
+    fn rejects_missing_shared_or_padded_secrets() {
+        let token = "test-transport-bearer-secret-for-settings";
+        let mut settings = Settings::for_tests();
+        assert!(settings.validate().is_err());
+
+        settings = settings.with_internal_token(Some(format!(" {token}")));
+        assert!(settings.validate().is_err());
+
+        settings = settings.with_internal_token(Some(token.to_string()));
+        assert!(settings.validate().is_ok());
+
+        let valid_secret = settings.reservation_secret.clone();
+        for secret in [String::new(), token.to_string(), format!("{valid_secret} ")] {
+            settings.reservation_secret = secret;
+            assert!(settings.validate().is_err());
+        }
     }
 }

@@ -24,7 +24,7 @@ import {
 
 /**
  * Context for identity binding proof generation.
- * Provided when auth material is available (passkey PRF, OPAQUE export key, or wallet signature).
+ * Provided when the vault key is available (unlocked by passkey PRF, OPAQUE export key, or recovery key).
  */
 export interface BindingContext {
   /** Result from deriveBindingSecret() */

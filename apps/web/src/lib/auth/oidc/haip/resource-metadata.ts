@@ -63,6 +63,9 @@ export function getProtectedResourceAudiences(
         dpopBoundAccessTokensRequired: true,
       };
     }
+    if (identifier === normalizeResource(config.oidc4vciCredentialAudience)) {
+      return { identifier, accessTokenFormat: "jwt" };
+    }
     return identifier === app
       ? { identifier, accessTokenFormat: "opaque" }
       : identifier;
@@ -91,16 +94,14 @@ export function refuseWalletAudience(...values: unknown[]): void {
   }
 }
 
+export const oidc4vciCredentialAudience = `${getAuthIssuer()}/oidc4vci/credential`;
+
 const zentityOrigins = [
   normalizeResource(env.NEXT_PUBLIC_APP_URL),
   normalizeResource(getAuthIssuer()),
 ];
 
-/**
- * Whether a resource indicator names an endpoint Zentity serves itself. User
- * access tokens for these endpoints are opaque reference tokens (ADR
- * privacy/0015).
- */
+/** Whether the resource names an endpoint Zentity serves itself. */
 export function isZentityHostedResource(resource: string): boolean {
   const normalized = normalizeResource(resource);
   return zentityOrigins.some(
@@ -112,10 +113,10 @@ export function isZentityHostedResource(resource: string): boolean {
  * Prepares the resource indicators of a user token request: each one takes the
  * registered form (no trailing slash, so `https://mcp.example/` names
  * `https://mcp.example`), and Zentity-hosted ones are dropped so the OAuth
- * provider issues an opaque token for them. A JWT access token names at most
- * one audience outside Zentity, because its subject is pairwise for that
- * audience (RFC 8707 §2). The wallet audience is refused unless the caller
- * allows it.
+ * provider issues an opaque token for them. The credential audience keeps
+ * its resource indicator and uses JWTs. A JWT access token names at most one
+ * audience outside Zentity because its subject is pairwise for that audience
+ * (RFC 8707 §2). The wallet audience is refused unless the caller allows it.
  */
 export function normalizeUserTokenResources(
   params: Record<string, unknown>,
@@ -125,23 +126,31 @@ export function normalizeUserTokenResources(
   if (!options.allowWalletAudience) {
     refuseWalletAudience(resource);
   }
-  const external = [
+  const tokenResources = [
     ...new Set(
       (Array.isArray(resource) ? resource : [resource])
         .filter((value): value is string => typeof value === "string")
         .map(normalizeResource)
-        .filter((value) => !isZentityHostedResource(value))
+        .filter(
+          (value) =>
+            value === oidc4vciCredentialAudience ||
+            !isZentityHostedResource(value)
+        )
     ),
   ];
-  if (external.length > 1) {
+  if (
+    tokenResources.filter((value) => !isZentityHostedResource(value)).length > 1
+  ) {
     throw new APIError("BAD_REQUEST", {
       error: "invalid_target",
       error_description: "request one resource outside Zentity per token",
     });
   }
-  if (external.length === 0) {
+  if (tokenResources.length === 0) {
     Reflect.deleteProperty(params, "resource");
   } else {
-    params.resource = Array.isArray(resource) ? external : external[0];
+    params.resource = Array.isArray(resource)
+      ? tokenResources
+      : tokenResources[0];
   }
 }

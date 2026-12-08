@@ -5,10 +5,10 @@
  *
  * The vault is the set of a user's encrypted secrets. The root secret's DEK
  * (the vault key) is wrapped once per unlocking credential: passkey PRF,
- * OPAQUE export key, wallet EIP-712 signature, or recovery key. Every other
- * secret's DEK is wrapped under a KEK derived from the vault key, so any
- * unlocking credential opens every secret, including ones stored after the
- * credential was added.
+ * OPAQUE export key, or recovery key. A wallet only signs in; it never opens
+ * the vault. Every other secret's DEK is wrapped under a KEK derived from the
+ * vault key, so any unlocking credential opens every secret, including ones
+ * stored after the credential was added.
  *
  * Credential material is NEVER cached — each operation prompts for fresh material.
  */
@@ -40,17 +40,13 @@ import {
   deriveKekFromPrf,
   deriveKekFromRecoveryKey,
   deriveKekFromVaultKey,
-  deriveKekFromWalletSignature,
   deriveRecoveryKeyVerifier,
 } from "@/lib/privacy/credentials/derivation";
-import {
-  getWalletCredentialId,
-  WALLET_CREDENTIAL_PREFIX,
-} from "@/lib/privacy/credentials/wallet";
 import { unwrapDek, wrapDek } from "@/lib/privacy/credentials/wrap";
 import {
   base64ToBytes,
   bytesToBase64,
+  bytesToBase64Url,
   sha256Hex,
 } from "@/lib/privacy/primitives/symmetric";
 import { trpc } from "@/lib/trpc/client";
@@ -64,6 +60,11 @@ import {
 } from "./catalog";
 import { decryptWithDek, encryptWithDek, generateDek } from "./envelope";
 import { downloadSecretBlob, uploadSecretBlob } from "./storage";
+import {
+  deriveVaultSigningSeed,
+  signWrapperChange,
+  vaultSigningPublicKey,
+} from "./wrapper-proof";
 
 export type { EnrollmentCredential } from "./catalog";
 
@@ -79,12 +80,10 @@ export type VaultCredentialMaterial =
       prfOutput: Uint8Array;
       prfSalt: Uint8Array;
     }
-  | { type: "opaque"; exportKey: Uint8Array }
   | {
-      type: "wallet";
-      address: string;
-      chainId: number;
-      signatureBytes: Uint8Array;
+      type: "opaque";
+      exportKey: Uint8Array;
+      credentialVersion?: string | undefined;
     }
   | { type: "recovery_key"; recoveryKey: Uint8Array };
 
@@ -114,25 +113,29 @@ export interface VaultKey {
   secretId: string;
   unlockedWith: string;
   userId: string;
+  wrapperVersion?: number | undefined;
 }
 
 interface SecretWrapper {
   credentialId: string;
+  credentialVersion?: string | null;
   prfSalt?: string | null;
   wrappedDek: string;
 }
 
 interface SecretBundle {
   secret: {
-    blobHash: string | null;
-    blobRef: string | null;
+    blobHash: string;
+    fheBundleFingerprint: string | null;
     id: string;
     metadata: Record<string, unknown> | null;
+    wrapperVersion: number;
   } | null;
   wrappers: SecretWrapper[];
 }
 
 interface SecretLoadResult {
+  bundleFingerprint: string | null;
   envelopeFormat: EnvelopeFormat;
   metadata: Record<string, unknown> | null;
   plaintext: Uint8Array;
@@ -222,8 +225,6 @@ function vaultCredentialId(material: VaultCredentialMaterial): string {
       return material.credentialId;
     case "opaque":
       return OPAQUE_CREDENTIAL_ID;
-    case "wallet":
-      return getWalletCredentialId(material);
     case "recovery_key":
       return RECOVERY_KEY_CREDENTIAL_ID;
     default: {
@@ -251,8 +252,6 @@ function deriveCredentialKek(
       );
     case "opaque":
       return deriveKekFromOpaqueExport(material.exportKey, userId);
-    case "wallet":
-      return deriveKekFromWalletSignature(material.signatureBytes, userId);
     case "recovery_key":
       return deriveKekFromRecoveryKey(material.recoveryKey, userId);
     default: {
@@ -260,6 +259,24 @@ function deriveCredentialKek(
       throw new Error("Unknown credential type");
     }
   }
+}
+
+/**
+ * What the server keeps to check a recovery key in an account recovery
+ * (`/recovery-key/verify`), for the wrapper of a recovery key.
+ */
+async function recoveryKeyVerifierHash(
+  material: VaultCredentialMaterial,
+  userId: string
+): Promise<{ verifierHash: string } | Record<string, never>> {
+  if (material.type !== "recovery_key") {
+    return {};
+  }
+  return {
+    verifierHash: await sha256Hex(
+      await deriveRecoveryKeyVerifier(material.recoveryKey, userId)
+    ),
+  };
 }
 
 async function wrapForCredential(
@@ -284,10 +301,11 @@ async function unwrapForCredential(
   });
 }
 
+export class VaultCredentialMismatchError extends Error {}
+
 const MISMATCH_MESSAGES: Record<VaultCredentialMaterial["type"], string> = {
   passkey: "This passkey can't open your encrypted data.",
   opaque: "This password can't open your encrypted data.",
-  wallet: "This wallet signature can't open your encrypted data.",
   recovery_key:
     "This recovery key doesn't match your account. Check the words and try again.",
 };
@@ -304,13 +322,15 @@ export function materialFromEnrollment(
         prfSalt: credential.context.prfSalt,
       };
     case "opaque":
-      return { type: "opaque", exportKey: credential.context.exportKey };
-    case "wallet":
       return {
-        type: "wallet",
-        address: credential.context.address,
-        chainId: credential.context.chainId,
-        signatureBytes: credential.context.signatureBytes,
+        type: "opaque",
+        exportKey: credential.context.exportKey,
+        credentialVersion: credential.context.credentialVersion,
+      };
+    case "recovery_key":
+      return {
+        type: "recovery_key",
+        recoveryKey: credential.context.recoveryKey,
       };
     default: {
       const _exhaustive: never = credential;
@@ -367,7 +387,7 @@ export async function unlockVaultKey(
   const credentialId = vaultCredentialId(material);
   const wrapper = bundle.wrappers.find((w) => w.credentialId === credentialId);
   if (!wrapper) {
-    throw new Error(MISMATCH_MESSAGES[material.type]);
+    throw new VaultCredentialMismatchError(MISMATCH_MESSAGES[material.type]);
   }
 
   let key: Uint8Array;
@@ -378,7 +398,7 @@ export async function unlockVaultKey(
       wrappedDek: wrapper.wrappedDek,
     });
   } catch {
-    throw new Error(MISMATCH_MESSAGES[material.type]);
+    throw new VaultCredentialMismatchError(MISMATCH_MESSAGES[material.type]);
   }
 
   return {
@@ -386,6 +406,108 @@ export async function unlockVaultKey(
     secretId: bundle.secret.id,
     unlockedWith: credentialId,
     userId,
+    wrapperVersion: bundle.secret.wrapperVersion,
+  };
+}
+
+export async function preparePasswordVaultWrapper(
+  vault: Pick<VaultKey, "key" | "secretId" | "userId" | "wrapperVersion">,
+  currentCredentialVersion: string,
+  exportKey: Uint8Array,
+  replacementRegistrationDigest: string
+) {
+  const { secretId, userId, key } = vault;
+  const wrappedDek = await wrapForCredential(
+    { type: "opaque", exportKey },
+    {
+      secretId,
+      userId,
+      dek: key,
+    }
+  );
+  const proof = await signWrapperChange(
+    await deriveVaultSigningSeed(key, secretId),
+    {
+      secretId,
+      userId,
+      credentialId: OPAQUE_CREDENTIAL_ID,
+      kekSource: "opaque",
+      wrappedDek,
+      replacementRegistrationDigest,
+    },
+    {
+      expectedVersion: vault.wrapperVersion ?? 0,
+      credentialVersion: currentCredentialVersion,
+    }
+  );
+  return { secretId, wrappedDek, proof };
+}
+
+export async function openVaultForPasswordChange(
+  oldExportKey: Uint8Array,
+  credentialVersion: string
+) {
+  const bundle = await getSecretBundle(VAULT_ROOT_SECRET_TYPE);
+  if (
+    !bundle.wrappers.some(
+      (wrapper) => wrapper.credentialId === OPAQUE_CREDENTIAL_ID
+    )
+  ) {
+    return;
+  }
+  const vault = await unlockVaultKey({
+    type: "opaque",
+    exportKey: oldExportKey,
+    credentialVersion,
+  });
+  if (!vault) {
+    throw new Error("Your vault changed. Please try again.");
+  }
+  return (newExportKey: Uint8Array, nextVersion: string) =>
+    preparePasswordVaultWrapper(
+      vault,
+      credentialVersion,
+      newExportKey,
+      nextVersion
+    );
+}
+
+export async function rewrapVaultForPasswordReset(
+  vault: import("@/lib/auth/opaque/client").PasswordResetVault,
+  recoveryKey: Uint8Array,
+  exportKey: Uint8Array,
+  replacementRegistrationDigest: string
+) {
+  if (!vault.recoveryWrappedDek) {
+    throw new Error(
+      "A connected recovery key is required to reset this password."
+    );
+  }
+  const { secretId, userId } = vault;
+  let key: Uint8Array;
+  try {
+    key = await unwrapForCredential(
+      { type: "recovery_key", recoveryKey },
+      {
+        secretId,
+        userId,
+        wrappedDek: vault.recoveryWrappedDek,
+      }
+    );
+  } catch {
+    throw new Error("This recovery key can't open your encrypted data.");
+  }
+  const wrapper = await preparePasswordVaultWrapper(
+    { ...vault, key },
+    vault.credentialVersion,
+    exportKey,
+    replacementRegistrationDigest
+  );
+  return {
+    ...wrapper,
+    recoveryKeyVerifier: bytesToBase64Url(
+      await deriveRecoveryKeyVerifier(recoveryKey, userId)
+    ),
   };
 }
 
@@ -402,8 +524,12 @@ function resolveEnvelopeFormat(
   label: string
 ): EnvelopeFormat {
   const storedFormat = readEnvelopeFormat(metadata);
+  if (!storedFormat) {
+    throw new Error(
+      `Missing envelope format metadata. Please re-secure your ${label}.`
+    );
+  }
   if (
-    storedFormat &&
     options.expectedEnvelopeFormat &&
     storedFormat !== options.expectedEnvelopeFormat
   ) {
@@ -412,13 +538,7 @@ function resolveEnvelopeFormat(
     );
   }
 
-  const envelopeFormat = storedFormat ?? options.expectedEnvelopeFormat;
-  if (!envelopeFormat) {
-    throw new Error(
-      `Missing envelope format metadata. Please re-secure your ${label}.`
-    );
-  }
-  return envelopeFormat;
+  return storedFormat;
 }
 
 async function resolveSecretDek(
@@ -456,7 +576,7 @@ async function resolveSecretDek(
 /**
  * Decrypt one vault secret with an unlocked vault key.
  */
-async function openVaultSecret(
+export async function loadSecretWithVaultKey(
   vaultKey: VaultKey,
   options: SecretReadOptions
 ): Promise<SecretLoadResult | null> {
@@ -467,10 +587,6 @@ async function openVaultSecret(
   }
 
   const label = options.secretLabel ?? "secret";
-  if (!secret.blobRef) {
-    throw new Error(`Encrypted ${label} blob is missing.`);
-  }
-
   const envelopeFormat = resolveEnvelopeFormat(secret.metadata, options, label);
   const dek = await resolveSecretDek(
     vaultKey,
@@ -494,6 +610,7 @@ async function openVaultSecret(
     secretId: secret.id,
     plaintext,
     metadata: secret.metadata,
+    bundleFingerprint: secret.fheBundleFingerprint,
     envelopeFormat,
   };
 }
@@ -502,22 +619,45 @@ async function openVaultSecret(
  * Store a secret. The root secret is wrapped for the given credential; any
  * other secret is wrapped under the vault key, which the credential unlocks.
  */
+function credentialVersionForMaterial(
+  material: VaultCredentialMaterial
+): string {
+  const version =
+    material.type === "opaque"
+      ? material.credentialVersion
+      : vaultCredentialId(material);
+  if (!version) {
+    throw new Error(
+      "Verify your current password before connecting it to your vault."
+    );
+  }
+  return version;
+}
+
 export async function storeSecretWithCredential(params: {
   secretType: SecretType;
   plaintext: Uint8Array;
   credential: EnrollmentCredential;
   envelopeFormat: EnvelopeFormat;
   metadata?: Record<string, unknown> | null | undefined;
+  bundleFingerprint?: string | undefined;
 }): Promise<{ secretId: string; envelopeFormat: EnvelopeFormat }> {
   const material = materialFromEnrollment(params.credential);
   const userId = params.credential.context.userId;
   const secretId = crypto.randomUUID();
   const dek = generateDek();
 
+  let vaultRootId: string | undefined;
+  let credentialBindingCommitment: string | undefined;
+  let rootPublicKey: string | undefined;
+  let seed: string;
+  let expectedVersion: number;
+  let credentialVersion: string;
   let wrapper: {
     credentialId: string;
     kekSource: UnlockingKekSource | "vault";
     prfSalt?: string;
+    verifierHash?: string;
     wrappedDek: string;
   };
 
@@ -529,12 +669,28 @@ export async function storeSecretWithCredential(params: {
       ...(material.type === "passkey"
         ? { prfSalt: bytesToBase64(material.prfSalt) }
         : {}),
+      ...(await recoveryKeyVerifierHash(material, userId)),
     };
+    seed = await deriveVaultSigningSeed(dek, secretId);
+    rootPublicKey = await vaultSigningPublicKey(seed);
+    expectedVersion = 0;
+    credentialVersion = credentialVersionForMaterial(material);
+    const { deriveVaultBindingCommitment } = await import(
+      "@/lib/privacy/zk/prove"
+    );
+    credentialBindingCommitment = await deriveVaultBindingCommitment({
+      key: dek,
+      userId,
+    });
   } else {
     const vaultKey = await unlockVaultKey(material, { userId });
     if (!vaultKey) {
       throw new Error("Set up your encryption keys before saving this data.");
     }
+    vaultRootId = vaultKey.secretId;
+    seed = await deriveVaultSigningSeed(vaultKey.key, vaultRootId);
+    expectedVersion = vaultKey.wrapperVersion ?? 0;
+    credentialVersion = vaultRootId;
     const kek = await deriveKekFromVaultKey(vaultKey.key, userId);
     wrapper = {
       credentialId: VAULT_KEY_CREDENTIAL_ID,
@@ -563,20 +719,28 @@ export async function storeSecretWithCredential(params: {
     payload: envelope.encryptedBlob,
   });
 
-  // Replacing the vault root of a passkey account needs a passkey sign-in.
+  const write = {
+    secretId,
+    vaultRootId,
+    secretType: params.secretType,
+    ...blobMetadata,
+    ...wrapper,
+    credentialBindingCommitment,
+    vaultSigningPublicKey: rootPublicKey,
+    bundleFingerprint: params.bundleFingerprint,
+    metadata: {
+      ...params.metadata,
+      [ENVELOPE_FORMAT_METADATA_KEY]: params.envelopeFormat,
+    },
+  };
+  const proof = await signWrapperChange(
+    seed,
+    { ...write, userId, rootId: vaultRootId },
+    { expectedVersion, credentialVersion }
+  );
+
   await withPasskeyConfirmation(() =>
-    trpc.secrets.storeSecret.mutate({
-      secretId,
-      secretType: params.secretType,
-      blobRef: blobMetadata.blobRef,
-      blobHash: blobMetadata.blobHash,
-      blobSize: blobMetadata.blobSize,
-      ...wrapper,
-      metadata: {
-        ...params.metadata,
-        [ENVELOPE_FORMAT_METADATA_KEY]: params.envelopeFormat,
-      },
-    })
+    trpc.secrets.storeSecret.mutate({ ...write, proof })
   );
 
   return { secretId, envelopeFormat: params.envelopeFormat };
@@ -584,7 +748,7 @@ export async function storeSecretWithCredential(params: {
 
 /**
  * Load a secret, prompting for a passkey when the vault has passkey
- * wrappers. OPAQUE/wallet-only vaults throw requesting re-authentication
+ * wrappers. Password and recovery key vaults throw asking for that credential
  * (credential material is never cached).
  */
 export async function loadSecret(
@@ -607,23 +771,19 @@ export async function loadSecret(
       },
       { userId: params.userId }
     );
-    return vaultKey ? openVaultSecret(vaultKey, params) : null;
-  }
-
-  if (
-    root.wrappers.some((w) =>
-      w.credentialId.startsWith(WALLET_CREDENTIAL_PREFIX)
-    )
-  ) {
-    throw new Error(
-      `Please sign the key access request with your wallet to access your ${label}.`
-    );
+    return vaultKey ? loadSecretWithVaultKey(vaultKey, params) : null;
   }
 
   if (root.wrappers.some((w) => w.credentialId === OPAQUE_CREDENTIAL_ID)) {
     throw new Error(
       `Please sign in again to access your ${label}. Your session key has expired.`
     );
+  }
+
+  if (
+    root.wrappers.some((w) => w.credentialId === RECOVERY_KEY_CREDENTIAL_ID)
+  ) {
+    throw new Error(`Enter your recovery key to access your ${label}.`);
   }
 
   throw new Error(`No credentials are registered for this ${label}.`);
@@ -641,24 +801,24 @@ export async function loadSecretWithCredential(
   const vaultKey = await unlockVaultKey(params.credential, {
     userId: params.userId,
   });
-  return vaultKey ? openVaultSecret(vaultKey, params) : null;
+  return vaultKey ? loadSecretWithVaultKey(vaultKey, params) : null;
 }
 
 /**
  * Wrap the vault key for another credential. Replaces any existing wrapper
  * for the same credential.
  */
-export async function addVaultCredential(
+export async function prepareVaultCredential(
   vaultKey: VaultKey,
   material: VaultCredentialMaterial
-): Promise<void> {
+) {
   const wrappedDek = await wrapForCredential(material, {
     secretId: vaultKey.secretId,
     userId: vaultKey.userId,
     dek: vaultKey.key,
   });
 
-  await trpc.secrets.addWrapper.mutate({
+  const input = {
     secretId: vaultKey.secretId,
     credentialId: vaultCredentialId(material),
     wrappedDek,
@@ -666,47 +826,92 @@ export async function addVaultCredential(
     ...(material.type === "passkey"
       ? { prfSalt: bytesToBase64(material.prfSalt) }
       : {}),
-    ...(material.type === "recovery_key"
-      ? {
-          verifierHash: await sha256Hex(
-            await deriveRecoveryKeyVerifier(
-              material.recoveryKey,
-              vaultKey.userId
-            )
-          ),
-        }
-      : {}),
-  });
-}
-
-/**
- * Stop a credential from unlocking the vault and revoke its identity binding.
- */
-export async function removeVaultCredential(
-  credentialId: string
-): Promise<void> {
-  await trpc.secrets.removeCredential.mutate({ credentialId });
-}
-
-/**
- * Remove a passkey, and its vault wrapper when it opens the vault. The server
- * refuses both steps under the same recovery factor rule, so the one
- * confirmation runs before either step, and a cancelled confirmation leaves
- * the passkey able to open the vault.
- */
-export async function removePasskey(passkey: {
-  credentialId: string;
-  id: string;
-  opensVault: boolean;
-}) {
-  const result = await withPasskeyConfirmation(async () => {
-    if (passkey.opensVault) {
-      await trpc.secrets.removeCredential.mutate({
-        credentialId: passkey.credentialId,
-      });
+    ...(await recoveryKeyVerifierHash(material, vaultKey.userId)),
+  };
+  const expectedVersion = vaultKey.wrapperVersion ?? 0;
+  const proof = await signWrapperChange(
+    await deriveVaultSigningSeed(vaultKey.key, vaultKey.secretId),
+    { ...input, userId: vaultKey.userId },
+    {
+      expectedVersion,
+      credentialVersion: credentialVersionForMaterial(material),
     }
-    return authClient.passkey.deletePasskey({ id: passkey.id });
-  });
+  );
+  return { ...input, proof };
+}
+
+export async function addVaultCredential(
+  vaultKey: VaultKey,
+  material: VaultCredentialMaterial
+): Promise<void> {
+  const change = await prepareVaultCredential(vaultKey, material);
+  const result = await withPasskeyConfirmation(() =>
+    trpc.secrets.addWrapper.mutate(change)
+  );
+  vaultKey.wrapperVersion = result.wrapperVersion;
+}
+
+/** Stop a credential from unlocking the vault. */
+export async function removeVaultCredential(
+  credentialId: string,
+  vaultKey: VaultKey,
+  deleteCredential?: boolean
+): Promise<void> {
+  const bundle = await getSecretBundle(VAULT_ROOT_SECRET_TYPE);
+  if (
+    !bundle.secret ||
+    bundle.secret.id !== vaultKey.secretId ||
+    bundle.secret.wrapperVersion !== vaultKey.wrapperVersion
+  ) {
+    throw new Error(
+      "Your vault changed. Open it again before removing a credential."
+    );
+  }
+  const wrapper = bundle.wrappers.find(
+    (item) => item.credentialId === credentialId
+  );
+  const proof = await signWrapperChange(
+    await deriveVaultSigningSeed(vaultKey.key, vaultKey.secretId),
+    {
+      secretId: vaultKey.secretId,
+      userId: vaultKey.userId,
+      credentialId,
+      deleteCredential,
+    },
+    {
+      expectedVersion: bundle.secret.wrapperVersion,
+      credentialVersion: wrapper?.credentialVersion ?? credentialId,
+    }
+  );
+  const result = await withPasskeyConfirmation(() =>
+    trpc.secrets.removeCredential.mutate({
+      credentialId,
+      proof,
+      deleteCredential,
+    })
+  );
+  vaultKey.wrapperVersion = result.wrapperVersion;
+}
+
+export async function removePasskey(
+  passkey: {
+    credentialId: string;
+    id: string;
+    opensVault: boolean;
+  },
+  vaultKey?: VaultKey
+) {
+  if (passkey.opensVault) {
+    if (!vaultKey) {
+      throw new Error("Open your encrypted data before removing this passkey.");
+    }
+    await removeVaultCredential(passkey.credentialId, vaultKey, true);
+    forgetPasskeyOnDevice(passkey.credentialId);
+    return { error: null };
+  }
+  const result = await withPasskeyConfirmation(() =>
+    authClient.passkey.deletePasskey({ id: passkey.id })
+  );
   if (!result.error) {
     forgetPasskeyOnDevice(passkey.credentialId);
   }
@@ -745,7 +950,7 @@ export async function verifyVaultCredential(
     if (secretType === VAULT_ROOT_SECRET_TYPE) {
       continue;
     }
-    const result = await openVaultSecret(vaultKey, { secretType });
+    const result = await loadSecretWithVaultKey(vaultKey, { secretType });
     if (result) {
       opened.push(secretType);
     }

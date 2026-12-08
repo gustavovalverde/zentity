@@ -10,6 +10,13 @@ export async function register() {
       );
     }
 
+    if (process.env.NEXT_PHASE !== "phase-production-build") {
+      const { initializePqSigning } = await import(
+        "@/lib/auth/oidc/jwt-signer"
+      );
+      await initializePqSigning();
+    }
+
     const { initTelemetry } = await import("@/lib/observability/telemetry");
     await initTelemetry();
 
@@ -51,11 +58,6 @@ export async function register() {
       "@/lib/privacy/zk/version-check"
     );
     await checkNoirVersions();
-
-    const { ensureWalletClientExists } = await import(
-      "@/lib/auth/oidc/wallet-dcr"
-    );
-    await ensureWalletClientExists();
 
     const { startScheduler } = await import(
       "@/lib/identity/validity/scheduler"

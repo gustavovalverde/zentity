@@ -131,12 +131,10 @@ async function finalizeDraft(draftId: string): Promise<string> {
 
 interface LivenessOrchestratorProps {
   onComplete?: () => void;
-  wallet: { address: string; chainId: number } | null;
 }
 
 export function LivenessOrchestrator({
   onComplete,
-  wallet,
 }: Readonly<LivenessOrchestratorProps>) {
   const router = useRouter();
   const store = useVerificationStore();
@@ -194,7 +192,7 @@ export function LivenessOrchestrator({
         );
       }
 
-      if (authModeInfo.mode === "passkey" && authModeInfo.passkeyCreds) {
+      if (authModeInfo.mode === "passkey") {
         const material = await acquirePasskeyMaterial(
           authModeInfo.passkeyCreds
         );
@@ -207,26 +205,19 @@ export function LivenessOrchestrator({
         setCachedBindingMaterial(material);
         cachedBindingMaterial = material;
       } else {
-        requestBindingAuth(authModeInfo.mode as "opaque" | "wallet");
+        requestBindingAuth(authModeInfo.mode);
         return "pending";
       }
     }
 
-    const outcome = await storeProfileSecretWithMaterial({
+    await storeProfileSecretWithMaterial({
       cachedBindingMaterial,
       profileData: buildProfileSecretDataFromOcrSnapshot(getStoreState()),
       userId,
-      wallet,
     });
 
-    if (outcome !== "stored") {
-      throw new Error(
-        "The credential required to encrypt your identity data is unavailable."
-      );
-    }
-
     return "stored";
-  }, [requestBindingAuth, userId, wallet]);
+  }, [requestBindingAuth, userId]);
 
   /**
    * Execute proof generation with a resolved binding context.
@@ -538,7 +529,6 @@ export function LivenessOrchestrator({
           onSuccess={asyncHandler(handleBindingAuthSuccess)}
           open={bindingAuthOpen}
           userId={userId}
-          wallet={wallet}
         />
       )}
     </div>

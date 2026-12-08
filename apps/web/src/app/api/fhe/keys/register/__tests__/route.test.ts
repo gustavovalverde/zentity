@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import { decode, encode } from "@msgpack/msgpack";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -7,18 +9,20 @@ vi.mock("@/lib/auth/resource-auth", () => ({
 
 const fheMocks = vi.hoisted(() => ({
   registerFheKey: vi.fn(),
+  retireFheKey: vi.fn(),
 }));
 
 vi.mock("@/lib/privacy/fhe/backend", () => fheMocks);
 
 const dbMocks = vi.hoisted(() => ({
-  getEncryptedSecretByUserAndType: vi.fn(),
-  updateEncryptedSecretMetadata: vi.fn(),
+  getVaultEnrollment: vi.fn(),
+  recordVaultFheRegistration: vi.fn(),
 }));
 
 vi.mock("@/lib/db/queries/privacy", () => dbMocks);
 
 import { requireBrowserSession } from "@/lib/auth/resource-auth";
+import { computeFheBundleFingerprint } from "@/lib/privacy/fhe/bundle-fingerprint";
 
 import { POST } from "../route";
 
@@ -44,7 +48,7 @@ describe("fhe keys/register route", () => {
         { status: 401, headers: { "content-type": "application/json" } }
       ),
     } as never);
-    dbMocks.getEncryptedSecretByUserAndType.mockResolvedValue(null);
+    dbMocks.getVaultEnrollment.mockResolvedValue(null);
   });
 
   it("rejects invalid msgpack", async () => {
@@ -64,6 +68,7 @@ describe("fhe keys/register route", () => {
   it("requires non-empty key bytes", async () => {
     authenticate();
     const req = makeRequest({
+      secretId: "root-1",
       serverKey: new Uint8Array([]),
       publicKey: new Uint8Array([1]),
     });
@@ -103,6 +108,7 @@ describe("fhe keys/register route", () => {
 
   it("requires authentication", async () => {
     const req = makeRequest({
+      secretId: "root-1",
       serverKey: new Uint8Array([1]),
       publicKey: new Uint8Array([2]),
     });
@@ -115,17 +121,107 @@ describe("fhe keys/register route", () => {
     expect(fheMocks.registerFheKey).not.toHaveBeenCalled();
   });
 
+  it("rejects public key bytes that differ from the fingerprint declared by the vault", async () => {
+    authenticate();
+    dbMocks.getVaultEnrollment.mockResolvedValue({
+      secretId: "root-1",
+      hasUnlockingWrapper: true,
+      keyId: null,
+      registrationId: "registration-1",
+      bundleFingerprint: "a".repeat(64),
+    });
+    fheMocks.registerFheKey.mockResolvedValue({ keyId: "service-key" });
+    dbMocks.recordVaultFheRegistration.mockResolvedValue("service-key");
+    const response = await POST(
+      makeRequest({
+        secretId: "root-1",
+        serverKey: new Uint8Array([9]),
+        publicKey: new Uint8Array([8]),
+      })
+    );
+
+    expect(response.status).toBe(409);
+    expect(fheMocks.registerFheKey).not.toHaveBeenCalled();
+  });
+
+  it("rejects an evaluation key that differs from the saved bundle", async () => {
+    authenticate();
+    const publicKey = new Uint8Array([8]);
+    const serverKey = new Uint8Array([9]);
+    const registrationId = "9ac5b9c9-a73c-4501-ba1a-6994e83a2039";
+    dbMocks.getVaultEnrollment.mockResolvedValue({
+      secretId: "root-1",
+      hasUnlockingWrapper: true,
+      keyId: null,
+      registrationId,
+      bundleFingerprint: createHash("sha256")
+        .update(createHash("sha256").update(publicKey).digest())
+        .update(createHash("sha256").update(serverKey).digest())
+        .digest("hex"),
+    });
+    fheMocks.registerFheKey.mockResolvedValue({ keyId: registrationId });
+    dbMocks.recordVaultFheRegistration.mockResolvedValue(registrationId);
+    const response = await POST(
+      makeRequest({
+        secretId: "root-1",
+        publicKey,
+        serverKey: new Uint8Array([7]),
+      })
+    );
+
+    expect(response.status).toBe(409);
+    expect(fheMocks.registerFheKey).not.toHaveBeenCalled();
+  });
+
+  it("uses the same service registration ID for concurrent attempts on one root", async () => {
+    authenticate();
+    const publicKey = new Uint8Array([8]);
+    const registrationId = "9ac5b9c9-a73c-4501-ba1a-6994e83a2039";
+    dbMocks.getVaultEnrollment.mockResolvedValue({
+      secretId: "root-1",
+      hasUnlockingWrapper: true,
+      keyId: null,
+      registrationId,
+      bundleFingerprint: await computeFheBundleFingerprint({
+        publicKey,
+        serverKey: new Uint8Array([9]),
+      }),
+    });
+    fheMocks.registerFheKey.mockResolvedValue({ keyId: registrationId });
+    dbMocks.recordVaultFheRegistration.mockResolvedValue(registrationId);
+    const request = () =>
+      makeRequest({
+        secretId: "root-1",
+        serverKey: new Uint8Array([9]),
+        publicKey,
+      });
+    const results = await Promise.all([POST(request()), POST(request())]);
+
+    expect(results.map(({ status }) => status)).toEqual([200, 200]);
+    expect(
+      fheMocks.registerFheKey.mock.calls.map(([args]) => args.keyId)
+    ).toEqual([registrationId, registrationId]);
+  });
+
   it("reuses existing key id for authenticated users", async () => {
     vi.mocked(requireBrowserSession).mockResolvedValue({
       ok: true,
       session: { user: { id: "user-1" } },
     } as never);
-    dbMocks.getEncryptedSecretByUserAndType.mockResolvedValue({
-      metadata: { keyId: "existing-key" },
+    dbMocks.getVaultEnrollment.mockResolvedValue({
+      secretId: "root-1",
+      hasUnlockingWrapper: true,
+      keyId: "existing-key",
+      registrationId: "existing-key",
+      bundleFingerprint: await computeFheBundleFingerprint({
+        publicKey: new Uint8Array([2]),
+        serverKey: new Uint8Array([1]),
+      }),
     });
 
     const response = await POST(
       makeRequest({
+        secretId: "root-1",
         serverKey: new Uint8Array([1]),
         publicKey: new Uint8Array([2]),
       })
@@ -139,15 +235,62 @@ describe("fhe keys/register route", () => {
     expect(fheMocks.registerFheKey).not.toHaveBeenCalled();
   });
 
-  it("registers key and updates metadata for authenticated users", async () => {
+  it("requires a saved vault before registering keys", async () => {
+    authenticate();
+    const response = await POST(
+      makeRequest({
+        secretId: "root-1",
+        serverKey: new Uint8Array([9]),
+        publicKey: new Uint8Array([8]),
+      })
+    );
+
+    expect(response.status).toBe(409);
+    expect(fheMocks.registerFheKey).not.toHaveBeenCalled();
+  });
+
+  it("requires a supported wrapper on the current vault", async () => {
+    authenticate();
+    dbMocks.getVaultEnrollment.mockResolvedValue({
+      secretId: "root-1",
+      hasUnlockingWrapper: false,
+      keyId: "previous-key",
+    });
+
+    const response = await POST(
+      makeRequest({
+        secretId: "root-1",
+        serverKey: new Uint8Array([9]),
+        publicKey: new Uint8Array([8]),
+      })
+    );
+
+    expect(response.status).toBe(409);
+    expect(fheMocks.registerFheKey).not.toHaveBeenCalled();
+  });
+
+  it("records registration even when legacy metadata has a key ID", async () => {
     vi.mocked(requireBrowserSession).mockResolvedValue({
       ok: true,
       session: { user: { id: "user-2" } },
     } as never);
+    dbMocks.getVaultEnrollment.mockResolvedValue({
+      secretId: "root-1",
+      hasUnlockingWrapper: true,
+      keyId: null,
+      registrationId: "new-key",
+      bundleFingerprint: await computeFheBundleFingerprint({
+        publicKey: new Uint8Array([8]),
+        serverKey: new Uint8Array([9]),
+      }),
+      metadata: { keyId: "legacy-key" },
+    });
+    dbMocks.recordVaultFheRegistration.mockResolvedValue("new-key");
     fheMocks.registerFheKey.mockResolvedValue({ keyId: "new-key" });
 
     const response = await POST(
       makeRequest({
+        secretId: "root-1",
         serverKey: new Uint8Array([9]),
         publicKey: new Uint8Array([8]),
       })
@@ -158,10 +301,10 @@ describe("fhe keys/register route", () => {
       keyId: string;
     };
     expect(payload).toEqual({ keyId: "new-key" });
-    expect(dbMocks.updateEncryptedSecretMetadata).toHaveBeenCalledWith({
+    expect(dbMocks.recordVaultFheRegistration).toHaveBeenCalledWith({
       userId: "user-2",
-      secretType: "fhe_keys",
-      metadata: { keyId: "new-key" },
+      secretId: "root-1",
+      keyId: "new-key",
     });
   });
 });

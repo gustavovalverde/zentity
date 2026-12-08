@@ -25,7 +25,7 @@ export const oauthClients = sqliteTable(
     scopes: text("scopes"),
     clientCredentialsScopes: text("client_credentials_scopes").default("[]"),
     userId: text("user_id").references(() => users.id, {
-      onDelete: "set null",
+      onDelete: "cascade",
     }),
     createdAt: integer("created_at", { mode: "timestamp_ms" })
       .notNull()
@@ -51,6 +51,7 @@ export const oauthClients = sqliteTable(
     responseTypes: text("response_types"),
     requirePKCE: integer("require_pkce", { mode: "boolean" }),
     subjectType: text("subject_type"),
+    idTokenSignedResponseAlg: text("id_token_signed_response_alg"),
     sectorIdentifier: text("sector_identifier"),
     referenceId: text("reference_id"),
     metadata: text("metadata"),
@@ -145,7 +146,7 @@ export const oauthAccessTokens = sqliteTable(
       { onDelete: "set null" }
     ),
     userId: text("user_id").references(() => users.id, {
-      onDelete: "set null",
+      onDelete: "cascade",
     }),
     referenceId: text("reference_id"),
     grantId: text("grant_id"),
@@ -317,7 +318,9 @@ export const pairwiseSubjects = sqliteTable(
     sector: text("sector").notNull(),
     sub: text("sub").notNull(),
     subjectType: text("subject_type", { enum: ["user"] }).notNull(),
-    subjectId: text("subject_id").notNull(),
+    subjectId: text("subject_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
     createdAt: integer("created_at", { mode: "timestamp_ms" })
       .notNull()
       .default(sql`(unixepoch() * 1000)`),

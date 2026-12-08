@@ -8,12 +8,12 @@ import {
 } from "@/lib/auth/oidc/jwt-signer";
 import { listIdentityValiditySourceCursors } from "@/lib/db/queries/identity-validity";
 import { ingestChainValidityEvents } from "@/lib/identity/validity/chain-ingest";
-import { deliverPendingValidityDeliveries } from "@/lib/identity/validity/delivery";
+import { reconcileChainState } from "@/lib/identity/validity/chain-reconciliation";
 import { markDueIdentitiesStale } from "@/lib/identity/validity/freshness";
 
 import { adminProcedure, router } from "../server";
 
-const algSchema = z.enum(["RS256", "EdDSA"]);
+const algSchema = z.enum(["RS256", "EdDSA", "ML-DSA-65"]);
 
 export const adminRouter = router({
   rotateSigningKey: adminProcedure
@@ -29,11 +29,7 @@ export const adminRouter = router({
     listIdentityValiditySourceCursors()
   ),
 
-  retryPendingRevocations: adminProcedure.mutation(() =>
-    deliverPendingValidityDeliveries({
-      targets: ["blockchain_attestation_revocation"],
-    })
-  ),
+  retryPendingRevocations: adminProcedure.mutation(() => reconcileChainState()),
 
   ingestChainRevocations: adminProcedure
     .input(

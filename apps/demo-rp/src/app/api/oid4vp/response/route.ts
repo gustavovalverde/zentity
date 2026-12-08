@@ -1,7 +1,11 @@
 import { compactDecrypt, importJWK } from "jose";
 import { NextResponse } from "next/server";
 import { env } from "@/lib/env";
-import { getVpSessionByState, updateVpSession } from "@/lib/oid4vp";
+import {
+  eraseExpiredVpKeys,
+  getVpSessionByState,
+  updateVpSession,
+} from "@/lib/oid4vp";
 import { verifyVpToken } from "@/lib/verify";
 import type { DcqlQuery } from "@/scenarios/veripass/verifier-scenario";
 
@@ -49,16 +53,19 @@ export async function POST(request: Request) {
   }
 
   // Check session is still pending and not expired
+  if (
+    session.status === "expired" ||
+    (session.status === "pending" && new Date() >= session.expiresAt)
+  ) {
+    await eraseExpiredVpKeys(session.id);
+    return NextResponse.json({ error: "Session expired" }, { status: 410 });
+  }
+
   if (session.status !== "pending") {
     return NextResponse.json(
       { error: `Session is ${session.status}` },
       { status: 409 }
     );
-  }
-
-  if (new Date() > session.expiresAt) {
-    await updateVpSession(session.id, { status: "expired" });
-    return NextResponse.json({ error: "Session expired" }, { status: 410 });
   }
 
   try {
@@ -99,10 +106,17 @@ export async function POST(request: Request) {
       );
     }
 
-    await updateVpSession(session.id, {
+    const completed = await updateVpSession(session.id, {
       status: "verified",
       result: JSON.stringify(claims),
     });
+
+    if (!completed) {
+      return NextResponse.json(
+        { error: "Session is no longer pending" },
+        { status: 409 }
+      );
+    }
 
     // Return redirect_uri for same-device flow
     return NextResponse.json({

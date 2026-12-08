@@ -104,6 +104,29 @@ describe("computeInitialStep", () => {
     expect(result?.step).toBe("enrollment");
   });
 
+  it.each([true, false])(
+    "returns method selection for an enrolled chip user (NFC enabled: %s)",
+    (zkPassportEnabled) => {
+      const assurance = makeAssurance({
+        chipVerified: true,
+        documentVerified: true,
+        livenessVerified: true,
+        faceMatchVerified: true,
+        hasIncompleteProofs: true,
+        missingProfileSecret: true,
+      });
+      expect(
+        computeInitialStep(assurance, {
+          hasEnrollment: true,
+          zkPassportEnabled,
+        })
+      ).toEqual({
+        step: "method",
+        context: { missingProfileSecret: true, resetOnMount: false },
+      });
+    }
+  );
+
   it("returns 'document' with resetOnMount for incomplete proofs", () => {
     const assurance = makeAssurance({
       documentVerified: true,

@@ -10,6 +10,7 @@ import {
   tokenSector,
 } from "@/lib/auth/oidc/pairwise";
 import { getAuthIssuer } from "@/lib/auth/oidc/well-known";
+import { createTestUser } from "@/test-utils/db-test-utils";
 
 const TEST_SECRET = "test-secret-at-least-32-characters-long";
 const MCP_AUDIENCE = "https://mcp.example";
@@ -95,14 +96,15 @@ describe("resolveSubForClient", () => {
   });
 
   it("returns the pairwise sub of the stored sector", async () => {
-    const result = await resolveSubForClient("user-1", {
+    const userId = await createTestUser();
+    const result = await resolveSubForClient(userId, {
       subjectType: "pairwise",
       sectorIdentifier: "client/agent-1",
       redirectUris,
     });
     expect(result).toBe(
       await computePairwiseSub(
-        "user-1",
+        userId,
         "client/agent-1",
         process.env.PAIRWISE_SECRET ?? ""
       )

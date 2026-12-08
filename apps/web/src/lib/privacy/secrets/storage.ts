@@ -73,7 +73,7 @@ export async function uploadSecretBlob(params: {
  */
 export async function downloadSecretBlob(
   secretId: string,
-  options?: { expectedHash?: string | null }
+  options: { expectedHash: string }
 ): Promise<Uint8Array> {
   const response = await fetchBinary(`/api/secrets/blob?secretId=${secretId}`, {
     method: "GET",
@@ -92,15 +92,11 @@ export async function downloadSecretBlob(
 
   const bytes = new Uint8Array(await response.arrayBuffer());
 
-  const expectedHash = options?.expectedHash?.trim().toLowerCase() || null;
-
-  if (expectedHash) {
-    const actualHash = await sha256Hex(bytes);
-    if (actualHash !== expectedHash) {
-      throw new Error(
-        "Encrypted secret blob integrity check failed. Please re-secure your encryption keys."
-      );
-    }
+  const actualHash = await sha256Hex(bytes);
+  if (actualHash !== options.expectedHash) {
+    throw new Error(
+      "Encrypted secret blob integrity check failed. Please re-secure your encryption keys."
+    );
   }
 
   return bytes;

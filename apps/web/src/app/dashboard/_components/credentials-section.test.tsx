@@ -60,24 +60,20 @@ describe("CredentialsSection", () => {
   });
   afterEach(cleanup);
 
-  function openWalletPicker() {
-    fireEvent.click(
-      screen.getByRole("button", { name: "Use a registered wallet" })
-    );
-  }
-
-  it("offers the credential to the built-in wallet by default", async () => {
+  it("requires a wallet client ID before creating an offer", () => {
     render(<CredentialsSection />);
 
-    await getCredential();
-
-    expect(mutateAsync).toHaveBeenCalledWith({});
+    const button = screen.getByRole<HTMLButtonElement>("button", {
+      name: "Get Credential",
+    });
+    expect(button.disabled).toBe(true);
+    fireEvent.click(button);
+    expect(mutateAsync).not.toHaveBeenCalled();
   });
 
   it("offers the credential to the registered wallet the user names", async () => {
     render(<CredentialsSection />);
 
-    openWalletPicker();
     fireEvent.change(screen.getByLabelText("Wallet client ID"), {
       target: { value: "  wallet-123 " },
     });
@@ -85,29 +81,6 @@ describe("CredentialsSection", () => {
 
     expect(mutateAsync).toHaveBeenCalledWith({ walletClientId: "wallet-123" });
     expect(screen.getByText("wallet-123")).toBeTruthy();
-  });
-
-  it("offers to the built-in wallet again once the registered wallet field is collapsed", async () => {
-    render(<CredentialsSection />);
-
-    openWalletPicker();
-    fireEvent.change(screen.getByLabelText("Wallet client ID"), {
-      target: { value: "wallet-123" },
-    });
-    openWalletPicker();
-    await getCredential();
-
-    expect(mutateAsync).toHaveBeenCalledWith({});
-    fireEvent.keyDown(document.activeElement ?? document.body, {
-      key: "Escape",
-    });
-    await waitFor(() =>
-      expect(screen.queryByText("Scan with Your Wallet")).toBeNull()
-    );
-    openWalletPicker();
-    expect(
-      (screen.getByLabelText("Wallet client ID") as HTMLInputElement).value
-    ).toBe("");
   });
 
   it("shows a refused wallet client ID next to the field", async () => {
@@ -118,7 +91,6 @@ describe("CredentialsSection", () => {
     mutateAsync.mockRejectedValueOnce(refusal);
     render(<CredentialsSection />);
 
-    openWalletPicker();
     const field = screen.getByLabelText("Wallet client ID");
     fireEvent.change(field, { target: { value: "does-not-exist" } });
     fireEvent.click(screen.getByRole("button", { name: "Get Credential" }));

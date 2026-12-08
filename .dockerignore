@@ -50,6 +50,7 @@ apps/fhe
 
 # Web app non-build content
 apps/web/e2e
+apps/web/playwright.config.mts
 apps/web/coverage
 apps/web/playwright-report
 apps/web/test-results

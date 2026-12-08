@@ -1,61 +1,14 @@
 import crypto from "node:crypto";
 
-import { type APIRequestContext, expect, test } from "@playwright/test";
+import { expect, test } from "@playwright/test";
 
 import {
-  BUILT_IN_WALLET_CLIENT_ID,
-  createCredentialOffer,
-  createDpopBinding,
-  createIssuerSession,
   createKbJwt,
-  createProofJwt,
-  exchangePreAuthorizedCode,
-  extractIssuedCredential,
-  fetchCNonce,
-  issueCredential,
+  issueCredentialForPresentation,
   oidcConfig,
   originHeaders,
   seedVpSession,
 } from "./oidc-helpers";
-
-async function issueCredentialForPresentation(request: APIRequestContext) {
-  const { cookieHeader, userId } = await createIssuerSession(request);
-  const clientId = BUILT_IN_WALLET_CLIENT_ID;
-  const dpopBinding = await createDpopBinding();
-  const { preAuthorizedCode } = await createCredentialOffer(request, {
-    cookieHeader,
-    clientId,
-    userId,
-    credentialConfigurationId: oidcConfig.identityCredentialConfigurationId,
-  });
-
-  const tokenRes = await exchangePreAuthorizedCode(request, {
-    preAuthorizedCode,
-    clientId,
-    dpopBinding,
-  });
-  expect(tokenRes.status()).toBe(200);
-  const tokens = (await tokenRes.json()) as { access_token: string };
-
-  const { proofJwt, holderKeyPair } = await createProofJwt(
-    await fetchCNonce(request)
-  );
-  const credentialRes = await issueCredential(request, {
-    accessToken: tokens.access_token,
-    credentialConfigurationId: oidcConfig.identityCredentialConfigurationId,
-    proofJwt,
-    dpopBinding,
-  });
-  expect(credentialRes.status()).toBe(200);
-  const issued = (await credentialRes.json()) as Parameters<
-    typeof extractIssuedCredential
-  >[0];
-  const credential = extractIssuedCredential(issued);
-  if (!credential) {
-    throw new Error("missing credential in issuance response");
-  }
-  return { credential, holderKeyPair };
-}
 
 test.describe("OIDC4VP verifier", () => {
   test("verifies an SD-JWT presentation", async ({ request }) => {

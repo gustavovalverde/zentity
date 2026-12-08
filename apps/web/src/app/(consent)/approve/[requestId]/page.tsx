@@ -28,7 +28,7 @@ export default async function ApprovePage({
     redirect(`/sign-in?callbackURL=${encodeURIComponent(callbackPath)}`);
   }
 
-  const [detected, assurance, approval] = await Promise.all([
+  const [authMode, assurance, approval] = await Promise.all([
     detectAuthMode(session.user.id),
     getAccountAssurance(session.user.id),
     resolveCibaApprovalData(requestId, session.user.id),
@@ -48,12 +48,11 @@ export default async function ApprovePage({
     <div className="w-full max-w-md">
       <AgentApprovalView
         agentIdentity={approval.agentIdentity}
-        authMode={detected.authMode}
+        authMode={authMode}
         initialRequest={approval.request}
         registeredAgent={approval.registeredAgent}
         requestId={requestId}
         userTier={assurance.tier}
-        wallet={detected.wallet}
       />
       <div className="mt-4 hidden text-center md:block">
         <Link

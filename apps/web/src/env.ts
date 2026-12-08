@@ -102,8 +102,19 @@ export const env = createEnv({
     FHE_SERVICE_URL: serviceUrl("http://localhost:5001"),
     OCR_SERVICE_URL: serviceUrl("http://localhost:5004"),
     DOCUMENT_OCR_ENABLED: booleanStringWithDefault(false),
+    FHE_RESERVATION_SECRET: z
+      .string()
+      .min(32)
+      .refine(
+        (value) => value === value.trim(),
+        "FHE_RESERVATION_SECRET cannot have surrounding whitespace"
+      ),
     INTERNAL_SERVICE_TOKEN: z
       .string()
+      .refine(
+        (value) => value === value.trim(),
+        "INTERNAL_SERVICE_TOKEN cannot have surrounding whitespace"
+      )
       .optional()
       .refine(
         (s) => process.env.NODE_ENV !== "production" || (s && s.length >= 32),
@@ -139,6 +150,7 @@ export const env = createEnv({
     CLAIM_SIGNING_SECRET: z.string().min(32),
     CIPHERTEXT_HMAC_SECRET: z.string().min(32),
     KEY_ENCRYPTION_KEY: z.string().min(32),
+    PQ_SIGNING_ENABLED: booleanStringWithDefault(false),
     BBS_ISSUER_SECRET: z.string().optional(),
 
     // Social login
@@ -201,6 +213,10 @@ export const env = createEnv({
     CONFIDENTIAL_RELAYER_URL: serviceUrl("https://relayer.testnet.zama.org"),
     CONFIDENTIAL_RELAYER_API_KEY: z.string().optional(),
     LOCAL_REGISTRAR_PRIVATE_KEY: z.string().optional(),
+    REGISTRAR_MAX_FEE_PER_GAS_WEI: z
+      .string()
+      .regex(/^[1-9][0-9]*$/)
+      .default("100000000000"),
     LOCAL_RPC_URL: z
       .url({ protocol: HTTP_PROTOCOL })
       .default("http://127.0.0.1:8545"),

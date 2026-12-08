@@ -74,11 +74,11 @@ Two scope families exist with fundamentally different security properties:
 | `proof:*` | Derived booleans (non-PII) | No vault unlock needed | Userinfo endpoint |
 | `identity.*` | Actual PII | **Vault unlock required** | userinfo only (ephemeral) |
 
-When the user approves any `identity.*` scope, the consent page requires a **vault unlock** before the "Allow" button is enabled. The vault unlock uses the user's authentication credential:
+When the user approves any `identity.*` scope, the consent page requires a **vault unlock** before the "Allow" button is enabled. The vault unlock uses a credential that opens the user's vault:
 
 * **Passkey** — WebAuthn PRF extension derives a decryption key
 * **Password (OPAQUE)** — Export key from the OPAQUE protocol
-* **Wallet** — HKDF-derived key from wallet signature
+* **Recovery key** — HKDF-derived key from the 24-word recovery key (a wallet signs in but never unlocks the vault)
 
 Until the vault is unlocked, the "Allow" button remains disabled. This prevents accidental PII disclosure — the user must actively authenticate to share personal data, even after clicking through the consent UI.
 

@@ -30,8 +30,6 @@ const issuerBaseURL =
   process.env.PLAYWRIGHT_TEST_BASE_URL ?? "http://localhost:3100";
 const demoRpBaseURL =
   process.env.PLAYWRIGHT_DEMO_RP_BASE_URL ?? "http://localhost:3102";
-const veripassWalletClientId =
-  process.env.OIDC4VCI_WALLET_CLIENT_ID ?? "zentity-wallet";
 const TRAILING_SLASH_RE = /\/+$/;
 const SIGN_IN_BUTTON_TIMEOUT_MS = 60_000;
 
@@ -230,11 +228,15 @@ export async function importVeripassCredential(
   page: Page,
   request: APIRequestContext
 ) {
+  const veripassWalletClientId = process.env.OIDC4VCI_WALLET_CLIENT_ID;
+  if (!veripassWalletClientId) {
+    throw new Error(
+      "Set OIDC4VCI_WALLET_CLIENT_ID for the registered VeriPass wallet"
+    );
+  }
   const issuerSession = await createIssuerSession(request);
   const { offer } = await createCredentialOffer(request, {
     cookieHeader: issuerSession.cookieHeader,
-    // The demo wallet is a fixed public client; issue the offer for that client
-    // so the wallet import path matches the real integration contract.
     clientId: veripassWalletClientId,
     userId: issuerSession.userId,
     credentialConfigurationId: "identity_verification",

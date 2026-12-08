@@ -49,6 +49,7 @@ function resetVault(cookie: string) {
   const req = new Request(`${APP}/api/trpc/resetVault`, {
     method: "POST",
     headers: { cookie, "Content-Type": "application/json" },
+    body: JSON.stringify({ rootId: null, expectedVersion: null }),
   });
   return fetchRequestHandler({
     endpoint: "/api/trpc",

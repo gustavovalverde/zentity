@@ -5,47 +5,50 @@ import "client-only";
 /**
  * Binding Context Retrieval
  *
- * Determines the user's auth mode from their secret wrappers and retrieves
- * fresh credential material for identity binding proof generation.
+ * Unlocks the vault key with fresh credential material and derives the
+ * identity binding secret from it.
  *
- * Passkey mode prompts via WebAuthn. OPAQUE/wallet modes return "cache_expired"
- * requiring the caller to prompt for re-authentication.
+ * Passkey vaults prompt via WebAuthn. Password and recovery key vaults return
+ * "cache_expired", and the caller asks for that credential.
  */
 
 import type { BindingContext } from "@/lib/identity/verification/finalize-and-prove";
 import type { CachedBindingMaterial } from "@/lib/privacy/credentials/cache";
-import type { EnrollmentCredential } from "@/lib/privacy/secrets/catalog";
 
 import { evaluatePrf } from "@/lib/auth/passkey/prf";
+import { buildEnrollmentCredential } from "@/lib/privacy/credentials/build-enrollment-credential";
 import {
   clearCachedBindingMaterial,
   getCachedBindingMaterial,
 } from "@/lib/privacy/credentials/cache";
-import {
-  getWalletCredentialId,
-  WALLET_CREDENTIAL_PREFIX,
-} from "@/lib/privacy/credentials/wallet";
 import { base64ToBytes } from "@/lib/privacy/primitives/symmetric";
 import {
   OPAQUE_CREDENTIAL_ID,
+  RECOVERY_KEY_CREDENTIAL_ID,
   SECRET_TYPES,
 } from "@/lib/privacy/secrets/catalog";
+import {
+  materialFromEnrollment,
+  unlockVaultKey,
+} from "@/lib/privacy/secrets/vault";
 import { trpc } from "@/lib/trpc/client";
 
-import {
-  deriveBindingSecret,
-  prepareBindingProofInputs,
-} from "./binding-secret";
+import { deriveBindingSecret } from "./binding-secret";
 import { AuthMode } from "./proof-types";
-import { generateBaseCommitment } from "./prove";
+
+interface PasskeyCredentialSalt {
+  credentialId: string;
+  prfSalt: Uint8Array;
+}
 
 /**
- * Auth mode detection result.
+ * The credential that opens the user's vault, in the order `loadSecret`
+ * tries them.
  */
-interface AuthModeInfo {
-  mode: "passkey" | "opaque" | "wallet";
-  passkeyCreds?: { credentialId: string; prfSalt: Uint8Array }[];
-}
+type AuthModeInfo =
+  | { mode: "passkey"; passkeyCreds: PasskeyCredentialSalt[] }
+  | { mode: "opaque" }
+  | { mode: "recovery_key" };
 
 /**
  * Result of binding context retrieval attempt.
@@ -55,12 +58,18 @@ type BindingContextResult =
   | {
       success: false;
       reason: "no_wrappers" | "cache_expired" | "error";
-      authMode?: "passkey" | "opaque" | "wallet";
+      authMode?: AuthModeInfo["mode"];
       message: string;
     };
 
+const CACHE_EXPIRED_MESSAGES: Record<AuthModeInfo["mode"], string> = {
+  passkey: "Please authenticate with your passkey to continue",
+  opaque: "Session expired. Please sign in again with your password",
+  recovery_key: "Enter your recovery key to continue",
+};
+
 /**
- * Detect auth mode from secret wrappers.
+ * Detect which credential opens the vault from its wrappers.
  * Returns null if no wrappers are registered.
  */
 export async function detectAuthMode(): Promise<AuthModeInfo | null> {
@@ -72,7 +81,6 @@ export async function detectAuthMode(): Promise<AuthModeInfo | null> {
     return null;
   }
 
-  // Priority: passkey > OPAQUE > wallet (matches loadSecret order)
   const passkeyCreds = bundle.wrappers.flatMap((w) =>
     w.prfSalt
       ? [{ credentialId: w.credentialId, prfSalt: base64ToBytes(w.prfSalt) }]
@@ -82,55 +90,25 @@ export async function detectAuthMode(): Promise<AuthModeInfo | null> {
     return { mode: "passkey", passkeyCreds };
   }
 
-  const opaqueWrapper = bundle.wrappers.find(
-    (w) => w.credentialId === OPAQUE_CREDENTIAL_ID
-  );
-  if (opaqueWrapper) {
+  if (bundle.wrappers.some((w) => w.credentialId === OPAQUE_CREDENTIAL_ID)) {
     return { mode: "opaque" };
   }
 
-  const walletWrapper = bundle.wrappers.find((w) =>
-    w.credentialId.startsWith(WALLET_CREDENTIAL_PREFIX)
-  );
-  if (walletWrapper) {
-    return { mode: "wallet" };
+  if (
+    bundle.wrappers.some((w) => w.credentialId === RECOVERY_KEY_CREDENTIAL_ID)
+  ) {
+    return { mode: "recovery_key" };
   }
 
   return null;
 }
 
-/** Prompt WebAuthn PRF evaluation. Returns null if the user cancels. */
-async function getPasskeyPrfOutput(
-  creds: { credentialId: string; prfSalt: Uint8Array }[]
-): Promise<Uint8Array | null> {
-  const saltByCredential: Record<string, Uint8Array> = {};
-  for (const cred of creds) {
-    saltByCredential[cred.credentialId] = cred.prfSalt;
-  }
-
-  try {
-    const { prfOutputs, selectedCredentialId } = await evaluatePrf({
-      credentialIdToSalt: saltByCredential,
-    });
-
-    const credentialId =
-      (selectedCredentialId && prfOutputs.has(selectedCredentialId)
-        ? selectedCredentialId
-        : null) ?? prfOutputs.keys().next().value;
-
-    return credentialId ? (prfOutputs.get(credentialId) ?? null) : null;
-  } catch {
-    return null;
-  }
-}
-
 /**
- * Prompt WebAuthn PRF and return full CachedBindingMaterial for vault storage.
- * Unlike getPasskeyPrfOutput (which returns only the PRF bytes), this returns
- * everything needed to build an EnrollmentCredential.
+ * Prompt WebAuthn PRF and return the material that unlocks the vault and can
+ * be cached for the rest of the flow. Returns null if the user cancels.
  */
 export async function acquirePasskeyMaterial(
-  creds: { credentialId: string; prfSalt: Uint8Array }[]
+  creds: PasskeyCredentialSalt[]
 ): Promise<CachedBindingMaterial | null> {
   const saltByCredential: Record<string, Uint8Array> = {};
   for (const cred of creds) {
@@ -173,7 +151,8 @@ export async function acquirePasskeyMaterial(
 
 /**
  * Retrieve binding context for identity binding proof generation.
- * Passkey mode prompts via WebAuthn; OPAQUE/wallet return cache_expired.
+ * Uses cached credential material when present; otherwise passkey vaults
+ * prompt and other vaults return cache_expired.
  */
 export async function getBindingContext(
   userId: string,
@@ -203,72 +182,42 @@ export async function getBindingContext(
     }
 
     const cached = getCachedBindingMaterial();
+    const material =
+      cached ??
+      (authModeInfo.mode === "passkey" && promptPasskey
+        ? await acquirePasskeyMaterial(authModeInfo.passkeyCreds)
+        : null);
 
-    if (authModeInfo.mode === "opaque") {
-      if (cached?.mode !== "opaque") {
-        return {
-          success: false,
-          reason: "cache_expired",
-          authMode: "opaque",
-          message: "Session expired. Please sign in again with your password",
-        };
-      }
-      const bindingResult = await deriveBindingSecret({
-        authMode: AuthMode.OPAQUE,
-        exportKey: cached.exportKey,
-        userId,
-        documentHash,
-      });
-      clearCachedBindingMaterial();
-      return { success: true, context: { bindingResult, userId } };
-    }
-
-    if (authModeInfo.mode === "wallet") {
-      if (cached?.mode !== "wallet") {
-        return {
-          success: false,
-          reason: "cache_expired",
-          authMode: "wallet",
-          message: "Please sign the key access request with your wallet",
-        };
-      }
-      const bindingResult = await deriveBindingSecret({
-        authMode: AuthMode.WALLET,
-        signatureBytes: cached.signatureBytes,
-        userId,
-        documentHash,
-      });
-      clearCachedBindingMaterial();
-      return { success: true, context: { bindingResult, userId } };
-    }
-
-    // Passkey mode: use cached PRF output if available, otherwise prompt
-    let prfOutput: Uint8Array | null =
-      cached?.mode === "passkey" ? cached.prfOutput : null;
-
-    if (!prfOutput && authModeInfo.passkeyCreds && promptPasskey) {
-      prfOutput = await getPasskeyPrfOutput(authModeInfo.passkeyCreds);
-    }
-
-    if (!prfOutput) {
+    if (!material) {
       return {
         success: false,
         reason: "cache_expired",
-        authMode: "passkey",
-        message: "Please authenticate with your passkey to continue",
+        authMode: authModeInfo.mode,
+        message: CACHE_EXPIRED_MESSAGES[authModeInfo.mode],
+      };
+    }
+
+    const vaultKey = await unlockVaultKey(
+      materialFromEnrollment(buildEnrollmentCredential(material, userId)),
+      { userId }
+    );
+    if (cached) {
+      clearCachedBindingMaterial();
+    }
+    if (!vaultKey) {
+      return {
+        success: false,
+        reason: "no_wrappers",
+        message: "No authentication credentials registered",
       };
     }
 
     const bindingResult = await deriveBindingSecret({
-      authMode: AuthMode.PASSKEY,
-      prfOutput,
+      authMode: AuthMode.VAULT,
+      vaultKey: vaultKey.key,
       userId,
       documentHash,
     });
-
-    if (cached?.mode === "passkey") {
-      clearCachedBindingMaterial();
-    }
 
     return {
       success: true,
@@ -284,83 +233,4 @@ export async function getBindingContext(
           : "Failed to prepare binding context",
     };
   }
-}
-
-function bindingSecretParams(credential: EnrollmentCredential) {
-  const documentHash = "0x00";
-  switch (credential.type) {
-    case "passkey":
-      return {
-        authMode: AuthMode.PASSKEY,
-        userId: credential.context.userId,
-        documentHash,
-        prfOutput: credential.context.prfOutput,
-      };
-    case "opaque":
-      return {
-        authMode: AuthMode.OPAQUE,
-        userId: credential.context.userId,
-        documentHash,
-        exportKey: credential.context.exportKey,
-      };
-    case "wallet":
-      return {
-        authMode: AuthMode.WALLET,
-        userId: credential.context.userId,
-        documentHash,
-        signatureBytes: credential.context.signatureBytes,
-      };
-    default: {
-      const _exhaustive: never = credential;
-      throw new Error("Unknown credential type");
-    }
-  }
-}
-
-function bindingRegistration(credential: EnrollmentCredential): {
-  credentialId: string;
-  credentialKind: EnrollmentCredential["type"];
-} {
-  switch (credential.type) {
-    case "passkey":
-      return {
-        credentialId: credential.context.credentialId,
-        credentialKind: "passkey",
-      };
-    case "opaque":
-      return { credentialId: OPAQUE_CREDENTIAL_ID, credentialKind: "opaque" };
-    case "wallet":
-      return {
-        credentialId: getWalletCredentialId(credential.context),
-        credentialKind: "wallet",
-      };
-    default: {
-      const _exhaustive: never = credential;
-      throw new Error("Unknown credential type");
-    }
-  }
-}
-
-/**
- * Register the identity-binding commitment derived from a credential, so
- * identity binding proofs made with it verify. The session must have just
- * confirmed the credential.
- */
-export async function registerCredentialBinding(params: {
-  secretId: string;
-  credential: EnrollmentCredential;
-}): Promise<void> {
-  const secret = await deriveBindingSecret(
-    bindingSecretParams(params.credential)
-  );
-  const inputs = prepareBindingProofInputs(secret);
-  const commitment = await generateBaseCommitment(
-    inputs.bindingSecretField,
-    inputs.userIdHashField
-  );
-  await trpc.credentialBindings.register.mutate({
-    secretId: params.secretId,
-    ...bindingRegistration(params.credential),
-    credentialBindingCommitment: commitment,
-  });
 }

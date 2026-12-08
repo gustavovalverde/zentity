@@ -9,11 +9,14 @@ import { env } from "@/env";
 import { POLICY_VERSION } from "@/lib/blockchain/attestation/policy";
 import { db } from "@/lib/db/connection";
 import {
+  consumeIdentityVerificationSession,
+  createIdentityVerificationSession,
   createVerification,
   dedupKeyExistsForOtherUser,
   deleteIdentityData,
   getAccountIdentity,
   getIdentityBundleByUserId,
+  getIdentityVerificationSessionById,
   getLatestIdentityDraftByUserId,
   getLatestVerification,
   hasProfileSecret,
@@ -39,8 +42,10 @@ import { encryptedSecrets, secretWrappers } from "@/lib/db/schema/privacy";
 import { recordValidityTransition } from "@/lib/identity/validity/transition";
 import {
   computeSecretBlobRef,
+  openSecretBlobForWrite,
   writeSecretBlob,
 } from "@/lib/privacy/secrets/storage.server";
+import { recordProofVerification } from "@/lib/privacy/zk/verification-evidence";
 import { createTestUser, resetDatabase } from "@/test-utils/db-test-utils";
 
 const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
@@ -48,6 +53,49 @@ const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 describe("identity queries", () => {
   beforeEach(async () => {
     await resetDatabase();
+  });
+
+  it("keeps the first verified proof set when a chip session is submitted twice", async () => {
+    const userId = await createTestUser();
+    const session = await createIdentityVerificationSession({
+      userId,
+      method: "nfc_chip",
+      provider: "zkpassport",
+      proofScope: "scope",
+      proofBinding: "binding",
+      queryHash: "query",
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 60_000,
+    });
+    const verificationEvidence = recordProofVerification(
+      { library: "@aztec/bb.js", version: "5.3.0" },
+      [
+        {
+          circuitId: "compare_age",
+          circuitVersion: "0.21.1",
+          verificationKeyHash: "key",
+          proofHash: "proof",
+          publicInputsHash: "public-inputs",
+        },
+      ]
+    );
+    const submission = {
+      id: session.id,
+      requestId: "request",
+      verificationId: "verification",
+      verificationEvidence,
+    };
+    await expect(consumeIdentityVerificationSession(submission)).resolves.toBe(
+      true
+    );
+    await expect(
+      consumeIdentityVerificationSession({ ...submission, requestId: "retry" })
+    ).resolves.toBe(false);
+    expect(await getIdentityVerificationSessionById(session.id)).toMatchObject({
+      requestId: "request",
+      verificationId: "verification",
+      verificationEvidence,
+    });
   });
 
   it("returns the most recently updated draft as the latest", async () => {
@@ -121,7 +169,6 @@ describe("identity queries", () => {
       id: secretId,
       userId,
       secretType: "profile",
-      encryptedBlob: "",
       blobRef: computeSecretBlobRef(secretId),
       blobHash: "0".repeat(64),
       blobSize: 7,
@@ -146,15 +193,14 @@ describe("identity queries", () => {
     const blobRef = computeSecretBlobRef(secretId);
 
     try {
-      await writeSecretBlob({
-        secretId,
-        body: new Response("profile").body as ReadableStream<Uint8Array>,
-      });
+      await writeSecretBlob(
+        await openSecretBlobForWrite(blobRef),
+        new Blob(["profile"]).stream()
+      );
       await db.insert(encryptedSecrets).values({
         id: secretId,
         userId,
         secretType: "profile",
-        encryptedBlob: "",
         blobRef,
         blobHash: "0".repeat(64),
         blobSize: 7,

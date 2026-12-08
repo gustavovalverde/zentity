@@ -59,13 +59,16 @@ function requireField(body: Body, field: string, expected: string): void {
   }
 }
 
+let serverVersion: string;
+
 const routes: Record<string, (body: Body) => unknown> = {
   "/password/opaque/registration/challenge": (body) => ({
     challenge: registrationChallenge(body as { registrationRequest: string }),
   }),
   "/password/opaque/registration/complete": (body) => {
     registrationRecord = body.registrationRecord ?? null;
-    return { success: true };
+    serverVersion = crypto.randomUUID();
+    return { success: true, credentialVersion: serverVersion };
   },
   "/sign-up/opaque/challenge": (body) => ({
     challenge: registrationChallenge(body as { registrationRequest: string }),
@@ -90,8 +93,10 @@ const routes: Record<string, (body: Body) => unknown> = {
     );
     return { success: true, token: "session-token", user: { id: USER_ID } };
   },
-  "/password/opaque/verify/challenge": (body) =>
-    loginChallenge(body as { loginRequest: string }),
+  "/password/opaque/verify/challenge": (body) => ({
+    ...loginChallenge(body as { loginRequest: string }),
+    credentialVersion: serverVersion,
+  }),
   "/password/opaque/verify/complete": (body) => {
     loginComplete(
       body as { loginResult: string; encryptedServerState: string }
@@ -160,7 +165,11 @@ describe("opaque client", () => {
       password: "correct horse",
     });
     expect(verify).toEqual({
-      data: { success: true, exportKey },
+      data: {
+        success: true,
+        exportKey,
+        credentialVersion: serverVersion,
+      },
       error: null,
     });
   });
@@ -182,15 +191,29 @@ describe("opaque client", () => {
     expect(verify.data?.exportKey).toEqual(signUp.data?.exportKey);
   });
 
-  it("changes the password and returns both export keys", async () => {
+  it("changes the password after preparing the replacement wrapper", async () => {
     const oldExportKey = await register("old password");
 
     const change = await actions().opaque.changePassword({
       currentPassword: "old password",
       newPassword: "new password",
+      openVault: (oldKey) => {
+        expect(oldKey).toEqual(oldExportKey);
+        return Promise.resolve((newKey: Uint8Array) => {
+          expect(newKey).not.toEqual(oldExportKey);
+          return Promise.resolve({
+            secretId: "root",
+            wrappedDek: "wrapped",
+            proof: {
+              expectedVersion: 0,
+              credentialVersion: "record",
+              signature: "signature",
+            },
+          });
+        });
+      },
     });
     expect(change.error).toBeNull();
-    expect(change.data?.oldExportKey).toEqual(oldExportKey);
     expect(change.data?.exportKey).not.toEqual(oldExportKey);
 
     const verify = await actions().opaque.verifyPassword({

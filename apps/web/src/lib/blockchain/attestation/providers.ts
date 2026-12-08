@@ -3,120 +3,88 @@
  *
  * One provider class + factory for all networks (Hardhat + Sepolia).
  * Server-side responsibilities:
- * - Sign EIP-712 permits (registrar authorization)
+ * - Encrypt attributes and sign EIP-712 permits over their handles
  * - Registrar-initiated revocation
  * - Read contract state
  *
- * Client-side (not in this module): confidential encryption, tx submission from user wallet.
+ * The user submits the permit and encrypted attributes from their wallet.
  */
 import "server-only";
 
+import { cleartext, createConfig, ZamaSDK } from "@zama-fhe/sdk";
+import { type FheChain, hardhat, sepolia } from "@zama-fhe/sdk/chains";
+import { node } from "@zama-fhe/sdk/node";
+import { ViemProvider } from "@zama-fhe/sdk/viem";
 import {
   ATTEST_PERMIT_TYPES,
   type AttestPermitData,
   getAttestPermitDomain,
+  getAttestPermitMessage,
   identityRegistryAbi,
 } from "@zentity/contracts";
-import {
-  type ContractFunctionArgs,
-  createWalletClient,
-  decodeFunctionData,
-  http,
-  publicActions,
-  serializeSignature,
-  TransactionNotFoundError,
-  TransactionReceiptNotFoundError,
-  zeroHash,
-} from "viem";
+import { createWalletClient, hashTypedData, http, publicActions } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 
+import { env } from "@/env";
+
+import { resolveHardhatFhevmChain } from "../confidential/client-networks";
 import {
+  buildEncryptedIdentityAttributes,
+  type EncryptedIdentityAttributes,
+  type IdentityAttributesForAttestation,
+} from "../confidential/identity-attributes";
+import {
+  createNetworkPublicClient,
   getNetworkById,
   getViemChain,
   isNetworkAvailable,
   type NetworkConfig,
 } from "../networks";
+import {
+  AttestationEvidenceExpiryError,
+  getAttestationPermitDeadline,
+} from "./permit-deadline";
 import { toContractSignature } from "./signature";
 
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
 
-/** Identity data values for attestation */
-export interface IdentityData {
-  birthYearOffset: number;
-  complianceLevel: number;
-  countryCode: number;
-  isBlacklisted: boolean;
+interface PermitInput {
+  consentDigest: `0x${string}`;
+  identityData: IdentityAttributesForAttestation;
+  nonce: bigint;
+  policyVersion: number;
+  proofSetHash: `0x${string}`;
+  userAddress: string;
+  verificationExpiresAt: string;
 }
 
-/** Result of signing an EIP-712 attestation permit */
 export interface PermitResult {
-  identityData: IdentityData;
+  encryptedAttributes: EncryptedIdentityAttributes;
   permit: AttestPermitData;
-}
-
-export type AttestationErrorCode =
-  | "ALREADY_ATTESTED"
-  | "CONTRACT"
-  | "ENCRYPTION"
-  | "INSUFFICIENT_FUNDS"
-  | "NETWORK"
-  | "NOT_ATTESTED"
-  | "ONLY_REGISTRAR"
-  | "UNKNOWN";
-
-export interface AttestationResult {
-  error?: string;
-  errorCode?: AttestationErrorCode;
-  status: "submitted" | "failed";
-  txHash?: string;
+  permitHash: `0x${string}`;
 }
 
 export interface AttestationStatus {
-  attestationId?: number | undefined;
-  attestedAt?: string | undefined;
-  blockNumber?: number | undefined;
+  attestationId: bigint;
+  blockNumber: number;
+  blockTimestamp: bigint;
   isAttested: boolean;
-  txHash?: string | undefined;
+  latestAttestationId: bigint;
+  nonce: bigint;
+  proofSetHash: `0x${string}`;
+  revision: bigint;
 }
-
-export interface TransactionStatus {
-  blockNumber?: number;
-  confirmed: boolean;
-  error?: string;
-  failed: boolean;
-}
-
-export interface OnChainConsentReceipt {
-  attributeMask: number;
-  deadline: number;
-  signature: `0x${string}`;
-}
-
-export type AttestationTransactionValidation =
-  | { verdict: "valid"; consent: OnChainConsentReceipt }
-  | { verdict: "invalid" }
-  | { verdict: "pending_lookup" };
 
 export interface IAttestationProvider {
-  checkTransaction(txHash: string): Promise<TransactionStatus>;
-  readonly config: NetworkConfig;
-  getAttestationStatus(userAddress: string): Promise<AttestationStatus>;
-  getWalletClient(): ReturnType<AttestationProvider["getWalletClient"]>;
+  getAttestationStatus(
+    userAddress: string,
+    atBlock?: bigint | `0x${string}`
+  ): Promise<AttestationStatus>;
   readonly networkId: string;
   readonly networkName: string;
-  revokeAttestation(userAddress: string): Promise<AttestationResult>;
-  signPermit(params: {
-    userAddress: string;
-    identityData: IdentityData;
-    proofSetHash?: string;
-    policyVersion?: number;
-  }): Promise<PermitResult>;
-  validateAttestationTransaction(params: {
-    txHash: string;
-    userAddress: string;
-  }): Promise<AttestationTransactionValidation>;
+  signPermit(params: PermitInput): Promise<PermitResult>;
 }
 
 // ---------------------------------------------------------------------------
@@ -125,41 +93,6 @@ export interface IAttestationProvider {
 
 export function toHexPrefixed(value: string): `0x${string}` {
   return (value.startsWith("0x") ? value : `0x${value}`) as `0x${string}`;
-}
-
-const TX_LOOKUP_MAX_ATTEMPTS = 20;
-const TX_LOOKUP_RETRY_MS = 1000;
-
-function isTransactionNotFoundError(error: unknown): boolean {
-  return (
-    error instanceof TransactionNotFoundError ||
-    error instanceof TransactionReceiptNotFoundError
-  );
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-/** Build the consent receipt from the arguments of an `attestWithPermit` call. */
-function toConsentReceipt(
-  args: ContractFunctionArgs<
-    typeof identityRegistryAbi,
-    "nonpayable" | "payable",
-    "attestWithPermit"
-  >
-): OnChainConsentReceipt {
-  const [, consentV, consentR, consentS, attributeMask, consentDeadline] = args;
-
-  return {
-    attributeMask,
-    deadline: Number(consentDeadline),
-    signature: serializeSignature({
-      r: consentR,
-      s: consentS,
-      v: BigInt(consentV),
-    }),
-  };
 }
 
 export class AttestationProvider implements IAttestationProvider {
@@ -177,7 +110,7 @@ export class AttestationProvider implements IAttestationProvider {
   }
 
   /** Registrar wallet client (also exposes public read actions). */
-  getWalletClient() {
+  protected getWalletClient() {
     if (!this.registrarPrivateKey) {
       throw new Error(
         `Registrar private key is not configured for ${this.networkId}`
@@ -206,207 +139,147 @@ export class AttestationProvider implements IAttestationProvider {
     return address as `0x${string}`;
   }
 
-  /** Sign an EIP-712 attestation permit with the registrar key */
-  async signPermit(params: {
-    userAddress: string;
-    identityData: IdentityData;
-    proofSetHash?: string;
-    policyVersion?: number;
-  }): Promise<PermitResult> {
+  private async encryptAttributes(
+    contractAddress: `0x${string}`,
+    userAddress: `0x${string}`,
+    identityData: IdentityAttributesForAttestation
+  ): Promise<EncryptedIdentityAttributes> {
+    const publicClient = createNetworkPublicClient(this.config);
+    const isHardhat = this.config.chainId === hardhat.id;
+    const relayerApiKey = env.CONFIDENTIAL_RELAYER_API_KEY;
+    const chain: FheChain = isHardhat
+      ? await resolveHardhatFhevmChain(
+          { ...hardhat, network: this.config.rpcUrl },
+          publicClient
+        )
+      : {
+          ...sepolia,
+          network: this.config.rpcUrl,
+          relayerUrl: env.CONFIDENTIAL_RELAYER_URL,
+          ...(relayerApiKey && {
+            auth: {
+              __type: "ApiKeyHeader",
+              header: "x-api-key",
+              value: relayerApiKey,
+            },
+          }),
+        };
+    const sdk = new ZamaSDK(
+      createConfig({
+        chains: [chain],
+        provider: new ViemProvider({ publicClient }),
+        relayers: { [chain.id]: isHardhat ? cleartext() : node() },
+      })
+    );
+    try {
+      return buildEncryptedIdentityAttributes(
+        await sdk.encrypt({
+          contractAddress,
+          userAddress,
+          values: [
+            { type: "euint8", value: BigInt(identityData.complianceLevel) },
+            { type: "ebool", value: identityData.isBlacklisted },
+          ],
+        })
+      );
+    } finally {
+      sdk.terminate();
+    }
+  }
+
+  async signPermit(params: PermitInput): Promise<PermitResult> {
+    if (!getAttestationPermitDeadline(params.verificationExpiresAt)) {
+      throw new AttestationEvidenceExpiryError();
+    }
+
     const client = this.getWalletClient();
     const contractAddress = this.getContractAddress();
-    const userAddr = params.userAddress as `0x${string}`;
-
-    const nonce = await client.readContract({
-      address: contractAddress,
-      abi: identityRegistryAbi,
-      functionName: "nonces",
-      args: [userAddr],
-    });
+    const user = params.userAddress as `0x${string}`;
+    const encryptedAttributes = await this.encryptAttributes(
+      contractAddress,
+      user,
+      params.identityData
+    );
 
     const block = await client.getBlock({ blockTag: "latest" });
-    const deadline = block.timestamp + 3600n;
-
-    const domain = getAttestPermitDomain(this.config.chainId, contractAddress);
-
-    const normalizedProofSetHash = params.proofSetHash
-      ? ((params.proofSetHash.startsWith("0x")
-          ? params.proofSetHash
-          : `0x${params.proofSetHash}`) as `0x${string}`)
-      : zeroHash;
-
-    const message = {
-      user: userAddr,
-      birthYearOffset: params.identityData.birthYearOffset,
-      countryCode: params.identityData.countryCode,
-      complianceLevel: params.identityData.complianceLevel,
-      isBlacklisted: params.identityData.isBlacklisted,
-      proofSetHash: normalizedProofSetHash,
-      policyVersion: params.policyVersion ?? 1,
-      nonce,
+    const deadline = getAttestationPermitDeadline(
+      params.verificationExpiresAt,
+      block.timestamp
+    );
+    if (!deadline) {
+      throw new AttestationEvidenceExpiryError();
+    }
+    const message = getAttestPermitMessage({
+      user,
+      encryptedAttributes,
+      proofSetHash: params.proofSetHash,
+      consentDigest: params.consentDigest,
+      policyVersion: params.policyVersion,
+      nonce: params.nonce,
       deadline,
-    };
-
-    const signature = await client.account.signTypedData({
-      domain: {
-        ...domain,
-        chainId: BigInt(domain.chainId),
-        verifyingContract: domain.verifyingContract as `0x${string}`,
-      },
-      types: ATTEST_PERMIT_TYPES,
-      primaryType: "AttestPermit",
-      message,
     });
-
-    const { v, r, s } = toContractSignature(signature);
-
-    const permit: AttestPermitData = {
-      birthYearOffset: params.identityData.birthYearOffset,
-      countryCode: params.identityData.countryCode,
-      complianceLevel: params.identityData.complianceLevel,
-      isBlacklisted: params.identityData.isBlacklisted,
-      proofSetHash: message.proofSetHash,
-      policyVersion: message.policyVersion,
-      deadline: Number(deadline),
-      v,
-      r,
-      s,
+    const typedPermit = {
+      domain: getAttestPermitDomain(this.config.chainId, contractAddress),
+      types: ATTEST_PERMIT_TYPES,
+      primaryType: "AttestPermit" as const,
+      message,
     };
+    const signature = await client.account.signTypedData(typedPermit);
 
     return {
-      permit,
-      identityData: params.identityData,
+      encryptedAttributes,
+      permitHash: hashTypedData(typedPermit),
+      permit: {
+        proofSetHash: message.proofSetHash,
+        consentDigest: message.consentDigest,
+        policyVersion: message.policyVersion,
+        deadline: Number(deadline),
+        ...toContractSignature(signature),
+      },
     };
   }
 
-  async checkTransaction(txHash: string): Promise<TransactionStatus> {
-    try {
-      const client = this.getWalletClient();
-      const receipt = await client.getTransactionReceipt({
-        hash: txHash as `0x${string}`,
-      });
-
-      if (!receipt) {
-        return { confirmed: false, failed: false };
-      }
-
-      if (receipt.status === "success") {
-        return {
-          confirmed: true,
-          failed: false,
-          blockNumber: Number(receipt.blockNumber),
-        };
-      }
-
-      return { confirmed: false, failed: true, error: "Transaction reverted" };
-    } catch (error) {
-      if (isTransactionNotFoundError(error)) {
-        return { confirmed: false, failed: false };
-      }
-      throw error;
-    }
-  }
-
-  async validateAttestationTransaction(params: {
-    txHash: string;
-    userAddress: string;
-  }): Promise<AttestationTransactionValidation> {
-    const client = this.getWalletClient();
-    const contractAddress = this.getContractAddress();
-
-    for (let attempt = 0; attempt < TX_LOOKUP_MAX_ATTEMPTS; attempt++) {
-      try {
-        const tx = await client.getTransaction({
-          hash: params.txHash as `0x${string}`,
-        });
-
-        if (!tx.to || tx.to.toLowerCase() !== contractAddress.toLowerCase()) {
-          return { verdict: "invalid" };
-        }
-
-        if (tx.from.toLowerCase() !== params.userAddress.toLowerCase()) {
-          return { verdict: "invalid" };
-        }
-
-        const decoded = decodeFunctionData({
-          abi: identityRegistryAbi,
-          data: tx.input,
-        });
-
-        if (decoded.functionName !== "attestWithPermit") {
-          return { verdict: "invalid" };
-        }
-
-        return { verdict: "valid", consent: toConsentReceipt(decoded.args) };
-      } catch (error) {
-        if (
-          isTransactionNotFoundError(error) &&
-          attempt < TX_LOOKUP_MAX_ATTEMPTS - 1
-        ) {
-          await sleep(TX_LOOKUP_RETRY_MS);
-          continue;
-        }
-
-        if (isTransactionNotFoundError(error)) {
-          return { verdict: "pending_lookup" };
-        }
-
-        return { verdict: "invalid" };
-      }
-    }
-
-    return { verdict: "pending_lookup" };
-  }
-
-  async getAttestationStatus(userAddress: string): Promise<AttestationStatus> {
-    try {
-      const client = this.getWalletClient();
-      const contractAddress = this.getContractAddress();
-      const addr = userAddress as `0x${string}`;
-
-      const [isAttested, attestationId, timestamp] = await Promise.all([
-        client.readContract({
-          address: contractAddress,
-          abi: identityRegistryAbi,
-          functionName: "isAttested",
-          args: [addr],
-        }),
-        client.readContract({
-          address: contractAddress,
-          abi: identityRegistryAbi,
-          functionName: "currentAttestationId",
-          args: [addr],
-        }),
-        client.readContract({
-          address: contractAddress,
-          abi: identityRegistryAbi,
-          functionName: "attestationTimestamp",
-          args: [addr],
-        }),
-      ]);
-
-      const ts = Number(timestamp);
-
-      return {
-        isAttested,
-        attestationId: Number(attestationId),
-        attestedAt: ts > 0 ? new Date(ts * 1000).toISOString() : undefined,
-      };
-    } catch {
-      return { isAttested: false };
-    }
-  }
-
-  /** Registrar-initiated revocation via revokeIdentityFor */
-  async revokeAttestation(userAddress: string): Promise<AttestationResult> {
-    const client = this.getWalletClient();
-    const txHash = await client.writeContract({
+  async getAttestationStatus(
+    userAddress: string,
+    atBlock?: bigint | `0x${string}`
+  ): Promise<AttestationStatus> {
+    const client = createNetworkPublicClient(this.config);
+    const block =
+      typeof atBlock === "string"
+        ? await client.getBlock({ blockHash: atBlock })
+        : await client.getBlock(
+            atBlock === undefined
+              ? { blockTag: "latest" }
+              : { blockNumber: atBlock }
+          );
+    const registry = {
       address: this.getContractAddress(),
       abi: identityRegistryAbi,
-      functionName: "revokeIdentityFor",
-      args: [userAddress as `0x${string}`],
-    });
-    return { status: "submitted", txHash };
+      blockHash: block.hash,
+      requireCanonical: true,
+    };
+    const read = { ...registry, args: [userAddress as `0x${string}`] as const };
+    const [attestationId, proofSetHash, nonce, revision, latestAttestationId] =
+      await Promise.all([
+        client.readContract({ ...read, functionName: "currentAttestationId" }),
+        client.readContract({ ...read, functionName: "proofSetHashes" }),
+        client.readContract({ ...read, functionName: "nonces" }),
+        client.readContract({ ...read, functionName: "revisions" }),
+        client.readContract({
+          ...registry,
+          functionName: "latestAttestationId",
+        }),
+      ]);
+    return {
+      attestationId,
+      isAttested: attestationId !== 0n,
+      latestAttestationId,
+      proofSetHash,
+      nonce,
+      revision,
+      blockNumber: Number(block.number),
+      blockTimestamp: block.timestamp,
+    };
   }
 }
 

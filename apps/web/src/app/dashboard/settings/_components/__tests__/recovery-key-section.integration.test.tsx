@@ -5,7 +5,7 @@ import type { VaultAccess } from "@/lib/privacy/secrets/vault-access";
 import { render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
-const SPENT_NOTICE = /can't confirm an account recovery/i;
+const SPENT_NOTICE = /has already confirmed an account recovery/i;
 const REPLACE_LABEL = /replace recovery key/i;
 
 vi.mock("@/components/vault-unlock", () => ({
@@ -35,7 +35,7 @@ function access(confirmsRecovery: boolean): VaultAccess {
     recoveryKey: { confirmsRecovery, createdAt: "2026-11-01T00:00:00.000Z" },
     secretId: "secret-1",
     unlockingCount: 2,
-    wallet: null,
+    wrapperVersion: 0,
   };
 }
 

@@ -35,6 +35,7 @@ import {
   upsertIdentityBundle,
   upsertIdentityDraft,
 } from "@/lib/db/queries/identity";
+import { getVaultEnrollment } from "@/lib/db/queries/privacy";
 import { oidc4vciIssuedCredentials } from "@/lib/db/schema/oidc-credentials";
 import { fheLimiter } from "@/lib/http/rate-limit";
 import { OcrServiceUnavailableError } from "@/lib/identity/document/ocr-client";
@@ -44,6 +45,7 @@ import {
   ANTISPOOF_REAL_THRESHOLD,
   FACE_MATCH_MIN_CONFIDENCE,
 } from "@/lib/identity/liveness/thresholds";
+import { reconcileChainState } from "@/lib/identity/validity/chain-reconciliation";
 import { deliverPendingValidityDeliveries } from "@/lib/identity/validity/delivery";
 import { getIdentityValidityOverview } from "@/lib/identity/validity/read-model";
 import { dobDaysToBirthYearOffset } from "@/lib/identity/verification/birth-year";
@@ -301,7 +303,9 @@ const livenessStatusProcedure = protectedProcedure
     };
   });
 
-const fheStatusProcedure = rateLimitedProcedure(fheLimiter);
+const fheStatusProcedure = rateLimitedProcedure(fheLimiter, {
+  browserSession: true,
+});
 
 /**
  * Dashboard identity finalization procedure.
@@ -385,17 +389,36 @@ const finalizeProcedure = protectedProcedure
 const setFheStatusProcedure = fheStatusProcedure
   .input(
     z.object({
+      secretId: z.string().min(1),
       fheKeyId: z.string().min(1),
       fheStatus: z.enum(["pending", "complete", "error"]),
       fheError: z.string().nullable().optional(),
     })
   )
   .mutation(async ({ ctx, input }) => {
-    await upsertIdentityBundle({
-      userId: ctx.userId,
-      fheKeyId: input.fheKeyId,
-      fheStatus: input.fheStatus,
-      fheError: input.fheError ?? null,
+    await db.transaction(async (tx) => {
+      const enrollment = await getVaultEnrollment(ctx.userId, tx);
+      if (
+        !enrollment?.hasUnlockingWrapper ||
+        enrollment.secretId !== input.secretId ||
+        enrollment.keyId !== input.fheKeyId ||
+        !enrollment.commitment
+      ) {
+        throw new TRPCError({
+          code: "CONFLICT",
+          message:
+            "Save the current vault, identity binding, and encryption keys before completing setup.",
+        });
+      }
+      await upsertIdentityBundle(
+        {
+          userId: ctx.userId,
+          fheKeyId: enrollment.keyId,
+          fheStatus: input.fheStatus,
+          fheError: input.fheError ?? null,
+        },
+        tx
+      );
     });
     return { success: true };
   });
@@ -463,7 +486,10 @@ const revokeProcedure = adminProcedure
       "admin"
     );
     if (result.eventId) {
-      await deliverPendingValidityDeliveries({ eventId: result.eventId });
+      await Promise.all([
+        deliverPendingValidityDeliveries({ eventId: result.eventId }),
+        reconcileChainState(),
+      ]);
     }
     return result;
   });
@@ -483,7 +509,10 @@ const selfRevokeProcedure = protectedProcedure
       "product"
     );
     if (result.eventId) {
-      await deliverPendingValidityDeliveries({ eventId: result.eventId });
+      await Promise.all([
+        deliverPendingValidityDeliveries({ eventId: result.eventId }),
+        reconcileChainState(),
+      ]);
     }
     return result;
   });
@@ -544,7 +573,7 @@ const getOverviewProcedure = adminProcedure
       userId: input.userId,
       bundle: accountIdentity.bundle
         ? {
-            validityStatus: accountIdentity.bundle.validityStatus,
+            validityStatus: verificationModel.bundle.validityStatus,
             effectiveVerificationId:
               accountIdentity.bundle.effectiveVerificationId,
             walletAddress: accountIdentity.bundle.walletAddress,

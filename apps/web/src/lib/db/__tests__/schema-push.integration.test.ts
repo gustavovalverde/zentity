@@ -36,7 +36,6 @@ const PRODUCTION_FOREIGN_KEY_COLUMNS: Record<string, readonly string[]> = {
     "host_id",
     "user_id",
   ],
-  credential_binding_commitments: ["secret_id", "user_id"],
   encrypted_attributes: ["user_id"],
   encrypted_secrets: ["user_id"],
   humanity_challenges: ["user_id"],

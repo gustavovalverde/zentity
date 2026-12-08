@@ -1,12 +1,19 @@
 import type { CibaNotification } from "@better-auth/ciba";
 import type { AuthContext, GenericEndpointContext } from "@better-auth/core";
+import type { Oidc4vciOptions } from "@better-auth/oidc4vci";
 import type { LoginMethod } from "@zentity/sdk/protocol";
+import type { AuthWriteOperation } from "@/lib/db/queries/auth";
 
 import { CIBA_GRANT_TYPE, ciba } from "@better-auth/ciba";
 import { cimd } from "@better-auth/cimd";
 import { fetchClientMetadataResource } from "@better-auth/cimd/node";
 import {
   defineRequestState,
+  getCurrentAdapter,
+  queueAfterTransactionHook,
+  runWithEndpointContext,
+  runWithRequestState,
+  runWithTransaction,
   tryGetCurrentAuthEndpointContext,
 } from "@better-auth/core/context";
 import { drizzleAdapter } from "@better-auth/drizzle-adapter";
@@ -25,7 +32,11 @@ import {
   type OAuthClaimExtensionInput,
   oauthProvider,
 } from "@better-auth/oauth-provider";
-import { type Oidc4vciOptions, oidc4vci } from "@better-auth/oidc4vci";
+import {
+  credentialIssuanceContext,
+  isCredentialAuthorizationRequest,
+  oidc4vci,
+} from "@better-auth/oidc4vci";
 import { oidc4vp } from "@better-auth/oidc4vp";
 import { passkey } from "@better-auth/passkey";
 import { setGlobalConfig as setOpenid4vcConfig } from "@openid4vc/utils";
@@ -39,7 +50,12 @@ import {
   PAYMENT_AUTHORIZATION_TYPE,
   X402_PURCHASE_TYPE,
 } from "@zentity/sdk/protocol";
-import { APIError, type BetterAuthPlugin, betterAuth } from "better-auth";
+import {
+  APIError,
+  type BetterAuthOptions,
+  type BetterAuthPlugin,
+  betterAuth,
+} from "better-auth";
 import {
   createAuthMiddleware,
   getSessionFromCtx,
@@ -92,14 +108,16 @@ import {
   setPendingCibaToken,
 } from "@/lib/auth/oidc/ciba";
 import { clientMetadataExtension } from "@/lib/auth/oidc/client-metadata";
+import { readCredentialDatabaseClock } from "@/lib/auth/oidc/credential-expiry";
 import {
-  buildCredentialClaims,
   buildProofClaims,
   computeConsentHmac,
   computeConsentReferenceId,
   consentScopesMatchApproved,
   filterClaimsByRequest,
   PROOF_DISCLOSURE_KEYS,
+  resolveCredentialClaimEvidence,
+  resolveCredentialExpiry,
 } from "@/lib/auth/oidc/disclosure/claims";
 import {
   AUTHORIZATION_CODE_TTL_MS,
@@ -144,6 +162,7 @@ import {
   getProtectedResourceAudiences,
   normalizeResource,
   normalizeUserTokenResources,
+  oidc4vciCredentialAudience,
   refuseWalletAudience,
 } from "@/lib/auth/oidc/haip/resource-metadata";
 import { loadX5cChain } from "@/lib/auth/oidc/haip/x5c-chain";
@@ -167,7 +186,6 @@ import {
   resolveSubForClientId,
   resolveUserIdFromSub,
 } from "@/lib/auth/oidc/pairwise";
-import { deletePairwiseSubjectsForUser } from "@/lib/auth/oidc/pairwise-subject-index";
 import {
   pinPaymentRequest,
   registersPaymentAuthorization,
@@ -188,18 +206,21 @@ import {
 import { resolveSybilNullifier } from "@/lib/auth/oidc/sybil";
 import { tokenExchangePlugin } from "@/lib/auth/oidc/token-exchange";
 import { recordRevokedAccessToken } from "@/lib/auth/oidc/token-revocation";
-import { BUILT_IN_WALLET_CLIENT_ID } from "@/lib/auth/oidc/wallet-dcr";
+import { canRedeemCredentialOffers } from "@/lib/auth/oidc/wallet-dcr";
 import {
   discoveryMetadataExtension,
   getAuthIssuer,
   joinAuthIssuerPath,
 } from "@/lib/auth/oidc/well-known";
+import { persistOpaqueLoginSession } from "@/lib/auth/opaque/login";
 import { opaque } from "@/lib/auth/opaque/server";
 import { getTrustedOrigins, PASSKEY_RP_ID } from "@/lib/auth/origin";
 import {
   authorizePasskeyEnrollment,
   authorizePasswordChange,
   notifyRecoveryFactorChange,
+  persistPasskeyRegistration,
+  persistPasskeyRemoval,
   readMagicLinkEmail,
   recoveryFactorsPlugin,
 } from "@/lib/auth/recovery-factors";
@@ -216,7 +237,6 @@ import {
   findCibaApproval,
 } from "@/lib/db/queries/ciba";
 import { getActiveHumanityCredentials } from "@/lib/db/queries/humanity";
-import { detachVaultCredential } from "@/lib/db/queries/privacy";
 import {
   accounts,
   passkeys,
@@ -240,6 +260,10 @@ import {
   oauthResources,
 } from "@/lib/db/schema/oauth-provider";
 import {
+  oidc4vciApprovals,
+  oidc4vciCredentialQuotas,
+  oidc4vciCredentialSpends,
+  oidc4vciGrantSelections,
   oidc4vciIssuedCredentials,
   oidc4vciOffers,
 } from "@/lib/db/schema/oidc-credentials";
@@ -258,7 +282,7 @@ import {
   getConsentHmacKey,
   getConsentReferenceKey,
 } from "@/lib/privacy/primitives/derived-keys";
-import { OPAQUE_CREDENTIAL_ID } from "@/lib/privacy/secrets/catalog";
+import { runSecretBlobTransaction } from "@/lib/privacy/secrets/uploads.server";
 
 const betterAuthSchema = {
   user: users,
@@ -279,6 +303,10 @@ const betterAuthSchema = {
   invitation: invitations,
   jwks,
   oidc4vciOffer: oidc4vciOffers,
+  oidc4vciApproval: oidc4vciApprovals,
+  oidc4vciCredentialQuota: oidc4vciCredentialQuotas,
+  oidc4vciCredentialSpend: oidc4vciCredentialSpends,
+  oidc4vciGrantSelection: oidc4vciGrantSelections,
   oidc4vciIssuedCredential: oidc4vciIssuedCredentials,
   haipVpSession: haipVpSessions,
   cibaRequest: cibaRequests,
@@ -335,7 +363,8 @@ const resolveLastLoginMethod = (ctx: { path?: string }): LoginMethod | null => {
   }
   if (
     path.startsWith("/sign-in/magic-link") ||
-    path.startsWith("/magic-link/verify")
+    path.startsWith("/magic-link/verify") ||
+    path.startsWith("/verify-email")
   ) {
     return "magic-link";
   }
@@ -445,7 +474,6 @@ const cimdOptions = {
 const authIssuer = getAuthIssuer();
 const appUrl = env.NEXT_PUBLIC_APP_URL.replace(/\/+$/, "");
 const WHITESPACE_RE = /\s+/;
-const oidc4vciCredentialAudience = `${authIssuer}/oidc4vci/credential`;
 const rpApiAudience = `${authIssuer}/resource/rp-api`;
 const identityClaimKeys = Array.from(
   new Set(Object.values(IDENTITY_SCOPE_CLAIMS).flat())
@@ -456,16 +484,6 @@ const defaultClientScopes = [
   "proof:sybil",
   ...PROOF_SCOPES,
   ...IDENTITY_SCOPES,
-];
-const allowedClientScopes = [
-  ...defaultClientScopes,
-  "compliance:read",
-  "email",
-  "proof:humanity",
-  "proof:humanity:rp_unique",
-  "poh",
-  "offline_access",
-  ...AGENT_BOOTSTRAP_SCOPES,
 ];
 const oidcStandardClaims = [
   "sub",
@@ -501,35 +519,53 @@ const isPlaywrightE2e =
   typeof process.env.E2E_DATABASE_PATH === "string" ||
   typeof process.env.E2E_TURSO_DATABASE_URL === "string";
 const enableEmailAndPassword = isOidcE2e || isPlaywrightE2e;
-// No `scope` here: the plugin would then issue a credential to any token
-// carrying that scope, and `identity_verification` is a hidden scope that
-// consent grants without showing it. Issuance stays bound to the token's
-// credential configuration; the metadata route advertises the scope (HAIP §4.1).
-const oidc4vciCredentialConfigurations: Oidc4vciOptions["credentialConfigurations"] =
-  [
-    {
-      id: "identity_verification",
-      vct: "urn:credential:identity-verification:v1",
-      format: "dc+sd-jwt",
-      sdJwt: {
-        disclosures: [...PROOF_DISCLOSURE_KEYS],
-        decoyCount: 3,
-      },
+const oidc4vciCredentialConfigurations = [
+  {
+    id: "identity_verification",
+    scope: "identity_verification",
+    vct: "urn:credential:identity-verification:v1",
+    format: "dc+sd-jwt",
+    sdJwt: {
+      disclosures: [...PROOF_DISCLOSURE_KEYS],
+      decoyCount: 3,
     },
-    ...(isOidcE2e
-      ? [
-          {
-            id: "identity_verification_deferred",
-            vct: "urn:credential:identity-verification:v1:deferred",
-            format: "dc+sd-jwt" as const,
-            sdJwt: {
-              disclosures: [...PROOF_DISCLOSURE_KEYS],
-              decoyCount: 3,
-            },
+  },
+  ...(isOidcE2e
+    ? [
+        {
+          id: "identity_verification_deferred",
+          scope: "identity_verification_deferred",
+          vct: "urn:credential:identity-verification:v1:deferred",
+          format: "dc+sd-jwt" as const,
+          sdJwt: {
+            disclosures: [...PROOF_DISCLOSURE_KEYS],
+            decoyCount: 3,
           },
-        ]
-      : []),
-  ];
+        },
+      ]
+    : []),
+] satisfies Oidc4vciOptions["credentialConfigurations"];
+
+const credentialScopes = oidc4vciCredentialConfigurations.map(
+  ({ scope }) => scope
+);
+const allowedClientScopes = [
+  ...defaultClientScopes,
+  "compliance:read",
+  ...credentialScopes,
+  "email",
+  "proof:humanity",
+  "proof:humanity:rp_unique",
+  "poh",
+  "offline_access",
+  ...AGENT_BOOTSTRAP_SCOPES,
+];
+const credentialAuthorizationOptions = {
+  credentialAudience: oidc4vciCredentialAudience,
+  credentialIssuer: authIssuer,
+  authorizationServer: authIssuer,
+  credentialConfigurations: oidc4vciCredentialConfigurations,
+};
 
 const oidc4vciDeferredIssuance = isOidcE2e
   ? {
@@ -556,8 +592,8 @@ if (isDev) {
 }
 
 // HAIP §4.4: wallet providers whose client attestations and key attestations
-// Zentity accepts. Without any, wallets authenticate as public clients and
-// prove keys with `jwt` proofs only.
+// Zentity accepts. Wallets can also authenticate with a registered secret
+// and prove holder keys with JWT proofs.
 const trustedWalletIssuers = env.TRUSTED_WALLET_ISSUERS as
   | TrustedIssuer[]
   | undefined;
@@ -2057,11 +2093,77 @@ const cibaAuthorizationDetailsTypes = Object.fromEntries(
   ])
 );
 
+const authDatabaseOptions = {
+  provider: "sqlite",
+  schema: betterAuthSchema,
+} as const;
+
+type AuthWriteTransaction = Parameters<
+  Parameters<typeof runSecretBlobTransaction>[0]
+>[0];
+
+const authWriteExecutors = new WeakMap<
+  Awaited<ReturnType<typeof getCurrentAdapter>>,
+  AuthWriteTransaction
+>();
+
+function createAuthAdapter(
+  options: BetterAuthOptions,
+  tx?: AuthWriteTransaction
+) {
+  const adapter = drizzleAdapter(tx ?? db, {
+    ...authDatabaseOptions,
+    transaction: !tx,
+  })(options);
+
+  if (tx) {
+    authWriteExecutors.set(adapter, tx);
+  } else {
+    adapter.transaction = (callback) =>
+      runSecretBlobTransaction((executor) =>
+        callback(createAuthAdapter(options, executor))
+      );
+  }
+
+  const create = adapter.create;
+  adapter.create = <T extends Record<string, unknown>, R = T>(
+    input: Parameters<typeof create<T, R>>[0]
+  ): Promise<R> => {
+    const data = input.data as { credentialID?: unknown; userId?: unknown };
+    if (input.model === "passkey" || input.model === "session") {
+      const save = (executor?: AuthWriteTransaction) =>
+        executor && executor !== tx
+          ? drizzleAdapter(
+              executor,
+              authDatabaseOptions
+            )(options).create<T, R>(input)
+          : create<T, R>(input);
+      return input.model === "passkey"
+        ? persistPasskeyRegistration(data, save, tx)
+        : persistOpaqueLoginSession(data.userId, save, tx);
+    }
+    return create<T, R>(input);
+  };
+
+  const remove = adapter.delete;
+  adapter.delete = (input) => {
+    const [id] = input.where;
+    if (
+      input.model === "passkey" &&
+      input.where.length === 1 &&
+      id?.field === "id" &&
+      typeof id.value === "string" &&
+      (id.operator === undefined || id.operator === "eq")
+    ) {
+      return persistPasskeyRemoval(id.value, tx);
+    }
+    return remove(input);
+  };
+  return adapter;
+}
+
 export const auth = betterAuth({
-  database: drizzleAdapter(db, {
-    provider: "sqlite",
-    schema: betterAuthSchema,
-  }),
+  database: createAuthAdapter,
   secret: env.BETTER_AUTH_SECRET,
   baseURL: authIssuer,
   trustedOrigins: getTrustedOrigins(),
@@ -2171,19 +2273,6 @@ export const auth = betterAuth({
   user: {
     deleteUser: {
       enabled: true,
-      // Runs only once the endpoint's checks pass, so a refused deletion
-      // leaves the vault and identity data in place.
-      beforeDelete: async (user) => {
-        const [
-          { deleteIdentityData },
-          { deleteBlockchainAttestationsByUserId },
-        ] = await Promise.all([
-          import("@/lib/db/queries/identity"),
-          import("@/lib/db/queries/attestation"),
-        ]);
-        await deleteIdentityData(user.id);
-        await deleteBlockchainAttestationsByUserId(user.id);
-      },
     },
     changeEmail: {
       enabled: true,
@@ -2203,7 +2292,8 @@ export const auth = betterAuth({
     user: {
       delete: {
         before: async (user) => {
-          await deletePairwiseSubjectsForUser(user.id);
+          const { eraseUser } = await import("@/lib/db/queries/auth");
+          await eraseUser(user.id, runAuthWriteTransaction);
         },
       },
     },
@@ -2260,17 +2350,39 @@ export const auth = betterAuth({
         fieldName: "authContextId",
       },
     },
-    // Cookie caching with JWE encryption for better performance.
-    // Reduces database queries by caching session in encrypted cookies.
-    // NOTE: Our passkey session creation now signs cookies correctly (HMAC-SHA256),
-    // so this cache works properly with manually created sessions.
-    cookieCache: {
-      enabled: true,
-      maxAge: 5 * 60, // 5 minute cache
-    },
   },
   hooks: {
     before: createAuthMiddleware(async (ctx) => {
+      if (
+        ctx.path === "/admin/update-user" &&
+        ctx.body?.data &&
+        (Object.hasOwn(ctx.body.data, "email") ||
+          Object.hasOwn(ctx.body.data, "emailVerified"))
+      ) {
+        throw new APIError("FORBIDDEN", {
+          message:
+            "Only the account owner can change or verify the email address.",
+        });
+      }
+
+      if (ctx.path === "/admin/remove-user") {
+        const { eraseUser } = await import("@/lib/db/queries/auth");
+        // The plugin validates the caller before invoking these adapter methods.
+        // Leave session deletion to the same transaction as the user erase.
+        return {
+          context: {
+            context: {
+              internalAdapter: {
+                ...ctx.context.internalAdapter,
+                deleteUserSessions: () => Promise.resolve(),
+                deleteUser: (userId: string) =>
+                  eraseUser(userId, runAuthWriteTransaction),
+              },
+            },
+          },
+        };
+      }
+
       if (ctx.path === "/oauth2/register") {
         return beforeDcrRegister(ctx);
       }
@@ -2335,17 +2447,29 @@ export const auth = betterAuth({
         return beforeConsentStripIdentityScopes(ctx);
       }
       if (ctx.path === "/oauth2/par") {
-        if (!ctx.body?.resource) {
+        if (
+          !(
+            ctx.body?.resource ||
+            (ctx.body &&
+              (await isCredentialAuthorizationRequest(
+                ctx,
+                credentialAuthorizationOptions,
+                ctx.body
+              )))
+          )
+        ) {
           throw new APIError("BAD_REQUEST", {
             error: "invalid_request",
             error_description:
               "resource parameter is required for PAR requests",
           });
         }
-        await readRepeatedFormResources(ctx);
-        refuseWalletAudience(ctx.body.resource);
-        beforeValidateResourceUri(ctx);
-        normalizeUserTokenResources(ctx.body, { allowWalletAudience: false });
+        if (ctx.body?.resource) {
+          await readRepeatedFormResources(ctx);
+          refuseWalletAudience(ctx.body.resource);
+          beforeValidateResourceUri(ctx);
+          normalizeUserTokenResources(ctx.body, { allowWalletAudience: false });
+        }
         return;
       }
       if (ctx.path === "/oauth2/authorize") {
@@ -2396,6 +2520,7 @@ export const auth = betterAuth({
       adminRoles: ["admin"],
     }),
     opaque({
+      write: runAuthWriteTransaction,
       serverSetup: () => env.OPAQUE_SERVER_SETUP,
       // Records how each password was set, and keeps a reset by email from
       // adding a password to a passkey account (`recovery-factors.ts`).
@@ -2405,16 +2530,37 @@ export const auth = betterAuth({
         await sendResetPasswordEmail({ user, url });
       },
       onPasswordReset: async ({ user }) => {
-        await detachVaultCredential(user.id, OPAQUE_CREDENTIAL_ID);
         await notifyRecoveryFactorChange({
           notice: "password_reset",
           userId: user.id,
         });
       },
-      revokeSessionsOnPasswordReset: true,
     }),
     anonymous({
       emailDomainName: ANONYMOUS_EMAIL_DOMAIN,
+      disableDeleteAnonymousUser: true,
+      onLinkAccount: async ({ anonymousUser, newUser }) => {
+        if (
+          anonymousUser.user.id === newUser.user.id ||
+          newUser.user.isAnonymous
+        ) {
+          return;
+        }
+        await queueAfterTransactionHook(
+          async () => {
+            const { eraseUser } = await import("@/lib/db/queries/auth");
+            await eraseUser(anonymousUser.user.id, runAuthWriteTransaction);
+          },
+          {
+            onError: (error) => {
+              logError(error, {
+                userId: anonymousUser.user.id,
+                operation: "anonymous-post-link-erasure",
+              });
+            },
+          }
+        );
+      },
     }),
     magicLink({
       sendMagicLink: async ({ email, url }) => {
@@ -2435,10 +2581,14 @@ export const auth = betterAuth({
       // A passkey on an account that holds one needs a recent user-verified
       // passkey sign-in or an account recovery (`recovery-factors.ts`).
       registration: {
-        afterVerification: async ({ ctx, verification }) => {
+        afterVerification: async ({ ctx, verification, clientData }) => {
           const credentialId = verification.registrationInfo?.credential.id;
           if (credentialId) {
-            await authorizePasskeyEnrollment(ctx, credentialId);
+            await authorizePasskeyEnrollment(
+              ctx,
+              credentialId,
+              clientData as { vaultWrapper?: unknown }
+            );
           }
         },
       },
@@ -2496,7 +2646,7 @@ export const auth = betterAuth({
       // user id encrypted in `ba_sub`, which UserInfo, introspection, and
       // every `validateAccessToken` caller read back.
       accessTokenSubject: "pairwise",
-      scopes: [...OAUTH_SCOPES],
+      scopes: [...new Set([...OAUTH_SCOPES, ...credentialScopes])],
       grantTypes: [
         "authorization_code",
         "client_credentials",
@@ -2531,9 +2681,9 @@ export const auth = betterAuth({
         },
       ],
       // Enable RFC 7591 Dynamic Client Registration for OIDC4VCI wallets
-      // Wallets can self-register via POST /api/auth/oauth/register
+      // Wallets can self-register via POST /api/auth/oauth2/register
       allowDynamicClientRegistration: true,
-      // Allow public clients (no client_secret) - required for mobile/browser wallets
+      // Ordinary OAuth clients can register as public clients.
       allowUnauthenticatedClientRegistration: true,
       // A dynamically registered client with post-logout redirects is asking
       // for RP-initiated logout. Enabling it makes the provider refuse any
@@ -2728,12 +2878,10 @@ export const auth = betterAuth({
     exactDisclosureClaimsPlugin(),
     verifiedClaimsPlugin(),
     oidc4vci({
-      defaultWalletClientId: BUILT_IN_WALLET_CLIENT_ID,
-      credentialIssuer: authIssuer,
+      ...credentialAuthorizationOptions,
       issuerBaseURL: authIssuer,
-      credentialAudience: oidc4vciCredentialAudience,
-      authorizationServer: authIssuer,
-      credentialConfigurations: oidc4vciCredentialConfigurations,
+      authorizeCredentialOffer: ({ session, userId, clientId }) =>
+        session.user.id === userId && canRedeemCredentialOffers(clientId),
       // The credential endpoints require DPoP-bound tokens and ES256 proofs
       // through the haip plugin's defaults.
       ...(trustedWalletIssuers
@@ -2748,8 +2896,15 @@ export const auth = betterAuth({
       ...(x5cChain
         ? { resolveCredentialHeaders: createX5cHeaders(x5cChain) }
         : {}),
-      resolveClaims: async ({ user }: { user: { id: string } }) =>
-        buildCredentialClaims(user.id),
+      statusList: { ttlSeconds: 300 },
+      credentialClock: readCredentialDatabaseClock,
+      resolveClaims: async ({ user, requestedClaims }) => {
+        const { claims, issuanceContext } =
+          await resolveCredentialClaimEvidence(user.id, requestedClaims);
+        return { ...claims, [credentialIssuanceContext]: issuanceContext };
+      },
+      resolveCredentialExpiry,
+      resolvePublishedJwks: getPublishedJwks,
       ...(oidc4vciDeferredIssuance
         ? { deferredIssuance: oidc4vciDeferredIssuance }
         : {}),
@@ -2825,3 +2980,34 @@ export const auth = betterAuth({
 });
 
 export type Session = typeof auth.$Infer.Session;
+
+export async function runAuthWriteTransaction<T>(
+  operation: AuthWriteOperation<T>
+): Promise<T> {
+  const request = tryGetCurrentAuthEndpointContext();
+  const baseContext = (await auth.$context) as unknown as AuthContext;
+  const context = request?.context ?? baseContext;
+  const write = () =>
+    runWithTransaction(
+      context.adapter,
+      async () => {
+        const adapter = await getCurrentAdapter(context.adapter);
+        const executor = authWriteExecutors.get(adapter);
+        if (!executor) {
+          throw new Error("An auth write requires a transaction executor.");
+        }
+        return operation(executor, baseContext.internalAdapter);
+      },
+      {
+        onAfterCommitHookError: (error) => {
+          logError(error, { operation: "auth-write-after-commit" });
+        },
+      }
+    );
+
+  return request
+    ? write()
+    : runWithRequestState(new WeakMap(), () =>
+        runWithEndpointContext({ context }, write)
+      );
+}

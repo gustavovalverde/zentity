@@ -21,6 +21,7 @@ export type FlowStage =
   | "verifying"
   | "vault_pending"
   | "finalizing"
+  | "finalization_timeout"
   | "success"
   | "error"
   | "timeout";
@@ -161,22 +162,26 @@ export function StatusDisplay({
     );
   }
 
-  if (stage === "timeout") {
+  if (stage === "timeout" || stage === "finalization_timeout") {
+    const finalizationTimedOut = stage === "finalization_timeout";
     return (
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-warning">
             <Clock className="h-5 w-5" />
-            Connection Timed Out
+            {finalizationTimedOut
+              ? "Encryption Status Unavailable"
+              : "Connection Timed Out"}
           </CardTitle>
           <CardDescription>
-            No response within 5 minutes. Make sure the ZKPassport app is
-            installed and your phone is connected to the internet.
+            {finalizationTimedOut
+              ? "We couldn’t confirm that encryption finished. Check the status again."
+              : "No response within 5 minutes. Make sure the ZKPassport app is installed and your phone is connected to the internet."}
           </CardDescription>
         </CardHeader>
         <CardContent>
           <Button className="w-full" onClick={onRetry} variant="outline">
-            Try Again
+            {finalizationTimedOut ? "Check Status" : "Try Again"}
           </Button>
         </CardContent>
       </Card>

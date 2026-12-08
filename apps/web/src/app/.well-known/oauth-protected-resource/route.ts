@@ -30,7 +30,6 @@ export function GET() {
       ...PROOF_SCOPES,
       "compliance:read",
       ...IDENTITY_SCOPES,
-      "identity_verification",
       "poh",
     ],
     bearer_methods_supported: ["header"],

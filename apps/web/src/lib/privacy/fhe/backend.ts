@@ -16,6 +16,7 @@ import {
   recordFhePayloadBytes,
 } from "@/lib/observability/metrics";
 import { hashIdentifier, withSpan } from "@/lib/observability/telemetry";
+import { signFheRegistrationReservation } from "@/lib/privacy/fhe/registration-reservation";
 
 function getInternalServiceAuthHeaders(
   requestId?: string,
@@ -247,13 +248,29 @@ export function encryptBatchFhe(args: {
 }
 
 export function registerFheKey(args: {
+  keyId: string;
+  bundleFingerprint: string;
+  reservationExpiresAt: number;
   serverKey: Uint8Array;
   publicKey: Uint8Array;
   requestId?: string | undefined;
   flowId?: string | undefined;
 }): Promise<FheRegisterKeyResult> {
   const url = `${env.FHE_SERVICE_URL}/keys/register`;
+  const { reservationExpiresAt } = args;
+  const reservation = signFheRegistrationReservation(
+    env.FHE_RESERVATION_SECRET,
+    {
+      keyId: args.keyId,
+      bundleFingerprint: args.bundleFingerprint,
+      reservationExpiresAt,
+    }
+  );
   const payload = {
+    keyId: args.keyId,
+    bundleFingerprint: args.bundleFingerprint,
+    reservationExpiresAt,
+    reservation,
     serverKey: args.serverKey,
     publicKey: args.publicKey,
   };
@@ -279,5 +296,17 @@ export function registerFheKey(args: {
           ),
         })
     )
+  );
+}
+
+export async function retireFheKey(keyId: string): Promise<void> {
+  await fetchMsgpack(
+    `${env.FHE_SERVICE_URL}/keys/retire`,
+    { keyId },
+    {
+      method: "POST",
+      timeoutMs: 5000,
+      headers: buildMsgpackHeaders(getInternalServiceAuthHeaders()),
+    }
   );
 }

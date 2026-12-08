@@ -100,7 +100,9 @@ export async function IdentityCard({
   // Tier 0 or 1: Show CTA or incomplete proofs warning
   if (tier < 2) {
     if (
-      details?.documentVerified &&
+      details?.hasSecuredKeys &&
+      !details.missingProfileSecret &&
+      details.documentVerified &&
       details.livenessVerified &&
       details.faceMatchVerified &&
       details.zkProofsComplete &&

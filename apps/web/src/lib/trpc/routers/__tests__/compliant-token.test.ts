@@ -4,6 +4,11 @@ import type { Session } from "@/lib/auth/auth-config";
 import { parseUnits } from "viem";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+vi.mock("next/server", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("next/server")>()),
+  after: vi.fn(),
+}));
+
 const mockCanCreateProvider = vi.fn();
 const mockCreateProvider = vi.fn();
 const mockGetNetworkById = vi.fn();
@@ -48,10 +53,13 @@ vi.mock("@/lib/blockchain/attestation/providers", () => ({
   createProvider: (...args: unknown[]) => mockCreateProvider(...args),
 }));
 
-vi.mock("@/lib/db/queries/attestation", () => ({
+vi.mock("@/lib/db/queries/attestation", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/db/queries/attestation")>()),
   getBlockchainAttestationByUserAndNetwork: (...args: unknown[]) =>
     mockGetAttestation(...args),
 }));
+
+import { createTestUser } from "@/test-utils/db-test-utils";
 
 const authedSession = {
   user: { id: "test-user" },
@@ -148,7 +156,6 @@ describe("compliantTokenRouter.isAttested", () => {
 
 const WALLET = "0x0000000000000000000000000000000000000001";
 const TOKEN = "0x00000000000000000000000000000000000000bb";
-const MINT_TX = `0x${"2".repeat(64)}`;
 const UINT64_MAX = 2n ** 64n - 1n;
 
 function strongTier2Posture(): SecurityPosture {
@@ -193,6 +200,7 @@ function networkWithChain(chainId: number) {
     name: "Net",
     chainId,
     rpcUrl: "https://rpc.example",
+    registrarPrivateKey: "0xregistrar",
     type: "confidential",
     features: ["encrypted"],
     contracts: {
@@ -204,13 +212,9 @@ function networkWithChain(chainId: number) {
 }
 
 describe("compliantTokenRouter.mint", () => {
-  const writeContract = vi.fn();
-  let userSeq = 0;
-
-  function session() {
-    userSeq += 1;
+  async function session() {
     return {
-      user: { id: `mint-user-${userSeq}` },
+      user: { id: await createTestUser() },
       session: { id: "test-session" },
     } as unknown as Session;
   }
@@ -224,38 +228,24 @@ describe("compliantTokenRouter.mint", () => {
     });
     mockGetNetworkById.mockReturnValue(networkWithChain(31_337));
     mockCanCreateProvider.mockReturnValue(true);
-    mockCreateProvider.mockReturnValue({
-      getWalletClient: () => ({ writeContract }),
-    });
     mockReadContract.mockResolvedValue(0n);
-    writeContract.mockResolvedValue(MINT_TX);
-    mockWaitForReceipt.mockResolvedValue({});
   });
 
-  it("mints through the provider wallet client and waits for the receipt", async () => {
-    const caller = await createCaller(session());
-
-    await expect(
-      caller.mint({
-        networkId: "net",
-        walletAddress: WALLET,
-        amount: parseUnits("10", 18).toString(),
-      })
-    ).resolves.toEqual({ success: true, txHash: MINT_TX });
-    expect(writeContract).toHaveBeenCalledWith(
-      expect.objectContaining({
-        functionName: "mint",
-        args: [WALLET, parseUnits("10", 18)],
-      })
-    );
-    expect(mockWaitForReceipt).toHaveBeenCalledWith({
-      hash: MINT_TX,
-      confirmations: 1,
-    });
+  it("returns the same open mint reservation without waiting for a receipt", async () => {
+    const caller = await createCaller(await session());
+    const input = {
+      networkId: "net",
+      walletAddress: WALLET,
+      amount: parseUnits("10", 18).toString(),
+    };
+    const first = await caller.mint(input);
+    expect(first).toMatchObject({ status: "pending", id: expect.any(String) });
+    await expect(caller.mint(input)).resolves.toEqual(first);
+    expect(mockWaitForReceipt).not.toHaveBeenCalled();
   });
 
   it("rejects amounts above the 10 token limit", async () => {
-    const caller = await createCaller(session());
+    const caller = await createCaller(await session());
 
     await expect(
       caller.mint({
@@ -264,12 +254,12 @@ describe("compliantTokenRouter.mint", () => {
         amount: (parseUnits("10", 18) + 1n).toString(),
       })
     ).rejects.toThrow("Amount exceeds maximum mint limit (10 tokens)");
-    expect(writeContract).not.toHaveBeenCalled();
+    expect(mockWaitForReceipt).not.toHaveBeenCalled();
   });
 
   it("rejects a mint that would exceed the euint64 supply cap", async () => {
     mockReadContract.mockResolvedValue(UINT64_MAX - 5n * 10n ** 18n);
-    const caller = await createCaller(session());
+    const caller = await createCaller(await session());
 
     await expect(
       caller.mint({
@@ -280,17 +270,17 @@ describe("compliantTokenRouter.mint", () => {
     ).rejects.toThrow(
       "Supply cap reached. Only 5.00 tokens can be minted (euint64 limit)."
     );
-    expect(writeContract).not.toHaveBeenCalled();
+    expect(mockWaitForReceipt).not.toHaveBeenCalled();
   });
 
   it("throws for an unsupported chain instead of skipping the supply pre-check", async () => {
     mockGetNetworkById.mockReturnValue(networkWithChain(1337));
-    const caller = await createCaller(session());
+    const caller = await createCaller(await session());
 
     await expect(
       caller.mint({ networkId: "net", walletAddress: WALLET, amount: "1" })
     ).rejects.toThrow("Unsupported chain ID: 1337");
     expect(mockReadContract).not.toHaveBeenCalled();
-    expect(writeContract).not.toHaveBeenCalled();
+    expect(mockWaitForReceipt).not.toHaveBeenCalled();
   });
 });

@@ -32,7 +32,8 @@ cd "$REPO_ROOT"
 rsync -a \
   --exclude='node_modules' --exclude='.next' --exclude='.next-prod' \
   --exclude='.data' --exclude='coverage' --exclude='playwright-report' \
-  --exclude='test-results' --exclude='e2e' --exclude='.claude' \
+  --exclude='test-results' --exclude='e2e' --exclude='playwright.config.mts' \
+  --exclude='.claude' \
   --exclude='.cursor' --exclude='*.tsbuildinfo' --exclude='dist' \
   --exclude='build' --exclude='public/bb' \
   --exclude='public/tfhe' --exclude='public/tfhe_bg.wasm' \

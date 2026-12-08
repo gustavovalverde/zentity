@@ -35,7 +35,7 @@ const mockGetProofTypesByUserVerificationAndSession = vi.fn();
 const mockGetProofHashesByUserVerificationAndSession = vi.fn();
 const mockCloseProofSession = vi.fn();
 const mockCreateProofSession = vi.fn();
-const mockGetActiveCredentialBindingCommitments = vi.fn();
+const mockGetVaultBindingCommitment = vi.fn();
 const mockInsertProofArtifact = vi.fn();
 const mockGetLatestSignedClaimByUserTypeAndVerification = vi.fn();
 const mockUpsertAttestationEvidence = vi.fn();
@@ -102,8 +102,8 @@ vi.mock("@/lib/db/queries/privacy", async (importOriginal) => {
       mockGetProofHashesByUserVerificationAndSession(...args),
     closeProofSession: (...args: unknown[]) => mockCloseProofSession(...args),
     createProofSession: (...args: unknown[]) => mockCreateProofSession(...args),
-    getActiveCredentialBindingCommitments: (...args: unknown[]) =>
-      mockGetActiveCredentialBindingCommitments(...args),
+    getVaultBindingCommitment: (...args: unknown[]) =>
+      mockGetVaultBindingCommitment(...args),
     insertProofArtifact: (...args: unknown[]) =>
       mockInsertProofArtifact(...args),
     getLatestSignedClaimByUserTypeAndVerification: (...args: unknown[]) =>
@@ -264,10 +264,27 @@ describe("proof router replay and context binding", () => {
       circuitType: "identity_binding",
       noirVersion: null,
       circuitHash: null,
-      circuitId: null,
-      verificationKeyHash: null,
+      circuitId: "ultrahonk:vk",
+      bytecodeHash: "bytecode",
+      verificationKeyHash: "vk",
       verificationKeyPoseidonHash: null,
-      bbVersion: null,
+      bbVersion: "6.0.0",
+      evidence: {
+        version: 2,
+        proofSystem: "UltraHonk",
+        verifiedAt: "2026-12-01T00:00:00.000Z",
+        expiresAt: "2027-12-01T00:00:00.000Z",
+        verifier: { library: "@aztec-foundation/bb.js", version: "6.0.0" },
+        circuits: [
+          {
+            circuitId: "ultrahonk:vk",
+            circuitVersion: "bytecode",
+            verificationKeyHash: "vk",
+            proofHash: "verified-proof-digest",
+            publicInputsHash: "verified-public-inputs-digest",
+          },
+        ],
+      },
     });
     mockGetProofSessionById.mockResolvedValue({
       id: proofSessionId,
@@ -286,9 +303,7 @@ describe("proof router replay and context binding", () => {
     mockGetProofHashesByUserVerificationAndSession.mockResolvedValue([]);
     mockCloseProofSession.mockResolvedValue(undefined);
     mockCreateProofSession.mockResolvedValue(undefined);
-    mockGetActiveCredentialBindingCommitments.mockResolvedValue([
-      baseCommitment,
-    ]);
+    mockGetVaultBindingCommitment.mockResolvedValue(baseCommitment);
     mockGetActiveChallengeCount.mockResolvedValue(1);
     mockReconcileIdentityBundle.mockResolvedValue({
       changed: false,
@@ -744,6 +759,27 @@ describe("proof router replay and context binding", () => {
       verificationId: "ver-2",
     });
 
+    expect(mockInsertProofArtifact).toHaveBeenCalledWith(
+      expect.objectContaining({
+        verificationEvidence: {
+          version: 2,
+          proofSystem: "UltraHonk",
+          verifiedAt: expect.any(String),
+          expiresAt: expect.any(String),
+          verifier: { library: "@aztec-foundation/bb.js", version: "6.0.0" },
+          circuits: [
+            {
+              circuitId: "ultrahonk:vk",
+              circuitVersion: "bytecode",
+              verificationKeyHash: "vk",
+              proofHash: "verified-proof-digest",
+              publicInputsHash: "verified-public-inputs-digest",
+            },
+          ],
+        },
+      }),
+      expect.anything()
+    );
     expect(mockMaterializeVerificationChecks).toHaveBeenCalledWith(
       "user-123",
       "ver-2",

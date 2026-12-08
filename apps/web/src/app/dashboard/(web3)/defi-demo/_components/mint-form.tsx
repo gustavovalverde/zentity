@@ -8,7 +8,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
  * Tokens are minted by the server (owner) to the user's wallet.
  */
 import { CheckCircle, Coins, ExternalLink } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { parseUnits } from "viem";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -35,13 +35,11 @@ const DECIMAL_AMOUNT_PATTERN = /^\d+(\.\d+)?$/;
 const TOKEN_DECIMALS = 18;
 
 interface MintFormProps {
-  explorerUrl: string | null;
   networkId: string;
   walletAddress: string;
 }
 
 export function MintForm({
-  explorerUrl,
   networkId,
   walletAddress,
 }: Readonly<MintFormProps>) {
@@ -60,24 +58,45 @@ export function MintForm({
 
   const mintMutation = useMutation(
     trpc.compliantToken.mint.mutationOptions({
-      onSuccess: () => {
-        // Refresh token info and history
-        queryClient
-          .invalidateQueries(
-            trpc.compliantToken.info.queryFilter({ networkId })
-          )
-          .catch(reportRejection);
-        queryClient
-          .invalidateQueries(
-            trpc.compliantToken.history.queryFilter({
-              networkId,
-              walletAddress,
-            })
-          )
-          .catch(reportRejection);
+      onSuccess: (reservation) => {
+        queryClient.setQueryData(
+          trpc.compliantToken.mintStatus.queryKey(),
+          reservation
+        );
+      },
+      onSettled: () => {
+        mintStatus.refetch().catch(reportRejection);
       },
     })
   );
+  const mintStatus = useQuery(
+    trpc.compliantToken.mintStatus.queryOptions(undefined, {
+      refetchInterval: (query) =>
+        query.state.data?.status === "pending" ? 2000 : false,
+    })
+  );
+  const mint = mintStatus.data;
+  const isPending = mintMutation.isPending || mint?.status === "pending";
+
+  useEffect(() => {
+    if (mint?.status === "succeeded" && mint.networkId === networkId) {
+      Promise.all([
+        queryClient.invalidateQueries(
+          trpc.compliantToken.info.queryFilter({ networkId })
+        ),
+        queryClient.invalidateQueries(
+          trpc.compliantToken.history.queryFilter({ networkId, walletAddress })
+        ),
+      ]).catch(reportRejection);
+    }
+  }, [
+    mint?.status,
+    mint?.networkId,
+    networkId,
+    queryClient,
+    trpc,
+    walletAddress,
+  ]);
 
   const remainingTokens = tokenInfo?.remainingTokens ?? 18.4;
   const isSupplyExhausted = remainingTokens <= 0;
@@ -137,7 +156,7 @@ export function MintForm({
                 <Input
                   aria-invalid={Boolean(amountError)}
                   autoComplete="off"
-                  disabled={mintMutation.isPending}
+                  disabled={isPending}
                   id="mint-amount"
                   inputMode="decimal"
                   max="10"
@@ -156,11 +175,8 @@ export function MintForm({
                   type="number"
                   value={amount}
                 />
-                <Button
-                  disabled={mintMutation.isPending || isSupplyExhausted}
-                  type="submit"
-                >
-                  {mintMutation.isPending ? (
+                <Button disabled={isPending || isSupplyExhausted} type="submit">
+                  {isPending ? (
                     <Spinner aria-hidden="true" className="mr-2" />
                   ) : null}
                   Mint
@@ -177,22 +193,38 @@ export function MintForm({
               </span>
             ) : (
               <>
-                {remainingTokens.toFixed(2)} tokens remaining. Rate limited to 3
+                {remainingTokens.toFixed(2)} tokens remaining. Up to 3 new
                 requests per hour.
               </>
             )}
           </p>
         </form>
 
-        {mintMutation.isSuccess && mintMutation.data ? (
+        {mint?.status === "pending" ? (
+          <Alert variant="info">
+            <AlertDescription>
+              Mint queued. Waiting for confirmation.
+            </AlertDescription>
+          </Alert>
+        ) : null}
+        {mint?.status === "failed" ? (
+          <Alert variant="destructive">
+            <AlertDescription>
+              {mint.failureReason ?? "The mint could not be prepared."}
+            </AlertDescription>
+          </Alert>
+        ) : null}
+        {mint?.status === "succeeded" &&
+        !mintStatus.isFetching &&
+        !mintMutation.isPending ? (
           <Alert variant="success">
             <CheckCircle className="h-4 w-4" />
             <AlertDescription>
               <p className="font-medium">Tokens minted successfully!</p>
-              {mintMutation.data.txHash && explorerUrl ? (
+              {mint.explorerUrl ? (
                 <a
                   className="mt-1 flex items-center gap-1 text-xs hover:underline"
-                  href={`${explorerUrl}/tx/${mintMutation.data.txHash}`}
+                  href={mint.explorerUrl}
                   rel="noopener noreferrer"
                   target="_blank"
                 >
@@ -204,7 +236,9 @@ export function MintForm({
           </Alert>
         ) : null}
 
-        {mintMutation.error ? (
+        {mintMutation.error &&
+        !mintStatus.isFetching &&
+        mint?.status !== "pending" ? (
           <Alert variant="destructive">
             <AlertDescription>{mintMutation.error.message}</AlertDescription>
           </Alert>

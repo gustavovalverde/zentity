@@ -8,18 +8,17 @@ import { SECRET_TYPES } from "@/lib/privacy/secrets/catalog";
 import {
   type EnrollmentCredential,
   loadSecret,
+  loadSecretWithVaultKey,
   storeSecretWithCredential,
+  type VaultKey,
 } from "@/lib/privacy/secrets/vault";
-import { trpc } from "@/lib/trpc/client";
 
-import { computePublicKeyFingerprint } from "./keygen-client";
+import { computeFheBundleFingerprint } from "./bundle-fingerprint";
 
 interface StoredFheKeys {
   clientKey: Uint8Array;
   createdAt: string;
-  keyId?: string | undefined;
   publicKey: Uint8Array;
-  publicKeyFingerprint?: string | undefined;
   serverKey: Uint8Array;
 }
 
@@ -44,29 +43,6 @@ function serializeKeys(keys: StoredFheKeys): Uint8Array {
   });
 }
 
-function deserializeKeys(
-  payload: Uint8Array,
-  metadata?: Record<string, unknown> | null
-): StoredFheKeys {
-  const parsed = decode(payload) as {
-    clientKey: Uint8Array;
-    publicKey: Uint8Array;
-    serverKey: Uint8Array;
-    createdAt: string;
-  };
-  return {
-    clientKey: parsed.clientKey,
-    publicKey: parsed.publicKey,
-    serverKey: parsed.serverKey,
-    createdAt: parsed.createdAt,
-    keyId: typeof metadata?.keyId === "string" ? metadata.keyId : undefined,
-    publicKeyFingerprint:
-      typeof metadata?.publicKeyFingerprint === "string"
-        ? metadata.publicKeyFingerprint
-        : undefined,
-  };
-}
-
 function cacheKeys(secretId: string, keys: StoredFheKeys) {
   cached = { keys, secretId, cachedAt: Date.now() };
 }
@@ -84,6 +60,7 @@ function getCachedKeys(): StoredFheKeys | null {
 
 export async function storeFheKeysWithCredential(params: {
   keys: StoredFheKeys;
+  bundleFingerprint: string;
   credential: EnrollmentCredential;
 }): Promise<{ secretId: string }> {
   const secretPayload = serializeKeys(params.keys);
@@ -92,6 +69,7 @@ export async function storeFheKeysWithCredential(params: {
     plaintext: secretPayload,
     credential: params.credential,
     envelopeFormat: FHE_ENVELOPE_FORMAT,
+    bundleFingerprint: params.bundleFingerprint,
   });
 
   cacheKeys(result.secretId, params.keys);
@@ -99,71 +77,58 @@ export async function storeFheKeysWithCredential(params: {
   return { secretId: result.secretId };
 }
 
-export async function registerFheKeys(storedKeys: {
-  serverKey: Uint8Array;
-  publicKey: Uint8Array;
-}): Promise<string> {
+export async function registerFheKeys(
+  secretId: string,
+  storedKeys: {
+    serverKey: Uint8Array;
+    publicKey: Uint8Array;
+  }
+): Promise<string> {
   const { fetchMsgpack } = await import("@/lib/http/binary-transport");
   const { keyId } = await fetchMsgpack<{ keyId: string }>(
     "/api/fhe/keys/register",
-    { serverKey: storedKeys.serverKey, publicKey: storedKeys.publicKey },
+    {
+      secretId,
+      serverKey: storedKeys.serverKey,
+      publicKey: storedKeys.publicKey,
+    },
     { credentials: "include" }
   );
   return keyId;
 }
 
-export async function getStoredFheKeys(): Promise<StoredFheKeys | null> {
-  const cachedKeys = getCachedKeys();
+export async function getStoredFheKeys(
+  vaultKey?: VaultKey
+): Promise<StoredFheKeys | null> {
+  const cachedKeys =
+    !vaultKey || vaultKey.secretId === cached?.secretId
+      ? getCachedKeys()
+      : null;
   if (cachedKeys) {
     return cachedKeys;
   }
 
-  const result = await loadSecret({
+  const options = {
     secretType: SECRET_TYPE,
     expectedEnvelopeFormat: FHE_ENVELOPE_FORMAT,
     secretLabel: "encryption keys",
-  });
+  };
+  const result = vaultKey
+    ? await loadSecretWithVaultKey(vaultKey, options)
+    : await loadSecret(options);
 
   if (!result) {
     return null;
   }
 
-  const keys = deserializeKeys(result.plaintext, result.metadata);
-
-  if (keys.publicKeyFingerprint) {
-    const actual = await computePublicKeyFingerprint(keys.publicKey);
-    if (actual !== keys.publicKeyFingerprint) {
-      throw new Error("FHE public key fingerprint mismatch.");
-    }
+  const keys = decode(result.plaintext) as StoredFheKeys;
+  const fingerprint = await computeFheBundleFingerprint(keys);
+  if (fingerprint !== result.bundleFingerprint) {
+    throw new Error("FHE key bundle fingerprint mismatch.");
   }
 
   cacheKeys(result.secretId, keys);
   return keys;
-}
-
-export async function persistFheKeyId(
-  keyId: string,
-  publicKeyFingerprint?: string
-): Promise<void> {
-  let fingerprint = publicKeyFingerprint;
-  if (!fingerprint && cached?.keys.publicKey) {
-    fingerprint = await computePublicKeyFingerprint(cached.keys.publicKey);
-  }
-
-  await trpc.secrets.updateSecretMetadata.mutate({
-    secretType: SECRET_TYPE,
-    metadata: {
-      keyId,
-      ...(fingerprint ? { publicKeyFingerprint: fingerprint } : {}),
-    },
-  });
-
-  if (cached) {
-    cached.keys.keyId = keyId;
-    if (fingerprint) {
-      cached.keys.publicKeyFingerprint = fingerprint;
-    }
-  }
 }
 
 /**

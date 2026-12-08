@@ -4,40 +4,73 @@ import { config } from "../config.js";
 import { withToolAuth } from "../runtime/auth-context.js";
 import { zentityFetch } from "../services/zentity-api.js";
 
-interface AttestationNetwork {
-  attestation: {
-    confirmedAt: string | null;
-    explorerUrl?: string;
-    status: string;
-  } | null;
-  id: string;
-  name: string;
-}
+const validityStatusSchema = z.enum([
+  "pending",
+  "verified",
+  "failed",
+  "revoked",
+  "stale",
+]);
+const complianceTierSchema = z.number().int().min(0).max(3);
+const complianceStateSchema = z.object({
+  validityStatus: validityStatusSchema,
+  complianceTier: complianceTierSchema,
+});
+const attestationNetworksSchema = complianceStateSchema.extend({
+  networks: z.array(
+    z.object({
+      id: z.string(),
+      name: z.string(),
+      attestation: z
+        .object({
+          confirmedAt: z.string().nullable(),
+          explorerUrl: z.string().optional(),
+          status: z.string(),
+        })
+        .nullable(),
+    })
+  ),
+});
+const attestationResponseSchema = z.object({
+  result: z.object({ data: attestationNetworksSchema }),
+});
 
 const networkSchema = z.object({
   id: z.string(),
   name: z.string(),
   attested: z.boolean(),
+  transactionConfirmed: z.boolean(),
   status: z.string().nullable(),
   explorerUrl: z.string().nullable(),
 });
 
-const complianceOutputSchema = z.object({
+const complianceOutputSchema = complianceStateSchema.extend({
   attested: z.boolean(),
+  transactionConfirmed: z.boolean(),
   lastAttestation: z.string().nullable(),
   networks: z.array(networkSchema),
 });
 
-type ComplianceOutput = z.infer<typeof complianceOutputSchema>;
-
-function toComplianceOutput(networks: AttestationNetwork[]): ComplianceOutput {
-  const mapped = networks.map((network) => ({
-    id: network.id,
-    name: network.name,
-    attested: network.attestation?.status === "confirmed",
-    status: network.attestation?.status ?? null,
-    explorerUrl: network.attestation?.explorerUrl ?? null,
-  }));
+function toComplianceOutput({
+  networks,
+  validityStatus,
+  complianceTier,
+}: z.infer<typeof attestationNetworksSchema>): z.infer<
+  typeof complianceOutputSchema
+> {
+  const currentlyCompliant =
+    validityStatus === "verified" && complianceTier > 0;
+  const mapped = networks.map((network) => {
+    const transactionConfirmed = network.attestation?.status === "confirmed";
+    return {
+      id: network.id,
+      name: network.name,
+      attested: transactionConfirmed && currentlyCompliant,
+      transactionConfirmed,
+      status: network.attestation?.status ?? null,
+      explorerUrl: network.attestation?.explorerUrl ?? null,
+    };
+  });
   const confirmedAt = networks
     .map((network) =>
       network.attestation?.status === "confirmed"
@@ -46,9 +79,15 @@ function toComplianceOutput(networks: AttestationNetwork[]): ComplianceOutput {
     )
     .filter((value): value is string => value !== null)
     .sort();
+  const transactionConfirmed = mapped.some(
+    (network) => network.transactionConfirmed
+  );
 
   return {
-    attested: mapped.some((network) => network.attested),
+    attested: transactionConfirmed && currentlyCompliant,
+    transactionConfirmed,
+    validityStatus,
+    complianceTier,
     lastAttestation: confirmedAt.at(-1) ?? null,
     networks: mapped,
   };
@@ -60,7 +99,7 @@ export function registerCheckComplianceTool(server: McpServer): void {
     {
       title: "Check Compliance",
       description:
-        "Check the user's on-chain attestation and blockchain compliance status. Use this for attestation or network compliance questions. This tool does not unlock vault data.",
+        "Check the user's current compliance tier, identity validity, and on-chain transaction confirmations by network.",
       inputSchema: z.object({
         network: z
           .string()
@@ -86,11 +125,10 @@ export function registerCheckComplianceTool(server: McpServer): void {
         );
       }
 
-      const { networks } = (
-        (await response.json()) as {
-          result: { data: { networks: AttestationNetwork[] } };
-        }
-      ).result.data;
+      const {
+        result: { data },
+      } = attestationResponseSchema.parse(await response.json());
+      const { networks } = data;
       const selected = network
         ? networks.filter((candidate) => candidate.id === network)
         : networks;
@@ -100,7 +138,10 @@ export function registerCheckComplianceTool(server: McpServer): void {
         );
       }
 
-      const structuredContent = toComplianceOutput(selected);
+      const structuredContent = toComplianceOutput({
+        ...data,
+        networks: selected,
+      });
       return {
         content: [
           {

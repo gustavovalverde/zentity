@@ -16,6 +16,7 @@ const mockResolveDedupKeyForUser = vi.fn();
 const mockHasProfileSecret = vi.fn();
 const mockReconcileIdentityBundle = vi.fn();
 const mockScheduleFheEncryption = vi.fn();
+const mockGetEncryptedAttributeTypes = vi.fn();
 const mockInsertSignedClaim = vi.fn();
 const mockInsertProofArtifact = vi.fn();
 const mockSignAttestationClaim = vi.fn();
@@ -63,6 +64,8 @@ vi.mock("@/lib/privacy/fhe/encryption", () => ({
 }));
 
 vi.mock("@/lib/db/queries/privacy", () => ({
+  getEncryptedAttributeTypesByUserId: (...args: unknown[]) =>
+    mockGetEncryptedAttributeTypes(...args),
   insertSignedClaim: (...args: unknown[]) => mockInsertSignedClaim(...args),
   insertProofArtifact: (...args: unknown[]) => mockInsertProofArtifact(...args),
 }));
@@ -147,7 +150,26 @@ const mockProofs = [
   { proof: "0xproof2", vkeyHash: "0xvkey2", index: 1, total: 2 },
 ];
 
+const chipEvidence = {
+  version: 2,
+  proofSystem: "UltraHonk",
+  verifiedAt: new Date().toISOString(),
+  expiresAt: new Date(Date.now() + 365 * 86_400_000).toISOString(),
+  verifier: { library: "@aztec-foundation/bb.js", version: "6.0.0" },
+  circuits: mockProofs.map((_, index) => ({
+    circuitId: `circuit-${index}`,
+    circuitVersion: "0.23.0",
+    verificationKeyHash: `key-hash-${index}`,
+    proofHash: `proof-hash-${index}`,
+    publicInputsHash: `public-inputs-hash-${index}`,
+  })),
+};
 const bundleWithFhe = { fheKeyId: "fhe-key-123", fheStatus: "complete" };
+const completeFheAttributes = [
+  "dob_days",
+  "liveness_score",
+  "compliance_level",
+];
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
 
 // --- Helpers ---
@@ -189,6 +211,7 @@ describe("passportChip.submitResult", () => {
     mockVerify.mockResolvedValue({
       verified: true,
       chipNullifier: verifiedNullifier,
+      evidence: chipEvidence,
     });
     mockCreateIdentityVerificationSession.mockImplementation(
       async (data) => data
@@ -209,8 +232,9 @@ describe("passportChip.submitResult", () => {
       consumedAt: null,
       verificationId: null,
     });
-    mockConsumeIdentityVerificationSession.mockResolvedValue(undefined);
+    mockConsumeIdentityVerificationSession.mockResolvedValue(true);
     mockGetIdentityBundleByUserId.mockResolvedValue(bundleWithFhe);
+    mockGetEncryptedAttributeTypes.mockResolvedValue([]);
     mockGetAccountIdentity.mockResolvedValue({
       bundle: bundleWithFhe,
       effectiveVerification: null,
@@ -494,12 +518,13 @@ describe("passportChip.submitResult", () => {
 
   it("rejects when passport chip already verified", async () => {
     mockGetAccountIdentity.mockResolvedValue({
-      bundle: bundleWithFhe,
+      bundle: { ...bundleWithFhe, validityStatus: "verified" },
       effectiveVerification: {
         method: "nfc_chip",
         status: "verified",
       },
       groupedCredentials: [],
+      verificationExpiresAt: chipEvidence.expiresAt,
     });
 
     const caller = await createCaller(authedSession);
@@ -508,6 +533,44 @@ describe("passportChip.submitResult", () => {
       message: "Passport chip already verified",
     });
   });
+
+  it.each(["verified", "stale"])(
+    "renews an expired chip with a %s stored bundle",
+    async (validityStatus) => {
+      mockGetAccountIdentity.mockResolvedValue({
+        bundle: {
+          ...bundleWithFhe,
+          validityStatus,
+        },
+        effectiveVerification: {
+          id: "expired-verification",
+          method: "nfc_chip",
+          status: "verified",
+          chipNullifier: verifiedNullifier,
+        },
+        groupedCredentials: [],
+        verificationExpiresAt: chipEvidence.verifiedAt,
+      });
+      const caller = await createCaller(authedSession);
+      const result = await caller.submitResult(validInput());
+
+      expect(result.verificationId).not.toBe("expired-verification");
+      expect(mockCreateVerification).toHaveBeenCalledWith(
+        expect.objectContaining({
+          id: result.verificationId,
+          chipNullifier: verifiedNullifier,
+        }),
+        expect.anything()
+      );
+      expect(mockConsumeIdentityVerificationSession).toHaveBeenCalledWith(
+        expect.objectContaining({
+          verificationId: result.verificationId,
+          verificationEvidence: chipEvidence,
+        }),
+        expect.anything()
+      );
+    }
+  );
 
   it("rejects when nullifier belongs to another user", async () => {
     mockIsNullifierUsedByOtherUser.mockResolvedValue(true);
@@ -526,7 +589,8 @@ describe("passportChip.submitResult", () => {
     // The nullifier check and DB write must use the server-verified value
     expect(mockIsNullifierUsedByOtherUser).toHaveBeenCalledWith(
       verifiedNullifier,
-      authedSession.user.id
+      authedSession.user.id,
+      expect.anything()
     );
     expect(mockCreateVerification).toHaveBeenCalledWith(
       expect.objectContaining({ chipNullifier: verifiedNullifier }),
@@ -556,6 +620,13 @@ describe("passportChip.submitResult", () => {
       expect.anything()
     );
 
+    expect(mockConsumeIdentityVerificationSession).toHaveBeenCalledWith(
+      expect.objectContaining({
+        verificationEvidence: chipEvidence,
+        verificationId: result.verificationId,
+      }),
+      expect.anything()
+    );
     // Commitments are SHA-256 hashes, not raw PII
     const call = mockCreateVerification.mock.calls[0]?.[0];
     expect(call.nameCommitment).toMatch(SHA256_HEX_RE);
@@ -802,29 +873,38 @@ describe("passportChip.submitResult", () => {
 
   // --- Re-verify for vault ---
 
-  it("allows re-submission when chip-verified but profile secret missing", async () => {
-    mockGetAccountIdentity.mockResolvedValue({
-      bundle: bundleWithFhe,
-      effectiveVerification: {
-        id: "existing-verification-id",
-        method: "nfc_chip",
-        status: "verified",
-        chipNullifier: verifiedNullifier,
-      },
-      groupedCredentials: [],
-    });
-    mockHasProfileSecret.mockResolvedValue(false);
+  it.each([
+    { attributes: [], profileStored: false, jobs: 1 },
+    { attributes: ["liveness_score"], profileStored: true, jobs: 1 },
+    { attributes: completeFheAttributes, profileStored: false, jobs: 0 },
+  ])(
+    "reuses the verification on a same-passport retry ($jobs encryption jobs)",
+    async ({ attributes, profileStored, jobs }) => {
+      mockGetAccountIdentity.mockResolvedValue({
+        bundle: { ...bundleWithFhe, validityStatus: "verified" },
+        effectiveVerification: {
+          id: "existing-verification-id",
+          method: "nfc_chip",
+          status: "verified",
+          chipNullifier: verifiedNullifier,
+        },
+        groupedCredentials: [],
+        verificationExpiresAt: chipEvidence.expiresAt,
+      });
+      mockHasProfileSecret.mockResolvedValue(profileStored);
+      mockGetEncryptedAttributeTypes.mockResolvedValue(attributes);
 
-    const caller = await createCaller(authedSession);
-    const result = await caller.submitResult(validInput());
+      const caller = await createCaller(authedSession);
+      const result = await caller.submitResult(validInput());
 
-    expect(result.chipVerified).toBe(true);
-    expect(result.verificationId).toBe("existing-verification-id");
-    // Should NOT create a new verification or signed claim
-    expect(mockCreateVerification).not.toHaveBeenCalled();
-    expect(mockInsertSignedClaim).not.toHaveBeenCalled();
-    expect(mockScheduleFheEncryption).not.toHaveBeenCalled();
-  });
+      expect(result.chipVerified).toBe(true);
+      expect(result.verificationId).toBe("existing-verification-id");
+      // Should NOT create a new verification or signed claim
+      expect(mockCreateVerification).not.toHaveBeenCalled();
+      expect(mockInsertSignedClaim).not.toHaveBeenCalled();
+      expect(mockScheduleFheEncryption).toHaveBeenCalledTimes(jobs);
+    }
+  );
 });
 
 describe("passportChip.status", () => {
@@ -832,6 +912,7 @@ describe("passportChip.status", () => {
     vi.clearAllMocks();
     envOverrides = {};
     mockGetIdentityBundleByUserId.mockResolvedValue(bundleWithFhe);
+    mockGetEncryptedAttributeTypes.mockResolvedValue(completeFheAttributes);
     mockHasProfileSecret.mockResolvedValue(true);
   });
 
@@ -839,6 +920,9 @@ describe("passportChip.status", () => {
     const caller = await createCaller(authedSession);
     const result = await caller.status();
 
+    expect(mockGetEncryptedAttributeTypes).toHaveBeenCalledWith("user-123", {
+      keyId: "fhe-key-123",
+    });
     expect(result).toEqual({
       fheComplete: true,
       fheError: null,
@@ -853,6 +937,7 @@ describe("passportChip.status", () => {
       fheError: null,
     });
     mockHasProfileSecret.mockResolvedValue(false);
+    mockGetEncryptedAttributeTypes.mockResolvedValue([]);
 
     const caller = await createCaller(authedSession);
     const result = await caller.status();

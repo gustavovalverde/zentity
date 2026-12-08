@@ -18,8 +18,6 @@
  * does NOT contribute to the on-chain numeric tier — it is its own surface.
  */
 
-import countries from "i18n-iso-countries";
-
 // ─── Orthogonal axes ────────────────────────────────────────────────
 
 export type VerificationMethod = "ocr" | "nfc_chip" | null;
@@ -92,7 +90,7 @@ interface ComplianceInput {
 
 // ─── Constants ──────────────────────────────────────────────────────
 
-export const EMPTY_CHECKS: ComplianceChecks = {
+const EMPTY_CHECKS: ComplianceChecks = {
   documentVerified: false,
   livenessVerified: false,
   ageVerified: false,
@@ -178,7 +176,7 @@ export function complianceOnchainTier(compliance: ComplianceResult): number {
  */
 export function deriveComplianceFromChecks(
   rows: ReadonlyArray<{ checkType: string; passed: boolean }>,
-  method: "ocr" | "nfc_chip",
+  method: VerificationMethod,
   birthYearOffset: number | null,
   hasHumanityCredential: boolean
 ): ComplianceResult {
@@ -195,7 +193,7 @@ export function deriveComplianceFromChecks(
   }
   checks.sybilResistant = checks.sybilResistant || hasHumanityCredential;
 
-  const verified = Object.values(checks).every(Boolean);
+  const verified = method !== null && Object.values(checks).every(Boolean);
 
   return {
     identity: {
@@ -214,16 +212,20 @@ export function deriveComplianceFromChecks(
   };
 }
 
-/**
- * FHE encryption is complete once a date-of-birth attribute and the liveness
- * score have both been encrypted.
- */
-export function isFheComplete(attributeTypes: string[]): boolean {
+const NFC_FHE_ATTRIBUTES = ["dob_days", "liveness_score", "compliance_level"];
+
+/** OCR also accepts the legacy birth-year ciphertext. */
+export function isFheComplete(
+  attributeTypes: string[],
+  method: VerificationMethod = null
+): boolean {
+  if (method === "nfc_chip") {
+    return NFC_FHE_ATTRIBUTES.every((type) => attributeTypes.includes(type));
+  }
   const hasDob =
     attributeTypes.includes("birth_year_offset") ||
     attributeTypes.includes("dob_days");
-  const hasLiveness = attributeTypes.includes("liveness_score");
-  return hasDob && hasLiveness;
+  return hasDob && attributeTypes.includes("liveness_score");
 }
 
 // ─── Method-specific check derivation ──────────────────────────────
@@ -311,12 +313,4 @@ function validateBirthYearOffset(value: number | null): number | null {
     return null;
   }
   return value;
-}
-
-/**
- * Map ISO 3166-1 alpha-3 country code to its numeric code, or 0 when unknown.
- */
-export function countryCodeToNumeric(alphaCode: string): number {
-  const numeric = countries.alpha3ToNumeric(alphaCode.toUpperCase());
-  return numeric ? Number(numeric) : 0;
 }

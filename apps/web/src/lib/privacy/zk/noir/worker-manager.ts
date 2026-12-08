@@ -383,8 +383,8 @@ export function generateNationalityProofClientWorker(
 /**
  * Generate an identity binding proof using the Web Worker
  *
- * PRIVACY: The binding secret (derived from passkey PRF, OPAQUE export key,
- * or wallet signature) is processed entirely in the Web Worker.
+ * PRIVACY: The binding secret derived from the vault key is processed in
+ * the Web Worker.
  * Only the ZK proof is returned. Auth mode is NOT revealed.
  *
  * @param payload.bindingSecretField - Auth-mode-specific secret as hex field

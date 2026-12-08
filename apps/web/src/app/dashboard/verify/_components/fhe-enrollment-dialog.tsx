@@ -1,14 +1,21 @@
 "use client";
 
-import { useAppKit, useAppKitAccount } from "@reown/appkit/react";
-import { FileKey, Fingerprint, KeyRound, Loader2, Wallet } from "lucide-react";
+import type { EnrollmentCredential } from "@/lib/privacy/secrets/catalog";
+import type { VaultKey } from "@/lib/privacy/secrets/vault";
+import type { VaultAccess } from "@/lib/privacy/secrets/vault-access";
+
+import { TRPCClientError } from "@trpc/client";
+import { FileKey, Fingerprint, KeyRound, Loader2 } from "lucide-react";
+import dynamic from "next/dynamic";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
-import { useChainId, useSignMessage, useSignTypedData } from "wagmi";
 
-import { Web3Provider } from "@/components/providers/web3-provider";
-import { RecoveryKeySetup } from "@/components/recovery-key-setup";
+import {
+  addRecoveryKey,
+  RecoveryKeySetup,
+} from "@/components/recovery-key-setup";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import {
@@ -27,10 +34,16 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
+import {
+  hasVaultUnlockMethod,
+  VaultUnlockOptions,
+  vaultUnlockMethods,
+} from "@/components/vault-unlock";
 import { asyncHandler, reportRejection } from "@/lib/async-handler";
 import { authClient } from "@/lib/auth/auth-client";
 import {
   listUserPasskeys,
+  registerPasskeyWithPrf,
   signInWithPasskey,
   withPasskeyConfirmation,
 } from "@/lib/auth/passkey/client";
@@ -38,31 +51,34 @@ import { checkPrfSupport } from "@/lib/auth/passkey/prf";
 import { recordClientMetric } from "@/lib/observability/client-metrics";
 import { setCachedBindingMaterial } from "@/lib/privacy/credentials/cache";
 import { generatePrfSalt } from "@/lib/privacy/credentials/derivation";
-import { buildKekSignatureTypedData } from "@/lib/privacy/credentials/wallet";
 import { startBackgroundKeygen } from "@/lib/privacy/fhe/background-keygen";
 import {
+  completeSavedFheEnrollment,
   enrollFheKeys,
-  setFheEnrollmentComplete,
+  resumeFheEnrollment,
+  VaultEnrollmentConflictError,
 } from "@/lib/privacy/fhe/enrollment";
-import {
-  getStoredFheKeys,
-  persistFheKeyId,
-  registerFheKeys,
-} from "@/lib/privacy/fhe/key-store";
 import { prewarmTfheWorker } from "@/lib/privacy/fhe/keygen-client";
-import { hexToBytes } from "@/lib/privacy/primitives/symmetric";
 import {
-  type EnrollmentCredential,
-  SECRET_TYPES,
-} from "@/lib/privacy/secrets/catalog";
-import {
-  materialFromEnrollment,
-  unlockVaultKey,
-  type VaultKey,
+  VaultCredentialMismatchError,
+  vaultPasskeySalts,
 } from "@/lib/privacy/secrets/vault";
 import { trpc } from "@/lib/trpc/client";
 
-type EnrollmentMethod = "passkey" | "wallet" | "password" | "create-password";
+const WalletConfirmationButton = dynamic(
+  () =>
+    import("@/components/wallet-confirmation-button").then(
+      (module) => module.WalletConfirmationButton
+    ),
+  { ssr: false }
+);
+
+type EnrollmentMethod =
+  | "passkey"
+  | "password"
+  | "create-password"
+  | "new-passkey"
+  | "recovery-key";
 type EnrollmentStage =
   | "idle"
   | "checking"
@@ -86,10 +102,16 @@ const STAGE_LABELS: Record<EnrollmentStage, string> = {
   done: "Ready!",
 };
 
-const KEK_SIGNATURE_VALIDITY_DAYS = 365;
-
-function formatEnrollmentError(message: string): string {
+function formatEnrollmentError(err: unknown): string {
+  const message = err instanceof Error ? err.message : "Enrollment failed.";
   const lowerMessage = message.toLowerCase();
+  if (
+    lowerMessage.includes("cancel") ||
+    lowerMessage.includes("aborted") ||
+    lowerMessage.includes("rejected")
+  ) {
+    return "Key setup was cancelled. Try again when ready.";
+  }
   if (
     lowerMessage === "failed to fetch" ||
     lowerMessage.includes("fhe key generation timed out") ||
@@ -110,137 +132,7 @@ interface FheEnrollmentDialogProps {
   onComplete?: () => void;
   onOpenChange?: (open: boolean) => void;
   open?: boolean;
-  wallet: { address: string; chainId: number } | null;
-}
-
-function WalletEnrollmentButton({
-  wallet,
-  stage,
-  onEnroll,
-}: Readonly<{
-  wallet: { address: string; chainId: number };
-  stage: EnrollmentStage;
-  onEnroll: (method: "wallet", walletContext: WalletContext) => void;
-}>) {
-  const { open: openWalletModal } = useAppKit();
-  const { address, isConnected } = useAppKitAccount();
-  const chainId = useChainId();
-  const { mutateAsync: signTypedData } = useSignTypedData();
-  const { mutateAsync: signMessage } = useSignMessage();
-
-  const isRunning = stage !== "idle" && stage !== "done";
-
-  const handleClick = useCallback(() => {
-    if (isRunning) {
-      return;
-    }
-
-    if (!(isConnected && address)) {
-      openWalletModal().catch(() => undefined);
-      return;
-    }
-
-    if (address.toLowerCase() !== wallet.address.toLowerCase()) {
-      toast.error(
-        `Connect wallet ${wallet.address.slice(0, 6)}...${wallet.address.slice(-4)}`
-      );
-      openWalletModal().catch(() => undefined);
-      return;
-    }
-
-    if (chainId && chainId !== wallet.chainId) {
-      toast.error("Switch to the linked wallet network");
-      return;
-    }
-
-    onEnroll("wallet", {
-      signMessage: (message) => signMessage({ message }),
-      signTypedData,
-      address: wallet.address,
-      chainId: wallet.chainId,
-    });
-  }, [
-    isRunning,
-    isConnected,
-    address,
-    wallet,
-    chainId,
-    openWalletModal,
-    signMessage,
-    signTypedData,
-    onEnroll,
-  ]);
-
-  return (
-    <Button
-      className="w-full justify-start gap-3"
-      disabled={isRunning}
-      onClick={handleClick}
-      variant="outline"
-    >
-      <Wallet className="h-4 w-4" />
-      <span>
-        {isConnected && address
-          ? `Wallet (${address.slice(0, 6)}...${address.slice(-4)})`
-          : "Connect Wallet"}
-      </span>
-    </Button>
-  );
-}
-
-interface WalletContext {
-  address: string;
-  chainId: number;
-  signMessage: (message: string) => Promise<string>;
-  signTypedData: (args: {
-    domain: Record<string, unknown>;
-    types: Record<string, Array<{ name: string; type: string }>>;
-    primaryType: string;
-    message: Record<string, unknown>;
-  }) => Promise<string>;
-}
-
-async function checkExistingEnrollment(): Promise<boolean> {
-  const bundle = await trpc.secrets.getSecretBundle.query({
-    secretType: SECRET_TYPES.FHE_KEYS,
-  });
-
-  const existingKeyId =
-    bundle?.secret?.metadata && typeof bundle.secret.metadata.keyId === "string"
-      ? bundle.secret.metadata.keyId
-      : null;
-
-  if (existingKeyId && bundle?.wrappers?.length) {
-    await setFheEnrollmentComplete(existingKeyId);
-    return true;
-  }
-
-  if (bundle?.secret) {
-    try {
-      const existingKeys = await getStoredFheKeys();
-      if (existingKeys) {
-        const keyId =
-          existingKeys.keyId || (await registerFheKeys(existingKeys));
-
-        await persistFheKeyId(keyId, existingKeys.publicKeyFingerprint);
-        await setFheEnrollmentComplete(keyId);
-        return true;
-      }
-    } catch (loadError) {
-      const message = loadError instanceof Error ? loadError.message : "";
-      if (
-        !(
-          message.includes("No credentials are registered") ||
-          message.includes("Missing envelope format") ||
-          message.includes("Secret envelope format mismatch")
-        )
-      ) {
-        throw loadError;
-      }
-    }
-  }
-
-  return false;
+  vaultAccess: VaultAccess | null;
 }
 
 export function FheEnrollmentDialog({
@@ -248,11 +140,49 @@ export function FheEnrollmentDialog({
   onOpenChange,
   inline,
   onComplete,
-  hasPasskeys,
-  hasPassword,
-  wallet,
+  hasPasskeys: initialHasPasskeys,
+  hasPassword: initialHasPassword,
+  vaultAccess: initialVaultAccess,
 }: Readonly<FheEnrollmentDialogProps>) {
   const router = useRouter();
+  const [refetchedAccess, setRefetchedAccess] = useState<VaultAccess | null>();
+  const [refetchedFactors, setRefetchedFactors] = useState<{
+    hasPasskey: boolean;
+    hasPassword: boolean;
+  }>();
+  const [accessUnavailable, setAccessUnavailable] = useState(false);
+  const [loadingAccess, setLoadingAccess] = useState(false);
+  const vaultAccess =
+    refetchedAccess === undefined ? initialVaultAccess : refetchedAccess;
+  const hasPasskeys = vaultAccess
+    ? vaultAccess.passkeys.length > 0
+    : (refetchedFactors?.hasPasskey ?? initialHasPasskeys);
+  const hasPassword = vaultAccess
+    ? vaultAccess.password !== null
+    : (refetchedFactors?.hasPassword ?? initialHasPassword);
+  const refreshVaultAccess = useCallback(async () => {
+    setLoadingAccess(true);
+    try {
+      const access = await trpc.secrets.access.query();
+      setRefetchedAccess(access);
+      if (!access) {
+        const factors = await trpc.account.recoveryOptions.query();
+        if (!factors) {
+          throw new Error("Sign in again to check your encryption setup.");
+        }
+        setRefetchedFactors(factors);
+      }
+      setAccessUnavailable(false);
+      return access;
+    } catch (error) {
+      setAccessUnavailable(true);
+      reportRejection(error);
+      return undefined;
+    } finally {
+      setLoadingAccess(false);
+    }
+  }, []);
+  const pendingRecoveryKey = Boolean(vaultAccess?.recoveryKey);
   const [stage, setStage] = useState<EnrollmentStage>("idle");
   const [error, setError] = useState<string | null>(null);
   const [password, setPassword] = useState("");
@@ -261,6 +191,8 @@ export function FheEnrollmentDialog({
     vaultKey: VaultKey;
     creating: boolean;
   } | null>(null);
+  const [creatingRecoveryKey, setCreatingRecoveryKey] = useState(false);
+  const [needsWalletConfirmation, setNeedsWalletConfirmation] = useState(false);
 
   const timingRef = useRef<{
     method: string;
@@ -308,10 +240,10 @@ export function FheEnrollmentDialog({
   }, []);
 
   useEffect(() => {
-    if (inline) {
+    if (inline && (hasPasskeys || hasPassword) && !vaultAccess) {
       startBackgroundKeygen();
     }
-  }, [inline]);
+  }, [inline, hasPasskeys, hasPassword, vaultAccess]);
 
   useEffect(() => {
     if (inline || open) {
@@ -322,19 +254,30 @@ export function FheEnrollmentDialog({
     }
   }, [inline, open]);
 
+  const savedUnlockMethods = useMemo(() => {
+    if (!vaultAccess) {
+      return null;
+    }
+    const methods = vaultUnlockMethods(vaultAccess);
+    return {
+      ...methods,
+      passkeyCredentialIds: prfSupported ? methods.passkeyCredentialIds : [],
+    };
+  }, [vaultAccess, prfSupported]);
+
   const availableMethods = useMemo(() => {
     const methods: EnrollmentMethod[] = [];
-    if (hasPasskeys && prfSupported !== false) {
+    const canUsePasskey = savedUnlockMethods
+      ? savedUnlockMethods.passkeyCredentialIds.length > 0
+      : hasPasskeys && prfSupported !== false;
+    if (canUsePasskey) {
       methods.push("passkey");
     }
-    if (wallet) {
-      methods.push("wallet");
-    }
-    if (hasPassword) {
+    if (savedUnlockMethods ? savedUnlockMethods.password : hasPassword) {
       methods.push("password");
     }
     return methods;
-  }, [hasPasskeys, hasPassword, prfSupported, wallet]);
+  }, [hasPasskeys, hasPassword, prfSupported, savedUnlockMethods]);
 
   const enrollPasskey = useCallback(
     async (userId: string) => {
@@ -350,25 +293,47 @@ export function FheEnrollmentDialog({
       }
 
       advanceStage("unlocking");
-      const prfSalt = generatePrfSalt();
-      const signInResult = await signInWithPasskey({
-        prfSalt,
-        requirePrf: true,
-        allowPrfFallback: true,
-      });
+      const availableSalts = await vaultPasskeySalts();
+      const salts = savedUnlockMethods
+        ? Object.fromEntries(
+            Object.entries(availableSalts).filter(([id]) =>
+              savedUnlockMethods.passkeyCredentialIds.includes(id)
+            )
+          )
+        : availableSalts;
+      const newSalt =
+        !savedUnlockMethods && Object.keys(salts).length === 0
+          ? generatePrfSalt()
+          : null;
+      if (!(newSalt || Object.keys(salts).length)) {
+        throw new VaultEnrollmentConflictError(
+          "Your vault changed. Continue with the credential that opens it."
+        );
+      }
+      const signInResult = await signInWithPasskey(
+        newSalt
+          ? { prfSalt: newSalt, requirePrf: true }
+          : { credentialIdToSalt: salts }
+      );
       if (!signInResult.ok) {
         throw new Error(signInResult.message);
-      }
-      if (!signInResult.prfOutput) {
-        throw new Error(
-          "Your passkey didn't return the expected data. Please try again or use a different sign-in method."
-        );
       }
       if (!signInResult.credentialId) {
         throw new Error("Missing passkey credential ID.");
       }
 
       const credentialId = signInResult.credentialId;
+      const prfSalt = newSalt ?? salts[credentialId];
+      if (!prfSalt) {
+        throw new Error(
+          "Use a passkey that already opens your encrypted data."
+        );
+      }
+      if (!signInResult.prfOutput) {
+        throw new Error(
+          "Your passkey didn't return the expected data. Please try again or use a different sign-in method."
+        );
+      }
       const prfOutput = signInResult.prfOutput;
 
       setCachedBindingMaterial({
@@ -382,10 +347,9 @@ export function FheEnrollmentDialog({
         type: "passkey",
         context: { userId, credentialId, prfOutput, prfSalt },
       };
-      await enrollFheKeys({ credential, onStage: advanceStage });
-      return credential;
+      return await enrollFheKeys({ credential, onStage: advanceStage });
     },
-    [hasPasskeys, prfSupported, advanceStage]
+    [hasPasskeys, prfSupported, savedUnlockMethods, advanceStage]
   );
 
   const enrollOpaque = useCallback(
@@ -415,10 +379,13 @@ export function FheEnrollmentDialog({
 
       const credential: EnrollmentCredential = {
         type: "opaque",
-        context: { userId, exportKey: result.data.exportKey },
+        context: {
+          userId,
+          exportKey: result.data.exportKey,
+          credentialVersion: result.data.credentialVersion,
+        },
       };
-      await enrollFheKeys({ credential, onStage: advanceStage });
-      return credential;
+      return await enrollFheKeys({ credential, onStage: advanceStage });
     },
     [password, advanceStage]
   );
@@ -452,82 +419,63 @@ export function FheEnrollmentDialog({
 
       const credential: EnrollmentCredential = {
         type: "opaque",
-        context: { userId, exportKey: result.data.exportKey },
+        context: {
+          userId,
+          exportKey: result.data.exportKey,
+          credentialVersion: result.data.credentialVersion,
+        },
       };
-      await enrollFheKeys({ credential, onStage: advanceStage });
-      return credential;
+      return await enrollFheKeys({ credential, onStage: advanceStage });
     },
     [password, advanceStage]
   );
 
-  const enrollWallet = useCallback(
-    async (userId: string, walletCtx: WalletContext) => {
-      if (!wallet) {
-        throw new Error("No wallet linked.");
-      }
-
+  const enrollNewPasskey = useCallback(
+    async (userId: string) => {
       advanceStage("unlocking");
-      const signInResult = await authClient.signIn.siwe({
-        address: walletCtx.address,
-        chainId: walletCtx.chainId,
-        signMessage: walletCtx.signMessage,
+      const prfSalt = generatePrfSalt();
+      const registration = await registerPasskeyWithPrf({
+        name: "Passkey 1",
+        prfSalt,
       });
-      if (signInResult.user.id !== userId) {
-        throw new Error("Wallet confirmation returned a different account.");
+      if (!registration.ok) {
+        throw new Error(registration.message);
       }
 
-      const typedData = buildKekSignatureTypedData({
-        userId,
-        chainId: walletCtx.chainId,
+      const { credentialId, prfOutput } = registration;
+      setCachedBindingMaterial({
+        mode: "passkey",
+        prfOutput,
+        credentialId,
+        prfSalt,
       });
-
-      const signArgs = {
-        domain: typedData.domain as Record<string, unknown>,
-        types: typedData.types as Record<
-          string,
-          Array<{ name: string; type: string }>
-        >,
-        primaryType: typedData.primaryType,
-        message: typedData.message as Record<string, unknown>,
-      };
-
-      const walletSignStart = performance.now();
-      const signature1 = await walletCtx.signTypedData(signArgs);
-      const signature2 = await walletCtx.signTypedData(signArgs);
-      recordClientMetric({
-        name: "client.wallet.sign.duration",
-        value: performance.now() - walletSignStart,
-        attributes: { result: "ok" },
-      });
-
-      if (signature1 !== signature2) {
-        throw new Error(
-          "This wallet produced inconsistent signatures. Please use a different wallet or sign in with a passkey or password."
-        );
-      }
-
-      const signatureBytes = hexToBytes(signature1);
-
-      setCachedBindingMaterial({ mode: "wallet", signatureBytes });
-
-      const signedAt = Math.floor(Date.now() / 1000);
-      const expiresAt = signedAt + KEK_SIGNATURE_VALIDITY_DAYS * 24 * 60 * 60;
 
       const credential: EnrollmentCredential = {
-        type: "wallet",
-        context: {
-          userId,
-          address: walletCtx.address,
-          chainId: walletCtx.chainId,
-          signatureBytes,
-          signedAt,
-          expiresAt,
-        },
+        type: "passkey",
+        context: { userId, credentialId, prfOutput, prfSalt },
       };
-      await enrollFheKeys({ credential, onStage: advanceStage });
-      return credential;
+      return await enrollFheKeys({ credential, onStage: advanceStage });
     },
-    [wallet, advanceStage]
+    [advanceStage]
+  );
+
+  const enrollRecoveryKey = useCallback(
+    async (userId: string, recoveryKey: Uint8Array) => {
+      const credential: EnrollmentCredential = {
+        type: "recovery_key",
+        context: { userId, recoveryKey },
+      };
+      const vaultKey = await enrollFheKeys({
+        credential,
+        onStage: advanceStage,
+      });
+      setCachedBindingMaterial({
+        mode: "recovery_key",
+        recoveryKey: recoveryKey.slice(),
+      });
+      return vaultKey;
+    },
+    [advanceStage]
   );
 
   const completeEnrollment = useCallback(() => {
@@ -540,12 +488,9 @@ export function FheEnrollmentDialog({
     }
   }, [onComplete, onOpenChange, router]);
 
-  const handleEnroll = useCallback(
-    async (method: EnrollmentMethod, walletContext?: WalletContext) => {
-      if (stage !== "idle") {
-        return;
-      }
-
+  /** Runs one enrollment attempt and rethrows its failure. */
+  const runEnrollment = useCallback(
+    async (method: EnrollmentMethod, recoveryKey?: Uint8Array) => {
       setError(null);
       const now = performance.now();
       timingRef.current = {
@@ -563,75 +508,151 @@ export function FheEnrollmentDialog({
           throw new Error("Please sign in to continue.");
         }
 
-        const alreadyEnrolled = await checkExistingEnrollment();
-        if (alreadyEnrolled) {
+        if (method !== "recovery-key" && (await completeSavedFheEnrollment())) {
+          finishTiming("ok");
           setStage("done");
-          toast.success("Encryption keys already secured.");
-          if (onComplete) {
-            onComplete();
-          } else {
-            router.refresh();
-            onOpenChange?.(false);
-          }
+          toast.success("Encryption keys secured.");
+          completeEnrollment();
           return;
         }
 
-        let credential: EnrollmentCredential;
-        if (method === "passkey") {
-          credential = await enrollPasskey(userId);
-        } else if (method === "password") {
-          credential = await enrollOpaque(userId);
-        } else if (method === "create-password") {
-          credential = await enrollNewPassword(userId);
-        } else if (method === "wallet" && walletContext) {
-          credential = await enrollWallet(userId, walletContext);
-        } else {
-          throw new Error(
-            "No sign-in method available for setup. Please set up a passkey, password, or wallet first."
+        if (
+          (method === "create-password" || method === "new-passkey") &&
+          (await trpc.credentialBindings.enrollmentStatus.query())
+        ) {
+          throw new VaultEnrollmentConflictError(
+            "Your vault changed. Continue with the credential that opens it."
           );
+        }
+
+        let vaultKey: VaultKey;
+        if (method === "passkey") {
+          vaultKey = await enrollPasskey(userId);
+        } else if (method === "password") {
+          vaultKey = await enrollOpaque(userId);
+        } else if (method === "create-password") {
+          vaultKey = await enrollNewPassword(userId);
+        } else if (method === "new-passkey") {
+          vaultKey = await enrollNewPasskey(userId);
+        } else if (recoveryKey) {
+          vaultKey = await enrollRecoveryKey(userId, recoveryKey);
+        } else {
+          throw new Error("Create a recovery key to continue.");
         }
 
         finishTiming("ok");
         setStage("done");
         toast.success("Encryption keys secured.");
-        const vaultKey = await unlockVaultKey(
-          materialFromEnrollment(credential),
-          { userId }
-        );
-        if (vaultKey) {
-          setRecoveryOffer({ vaultKey, creating: false });
-        } else {
+        if (method === "recovery-key") {
           completeEnrollment();
+        } else {
+          setRecoveryOffer({ vaultKey, creating: false });
         }
       } catch (err) {
-        const message =
-          err instanceof Error ? err.message : "Enrollment failed.";
-        const isCancelled =
-          message.toLowerCase().includes("cancel") ||
-          message.toLowerCase().includes("aborted") ||
-          message.toLowerCase().includes("rejected");
-
         finishTiming("error");
-        setError(
-          isCancelled
-            ? "Key setup was cancelled. Try again when ready."
-            : formatEnrollmentError(message)
-        );
         setStage("idle");
+        throw err;
       }
     },
     [
-      stage,
-      router,
-      onComplete,
-      onOpenChange,
       enrollPasskey,
       enrollOpaque,
       enrollNewPassword,
-      enrollWallet,
+      enrollNewPasskey,
+      enrollRecoveryKey,
       finishTiming,
       completeEnrollment,
     ]
+  );
+
+  const handleEnroll = useCallback(
+    async (method: EnrollmentMethod) => {
+      if (stage !== "idle") {
+        return;
+      }
+      try {
+        await runEnrollment(method);
+      } catch (err) {
+        setError(formatEnrollmentError(err));
+        await refreshVaultAccess();
+      }
+    },
+    [stage, runEnrollment, refreshVaultAccess]
+  );
+
+  const beginRecoveryKeySetup = async () => {
+    setError(null);
+    setStage("checking");
+    try {
+      const { confirmed } =
+        await trpc.credentialBindings.recoveryKeyConfirmation.query();
+      setNeedsWalletConfirmation(!confirmed);
+      if (confirmed) {
+        setCreatingRecoveryKey(true);
+      }
+    } catch (err) {
+      setError(formatEnrollmentError(err));
+      await refreshVaultAccess();
+    } finally {
+      setStage("idle");
+    }
+  };
+
+  const saveRecoveryKey = useCallback(
+    async (recoveryKey: Uint8Array) => {
+      try {
+        const { confirmed } =
+          await trpc.credentialBindings.recoveryKeyConfirmation.query();
+        if (!confirmed) {
+          setNeedsWalletConfirmation(true);
+          throw new Error(
+            "Confirm with your wallet, then save your recovery key."
+          );
+        }
+        await runEnrollment("recovery-key", recoveryKey);
+      } catch (err) {
+        const access = await refreshVaultAccess();
+        if (
+          !access &&
+          err instanceof TRPCClientError &&
+          err.data?.code === "FORBIDDEN"
+        ) {
+          const confirmation =
+            await trpc.credentialBindings.recoveryKeyConfirmation
+              .query()
+              .catch(() => null);
+          if (confirmation?.confirmed === false) {
+            setNeedsWalletConfirmation(true);
+            throw new Error(
+              "Confirm with your wallet, then save your recovery key.",
+              {
+                cause: err,
+              }
+            );
+          }
+        }
+        if (
+          creatingRecoveryKey &&
+          (err instanceof VaultCredentialMismatchError ||
+            err instanceof VaultEnrollmentConflictError)
+        ) {
+          const message =
+            "These recovery words aren't active. Continue with the credential that opens your existing vault.";
+          setCreatingRecoveryKey(false);
+          setError(message);
+          toast.error(message);
+          router.refresh();
+          throw new Error(message, { cause: err });
+        }
+        if (access) {
+          setCreatingRecoveryKey(false);
+          setNeedsWalletConfirmation(false);
+          setError(formatEnrollmentError(err));
+        }
+        throw new Error(formatEnrollmentError(err), { cause: err });
+      }
+    },
+    [creatingRecoveryKey, refreshVaultAccess, router, runEnrollment]
   );
 
   useEffect(() => {
@@ -639,14 +660,25 @@ export function FheEnrollmentDialog({
       setStage("idle");
       setError(null);
       setPassword("");
+      setCreatingRecoveryKey(false);
+      setNeedsWalletConfirmation(false);
     }
   }, [inline, open]);
 
   const isRunning = stage !== "idle" && stage !== "done";
   const stageLabel = STAGE_LABELS[stage];
-  // Passkey exists but PRF unsupported — offer password creation as fallback
   const needsPasswordFallback =
-    availableMethods.length === 0 && hasPasskeys && prfSupported === false;
+    !vaultAccess &&
+    availableMethods.length === 0 &&
+    hasPasskeys &&
+    prfSupported === false;
+  const needsVaultCredential =
+    !vaultAccess && availableMethods.length === 0 && !needsPasswordFallback;
+  const noSavedUnlockMethod =
+    savedUnlockMethods && !hasVaultUnlockMethod(savedUnlockMethods);
+  const checkingPasskeyForVault =
+    prfSupported === null &&
+    vaultAccess?.passkeys.some((passkey) => passkey.connected);
 
   let title = isRunning
     ? "Setting up encryption keys..."
@@ -654,6 +686,19 @@ export function FheEnrollmentDialog({
   let description = isRunning
     ? stageLabel
     : "Before verification, we need to generate your personal encryption keys. This is a one-time setup that can take up to a minute depending on your device.";
+  if (vaultAccess && !isRunning) {
+    title = "Resume encryption key setup";
+    description = "Open your encrypted data to finish setup.";
+  }
+  if (creatingRecoveryKey && !isRunning) {
+    title = "Save your recovery key";
+    description =
+      "This is the only time these words are shown. Your encryption keys are set up once you save it.";
+  }
+  if (needsWalletConfirmation && !creatingRecoveryKey) {
+    title = "Confirm your wallet";
+    description = "Sign with the wallet linked to this account to continue.";
+  }
   if (recoveryOffer) {
     title = "Save a recovery key";
     description = recoveryOffer.creating
@@ -668,7 +713,16 @@ export function FheEnrollmentDialog({
   );
 
   let recoveryBody: React.ReactNode = null;
-  if (recoveryOffer?.creating) {
+  if (loadingAccess) {
+    recoveryBody = <Spinner aria-label="Loading vault options" />;
+  } else if (accessUnavailable) {
+    recoveryBody = (
+      <Button onClick={asyncHandler(refreshVaultAccess)} variant="outline">
+        Retry loading vault
+      </Button>
+    );
+  } else if (recoveryOffer?.creating) {
+    const { vaultKey } = recoveryOffer;
     recoveryBody = (
       <RecoveryKeySetup
         onCancel={completeEnrollment}
@@ -676,7 +730,7 @@ export function FheEnrollmentDialog({
           toast.success("Recovery key saved");
           completeEnrollment();
         }}
-        vaultKey={recoveryOffer.vaultKey}
+        save={(key) => addRecoveryKey(vaultKey, key)}
       />
     );
   } else if (recoveryOffer) {
@@ -693,15 +747,94 @@ export function FheEnrollmentDialog({
         </Button>
       </div>
     );
+  } else if (creatingRecoveryKey) {
+    // Keep the words visible while the initial vault write is pending.
+    recoveryBody = (
+      <RecoveryKeySetup
+        onCancel={() => {
+          setCreatingRecoveryKey(false);
+          setNeedsWalletConfirmation(false);
+          router.refresh();
+        }}
+        onSaved={() => setCreatingRecoveryKey(false)}
+        save={saveRecoveryKey}
+      />
+    );
+  } else if (noSavedUnlockMethod) {
+    recoveryBody = checkingPasskeyForVault ? (
+      <Spinner size="lg" />
+    ) : (
+      <p className="text-muted-foreground text-sm">
+        None of your saved credentials can open this vault on this device. Try
+        another device or reset your encrypted data.
+      </p>
+    );
+  } else if (savedUnlockMethods?.recoveryKey) {
+    recoveryBody = (
+      <VaultUnlockOptions
+        disabled={isRunning}
+        methods={savedUnlockMethods}
+        onUnlocked={async (vaultKey, unlock) => {
+          setError(null);
+          try {
+            await resumeFheEnrollment(vaultKey, advanceStage);
+            if (unlock.type === "recovery_key") {
+              setCachedBindingMaterial({
+                mode: "recovery_key",
+                recoveryKey: unlock.recoveryKey.slice(),
+              });
+            } else if (unlock.type === "opaque") {
+              setCachedBindingMaterial({
+                mode: "opaque",
+                exportKey: unlock.exportKey,
+              });
+            }
+            setStage("done");
+            toast.success("Encryption keys secured.");
+            completeEnrollment();
+          } catch (err) {
+            setStage("idle");
+            await refreshVaultAccess();
+            throw new Error(formatEnrollmentError(err), { cause: err });
+          }
+        }}
+      />
+    );
   }
 
-  const body = recoveryBody ?? (
-    <>
-      {error && (
-        <Alert variant="destructive">
-          <AlertDescription>{error}</AlertDescription>
-        </Alert>
+  const enrollmentError = error ? (
+    <Alert variant="destructive">
+      <AlertDescription>{error}</AlertDescription>
+    </Alert>
+  ) : null;
+  const walletConfirmation = needsWalletConfirmation ? (
+    <div className="space-y-2">
+      <WalletConfirmationButton
+        onConfirmed={() => {
+          setNeedsWalletConfirmation(false);
+          setError(null);
+          if (!pendingRecoveryKey) {
+            setCreatingRecoveryKey(true);
+          }
+        }}
+        onError={setError}
+      />
+      {!(creatingRecoveryKey || pendingRecoveryKey) && (
+        <Button
+          onClick={() => {
+            setNeedsWalletConfirmation(false);
+            setError(null);
+          }}
+          variant="ghost"
+        >
+          Back
+        </Button>
       )}
+    </div>
+  ) : null;
+  const body = recoveryBody ?? walletConfirmation ?? (
+    <>
+      {enrollmentError}
 
       {isRunning ? (
         <div className="flex items-center justify-center py-8">
@@ -719,14 +852,6 @@ export function FheEnrollmentDialog({
               <Fingerprint className="h-4 w-4" />
               Continue with Passkey
             </Button>
-          )}
-
-          {wallet && availableMethods.includes("wallet") && (
-            <WalletEnrollmentButton
-              onEnroll={asyncHandler(handleEnroll)}
-              stage={stage}
-              wallet={wallet}
-            />
           )}
 
           {availableMethods.includes("password") && (
@@ -788,19 +913,54 @@ export function FheEnrollmentDialog({
             </div>
           )}
 
-          {availableMethods.length === 0 && !needsPasswordFallback && (
-            <p className="text-center text-muted-foreground text-sm">
-              No sign-in methods available. Please set up a passkey, password,
-              or wallet first.
-            </p>
+          {needsVaultCredential && (
+            <div className="space-y-3">
+              <p className="text-muted-foreground text-sm">
+                Choose what opens your encryption keys: a passkey on this
+                device, or a recovery key you write down.
+              </p>
+              {prfSupported === false ? null : (
+                <Button
+                  className="w-full justify-start gap-3"
+                  disabled={isRunning}
+                  onClick={asyncHandler(() => handleEnroll("new-passkey"))}
+                  variant="outline"
+                >
+                  <Fingerprint className="h-4 w-4" />
+                  Add a passkey
+                </Button>
+              )}
+              <Button
+                className="w-full justify-start gap-3"
+                disabled={isRunning}
+                onClick={asyncHandler(beginRecoveryKeySetup)}
+                variant="outline"
+              >
+                <FileKey className="h-4 w-4" />
+                Create a recovery key
+              </Button>
+            </div>
           )}
         </div>
       )}
     </>
   );
 
+  const content = (
+    <>
+      {(recoveryBody || walletConfirmation) && enrollmentError}
+      {recoveryBody && walletConfirmation}
+      {body}
+      {(vaultAccess || accessUnavailable) && !isRunning && (
+        <Button asChild variant="outline">
+          <Link href="/recovery/vault?intent=reset">Reset encrypted data</Link>
+        </Button>
+      )}
+    </>
+  );
+
   if (inline) {
-    const card = (
+    return (
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
@@ -809,11 +969,9 @@ export function FheEnrollmentDialog({
           </CardTitle>
           <CardDescription>{description}</CardDescription>
         </CardHeader>
-        <CardContent>{body}</CardContent>
+        <CardContent>{content}</CardContent>
       </Card>
     );
-
-    return wallet ? <Web3Provider cookies={null}>{card}</Web3Provider> : card;
   }
 
   return (
@@ -826,7 +984,7 @@ export function FheEnrollmentDialog({
           </DialogTitle>
           <DialogDescription>{description}</DialogDescription>
         </DialogHeader>
-        {body}
+        {content}
       </DialogContent>
     </Dialog>
   );
