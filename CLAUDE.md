@@ -177,7 +177,7 @@ pnpm test:e2e         # Smoke test script
 
 The repo-root `.mcp.json` launches the stdio server with Node (`pnpm --silent --dir apps/mcp exec tsx src/index.ts`). Build the SDK first (`pnpm --filter @zentity/sdk build`), because `@zentity/sdk` subpaths resolve from `dist`. MCP clients should use that command rather than `pnpm dev`, whose pnpm banner still prints on stdout.
 
-Env vars: `ZENTITY_URL` (Zentity server URL), `MCP_ALLOWED_ORIGINS` (CORS origins for HTTP transport), `MCP_CLIENT_ID` and `MCP_CLIENT_SECRET` (required by the HTTP transport, which refuses to start without them; the confidential client it exchanges remote hosts' tokens and runs CIBA as), `MCP_DPOP_NONCE_SECRET` (optional, min 32 chars; the secret the HTTP transport derives DPoP nonces from). `pnpm --filter @zentity/web mcp:provision` creates or updates that client through the OAuth provider's administration APIs, links it to `MCP_PUBLIC_URL`, and prints the resource and database it targets and then both values (the secret only when created or with `--rotate-secret`); in production it refuses an `MCP_PUBLIC_URL` that is not HTTPS to a public host, such as the loopback default when the variable is unset; `--write-env ../mcp/.env` writes them, and `pnpm setup` does this on a fresh checkout. `pnpm start:http` reads `apps/mcp/.env`. Against production, run the same script once with the web service's environment (`railway run --service web pnpm --filter @zentity/web mcp:provision`) and set both values wherever MCP HTTP runs; the repository has no deployment manifest for it. The stdio transport signs in with the agent bootstrap scopes and exchanges its own login for the bootstrap token. Without `MCP_DPOP_NONCE_SECRET` each process generates its own secret, and the DPoP replay store is in memory, so the HTTP transport serves one instance; a multi-instance deployment must set the same secret on every instance and use a shared replay store.
+Env vars: `ZENTITY_URL` (Zentity server URL), `MCP_ALLOWED_ORIGINS` (CORS origins for HTTP transport), `MCP_CLIENT_ID` and `MCP_CLIENT_SECRET` (required by the HTTP transport, which refuses to start without them; the confidential client it exchanges remote hosts' tokens and runs CIBA as), `MCP_DPOP_NONCE_SECRET` (optional, min 32 chars; the secret the HTTP transport derives DPoP nonces from). `pnpm --filter frontend mcp:provision` creates or updates that client through the OAuth provider's administration APIs, links it to `MCP_PUBLIC_URL`, and prints the resource and database it targets and then both values (the secret only when created or with `--rotate-secret`); in production it refuses an `MCP_PUBLIC_URL` that is not HTTPS to a public host, such as the loopback default when the variable is unset; `--write-env ../mcp/.env` writes them, and `pnpm setup` does this on a fresh checkout. `pnpm start:http` reads `apps/mcp/.env`. In production, MCP HTTP runs as the Railway service `mcp` at `https://mcp.zentity.xyz`, which is also the web service's `MCP_PUBLIC_URL`. Provision its client once with the web service's environment (`railway run --service web -- env MCP_PUBLIC_URL=https://mcp.zentity.xyz pnpm --filter frontend mcp:provision --write-env <file>`) and set both values on the `mcp` service. The stdio transport signs in with the agent bootstrap scopes and exchanges its own login for the bootstrap token. Without `MCP_DPOP_NONCE_SECRET` each process generates its own secret, and the DPoP replay store is in memory, so the HTTP transport serves one instance; a multi-instance deployment must set the same secret on every instance and use a shared replay store.
 
 ### Docker (all services)
 
@@ -225,6 +225,12 @@ railway up apps/fhe --path-as-root --service fhe
 railway up apps/ocr --path-as-root --service ocr
 ```
 
+**MCP HTTP** builds `@zentity/sdk` from the workspace, so like web it uploads a staged repo-root tree. The service needs `ZENTITY_URL`, `MCP_PUBLIC_URL`, `MCP_CLIENT_ID`, `MCP_CLIENT_SECRET`, `MCP_DPOP_NONCE_SECRET`, `PORT=3300`, and `RAILWAY_DOCKERFILE_PATH=apps/mcp/Dockerfile`, and runs one replica because its DPoP replay store is in memory:
+
+```bash
+./apps/mcp/scripts/deploy-to-railway.sh
+```
+
 Notes:
 
 - Railway CLI honors `.gitignore` (not `.dockerignore`) when filtering uploads. The web staging script works around this by rsync-filtering before upload.
@@ -236,6 +242,7 @@ Notes:
 - Web: `https://app.zentity.xyz`
 - FHE: `http://fhe.railway.internal:5001` (internal only)
 - OCR: `http://ocr.railway.internal:5004` (internal only)
+- MCP HTTP: `https://mcp.zentity.xyz/mcp`
 
 **Required env vars** (set via Railway dashboard):
 
