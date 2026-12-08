@@ -15,6 +15,7 @@ import { Noir } from "@noir-lang/noir_js";
 import tfhe from "node-tfhe";
 import { bytesToBigInt, bytesToHex, numberToBytes } from "viem";
 
+import { reserveFheRegistration } from "@/lib/privacy/fhe/registration-reservation";
 import { buildNationalityTree, toNumericCode } from "@/lib/privacy/zk/country";
 import ageCircuit from "@/noir-circuits/age_verification/artifacts/age_verification.json" with {
   type: "json",
@@ -440,6 +441,12 @@ async function benchmarkZk(runs: number): Promise<ZkBenchmarkRow[]> {
 }
 
 async function benchmarkFhe(runs: number): Promise<FheBenchmarkRow[]> {
+  const reservationSecret = process.env.FHE_RESERVATION_SECRET;
+  if (!reservationSecret) {
+    throw new Error(
+      "FHE_RESERVATION_SECRET must match the FHE service to register keys"
+    );
+  }
   // Key generation is intentionally excluded from timings (it is a UX-visible step).
   const config = tfhe.TfheConfigBuilder.default().build();
   const clientKey = tfhe.TfheClientKey.generate(config);
@@ -452,9 +459,16 @@ async function benchmarkFhe(runs: number): Promise<FheBenchmarkRow[]> {
   let keyId = "";
 
   for (let i = 0; i < runs; i++) {
+    const registrationKeyId = crypto.randomUUID();
+    const reservation = await reserveFheRegistration(reservationSecret, {
+      keyId: registrationKeyId,
+      publicKey: publicKeyBytes,
+      serverKey: serverKeyBytes,
+    });
     const start = performance.now();
     const result = await fetchFhe<FheRegisterKeyResponse>("/keys/register", {
-      keyId: crypto.randomUUID(),
+      keyId: registrationKeyId,
+      ...reservation,
       publicKey: publicKeyBytes,
       serverKey: serverKeyBytes,
     });

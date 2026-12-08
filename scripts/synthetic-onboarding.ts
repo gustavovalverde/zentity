@@ -3,6 +3,8 @@ import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { gunzipSync, gzipSync } from "node:zlib";
 
+import { reserveFheRegistration } from "../apps/web/src/lib/privacy/fhe/registration-reservation";
+
 const OCR_URL = process.env.OCR_URL ?? "http://localhost:5004";
 const FHE_URL = process.env.FHE_URL ?? "http://localhost:5001";
 const JAEGER_URL = process.env.JAEGER_URL ?? "http://localhost:16686";
@@ -93,11 +95,22 @@ async function getKeyId(): Promise<string> {
   const serverKey = process.env.FHE_SERVER_KEY;
   const publicKey = process.env.FHE_PUBLIC_KEY;
   if (serverKey && publicKey) {
+    const reservationSecret = process.env.FHE_RESERVATION_SECRET;
+    if (!reservationSecret) {
+      throw new Error(
+        "FHE_RESERVATION_SECRET must match the FHE service to register FHE_SERVER_KEY and FHE_PUBLIC_KEY",
+      );
+    }
+    const keys = {
+      keyId: randomUUID(),
+      serverKey: new TextEncoder().encode(serverKey),
+      publicKey: new TextEncoder().encode(publicKey),
+    };
     const headers: Record<string, string> = {};
     if (INTERNAL_TOKEN) headers["X-Zentity-Internal-Token"] = INTERNAL_TOKEN;
     const response = await fetchMsgpack<{ keyId: string }>(
       `${FHE_URL}/keys/register`,
-      { keyId: randomUUID(), serverKey, publicKey },
+      { ...keys, ...(await reserveFheRegistration(reservationSecret, keys)) },
       withTraceHeaders(headers),
     );
     return response.keyId;

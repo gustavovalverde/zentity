@@ -1,4 +1,4 @@
-import { bytesToHex } from "@/lib/privacy/primitives/symmetric";
+import { bytesToHex } from "../primitives/symmetric";
 
 /** Hash the two ordered SHA-256 digests to bind both parts of the public bundle. */
 export async function computeFheBundleFingerprint(keys: {

@@ -1,6 +1,5 @@
 import "server-only";
 
-import { createHmac } from "node:crypto";
 import { gzipSync } from "node:zlib";
 
 import { decode, encode } from "@msgpack/msgpack";
@@ -17,6 +16,7 @@ import {
   recordFhePayloadBytes,
 } from "@/lib/observability/metrics";
 import { hashIdentifier, withSpan } from "@/lib/observability/telemetry";
+import { signFheRegistrationReservation } from "@/lib/privacy/fhe/registration-reservation";
 
 function getInternalServiceAuthHeaders(
   requestId?: string,
@@ -258,12 +258,14 @@ export function registerFheKey(args: {
 }): Promise<FheRegisterKeyResult> {
   const url = `${env.FHE_SERVICE_URL}/keys/register`;
   const { reservationExpiresAt } = args;
-  const reservation = createHmac("sha256", env.FHE_RESERVATION_SECRET)
-    .update(`zentity-fhe-registration-v1
-${args.keyId}
-${reservationExpiresAt}
-${args.bundleFingerprint}`)
-    .digest("hex");
+  const reservation = signFheRegistrationReservation(
+    env.FHE_RESERVATION_SECRET,
+    {
+      keyId: args.keyId,
+      bundleFingerprint: args.bundleFingerprint,
+      reservationExpiresAt,
+    }
+  );
   const payload = {
     keyId: args.keyId,
     bundleFingerprint: args.bundleFingerprint,
