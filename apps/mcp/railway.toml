@@ -1,0 +1,22 @@
+# yaml-language-server: $schema=https://railway.com/railway.schema.json
+# MCP HTTP transport for remote MCP hosts. Public domain: mcp.zentity.xyz
+#
+# Required:
+#   ZENTITY_URL=https://app.zentity.xyz
+#   MCP_PUBLIC_URL=https://mcp.zentity.xyz   # also set on the web service
+#   MCP_CLIENT_ID, MCP_CLIENT_SECRET         # from `pnpm --filter frontend mcp:provision`
+#   MCP_DPOP_NONCE_SECRET=<secret>           # min 32 chars
+#   PORT=3300                                # the custom domain routes to 3300
+#   RAILWAY_DOCKERFILE_PATH=apps/mcp/Dockerfile
+#
+# The DPoP replay store is in memory, so run one replica.
+
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "apps/mcp/Dockerfile"
+
+[deploy]
+healthcheckPath = "/health"
+healthcheckTimeout = 120
+restartPolicyType = "ALWAYS"
+numReplicas = 1
