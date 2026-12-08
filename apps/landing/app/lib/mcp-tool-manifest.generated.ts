@@ -3,7 +3,7 @@ export const MCP_TOOL_MANIFEST = [
   {
     name: "check_compliance",
     description:
-      "Check the user's on-chain attestation and blockchain compliance status. Use this for attestation or network compliance questions. This tool does not unlock vault data.",
+      "Check the user's current compliance tier, identity validity, and on-chain transaction confirmations by network.",
   },
   {
     name: "my_profile",
