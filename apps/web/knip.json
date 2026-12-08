@@ -22,6 +22,7 @@
     ],
     "src/components/vault-unlock.tsx": ["exports", "types"],
     "src/lib/agents/claims.ts": ["exports"],
+    "src/lib/auth/oidc/disclosure/claims.ts": ["exports"],
     "src/lib/auth/oidc/disclosure/delivery.ts": ["exports"],
     "src/lib/auth/oidc/jwt-signer.ts": ["exports"],
     "src/lib/auth/oidc/pairwise.ts": ["exports"],
@@ -33,8 +34,10 @@
     "src/lib/db/queries/attestation.ts": ["exports"],
     "src/lib/http/rate-limit.ts": ["exports"],
     "src/lib/identity/liveness/human/server.ts": ["exports"],
+    "src/lib/identity/validity/chain-reconciliation.ts": ["exports"],
     "src/lib/identity/world-id.ts": ["types"],
     "src/lib/observability/client-metrics.ts": ["types"],
+    "src/lib/privacy/fhe/registration-reservation.ts": ["exports"],
     "src/lib/privacy/zk/country.ts": ["exports"],
     "src/lib/privacy/zk/version-check.ts": ["exports"],
     "src/lib/trpc/routers/zk.ts": ["exports"]

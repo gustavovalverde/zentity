@@ -90,7 +90,7 @@ interface ComplianceInput {
 
 // ─── Constants ──────────────────────────────────────────────────────
 
-export const EMPTY_CHECKS: ComplianceChecks = {
+const EMPTY_CHECKS: ComplianceChecks = {
   documentVerified: false,
   livenessVerified: false,
   ageVerified: false,

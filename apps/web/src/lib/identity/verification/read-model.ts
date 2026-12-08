@@ -39,14 +39,14 @@ import { selectLatestCompleteOcrProofRows } from "./ocr-completeness";
 
 // ─── Types ─────────────────────────────────────────────────────────
 
-export interface VerificationCheck {
+interface VerificationCheck {
   checkType: string;
   evidenceRef: string | null;
   passed: boolean;
   source: string;
 }
 
-export interface ProofSummary {
+interface ProofSummary {
   createdAt: string;
   proofHash: string;
   proofSystem: string;

@@ -219,7 +219,7 @@ async function resolvePasskeyUnlock(
   }
 }
 
-export function vaultCredentialId(material: VaultCredentialMaterial): string {
+function vaultCredentialId(material: VaultCredentialMaterial): string {
   switch (material.type) {
     case "passkey":
       return material.credentialId;

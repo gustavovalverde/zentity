@@ -333,7 +333,7 @@ export async function generateIdentityBindingProof(
 /**
  * Generate a base commitment for identity binding enrollment (CLIENT-SIDE)
  */
-export async function generateBaseCommitment(
+async function generateBaseCommitment(
   bindingSecretField: string,
   userIdHashField: string
 ): Promise<string> {

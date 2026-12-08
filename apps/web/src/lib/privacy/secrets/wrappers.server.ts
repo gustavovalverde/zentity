@@ -43,7 +43,7 @@ const WRAPPER_RECOVERY_FACTOR = {
 
 type WrapperInput = Parameters<typeof upsertSecretWrapper>[0];
 
-export async function readCredentialVersion(
+async function readCredentialVersion(
   tx: DbExecutor,
   userId: string,
   credentialId: string
@@ -64,7 +64,7 @@ export async function readCredentialVersion(
   return passkey?.credentialId ?? null;
 }
 
-export async function getWrapperCredentialReference(
+async function getWrapperCredentialReference(
   tx: DbExecutor,
   userId: string,
   credentialId: string

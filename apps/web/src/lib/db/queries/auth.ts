@@ -3,7 +3,6 @@ import type { AuthContext } from "@better-auth/core";
 import { queueAfterTransactionHook } from "@better-auth/core/context";
 import {
   and,
-  desc,
   eq,
   inArray,
   isNotNull,
@@ -470,28 +469,4 @@ export async function isWalletLinkedToUser(
     .limit(1)
     .get();
   return Boolean(row);
-}
-
-export async function getPrimaryWalletAddress(userId: string): Promise<{
-  address: string;
-  chainId: number;
-} | null> {
-  const row = await db
-    .select({
-      address: walletAddresses.address,
-      chainId: walletAddresses.chainId,
-      isPrimary: walletAddresses.isPrimary,
-      createdAt: walletAddresses.createdAt,
-    })
-    .from(walletAddresses)
-    .where(eq(walletAddresses.userId, userId))
-    .orderBy(desc(walletAddresses.isPrimary), desc(walletAddresses.createdAt))
-    .limit(1)
-    .get();
-
-  if (!row) {
-    return null;
-  }
-
-  return { address: row.address, chainId: row.chainId };
 }
