@@ -12,7 +12,7 @@ ARG APP_USER=zentity
 ARG APP_HOME=/app
 
 # --- Stage 1: Builder ---
-FROM rust:1.100-trixie@sha256:e19840879045c951c905d0eaa9887f3439c62000e429963371b376bac8d38c31 AS builder
+FROM rust:1.100-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS builder
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 ARG APP_HOME
