@@ -70,7 +70,7 @@
     "@better-auth/oidc4vci": "file:vendor/better-auth-oidc4vci-1.8.0-beta.13.tgz",
     "@better-auth/oidc4vp": "file:vendor/better-auth-oidc4vp-1.8.0-beta.13.tgz",
     "@better-auth/passkey": "1.8.0-beta.13",
-    "@better-auth/utils": "0.5.2",
+    "@better-auth/utils": "0.5.3",
     "@libsql/client": "0.18.0",
     "@mattrglobal/pairing-crypto": "0.4.2",
     "@msgpack/msgpack": "3.1.3",
