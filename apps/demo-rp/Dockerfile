@@ -5,7 +5,7 @@ ARG REPO_HOME=/workspace/zentity
 ARG APP_HOME=/workspace/zentity/apps/demo-rp
 
 # --- Stage 1: Dependencies ---
-FROM node:26-slim@sha256:e6bedef217677b276c591795e169840edd9096dbf13f29df8ef8d1856b8820bc AS deps
+FROM node:26-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS deps
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 ARG APP_HOME
@@ -41,7 +41,7 @@ COPY --link . .
 RUN pnpm --filter @zentity/sdk build && pnpm --filter demo-rp build
 
 # --- Stage 3: Runner ---
-FROM node:26-slim@sha256:e6bedef217677b276c591795e169840edd9096dbf13f29df8ef8d1856b8820bc AS runner
+FROM node:26-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS runner
 
 ARG APP_UID
 ARG APP_HOME
